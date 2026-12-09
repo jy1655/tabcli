@@ -9,11 +9,6 @@ use std::{
 };
 
 #[cfg(windows)]
-fn shell_quote(value: &OsStr) -> String {
-    format!("'{}'", value.to_string_lossy().replace('\'', "''"))
-}
-
-#[cfg(windows)]
 fn cmd_environment_argument(value: &OsStr) -> String {
     let mut value = value.to_string_lossy().into_owned();
     let trailing_backslashes = value
@@ -48,20 +43,24 @@ fn run_bridge(arguments: &[&OsStr]) -> Output {
                 command
             }
             "windows-powershell" | "pwsh" => {
-                let invocation =
-                    std::iter::once(format!("& {}", shell_quote(executable.as_os_str())))
-                        .chain(arguments.iter().map(|value| shell_quote(value)))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                let line = format!(
-                    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {invocation}"
-                );
                 let program = if shell == "windows-powershell" {
                     "powershell.exe"
                 } else {
                     "pwsh.exe"
                 };
                 let mut command = Command::new(program);
+                // The -Command text names environment variables only, so no path or
+                // argument is ever read as PowerShell source.
+                command.env("AGENT_BRIDGE_LIVE_EXE", executable);
+                let mut invocation = String::from("& $env:AGENT_BRIDGE_LIVE_EXE");
+                for (index, argument) in arguments.iter().enumerate() {
+                    let name = format!("AGENT_BRIDGE_LIVE_ARG_{index}");
+                    command.env(&name, argument);
+                    invocation.push_str(&format!(" $env:{name}"));
+                }
+                let line = format!(
+                    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {invocation}"
+                );
                 command.args(["-NoLogo", "-NoProfile", "-Command", &line]);
                 command
             }
