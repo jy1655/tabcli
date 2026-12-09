@@ -79,7 +79,6 @@ fn dunce_s_rule_decides_which_drive_paths_keep_the_verbatim_spelling() {
         r"C:\Repo\a ",
         r"C:\Repo\.",
         r"C:\Repo\..",
-        "C:\\Repo\\a\u{1f}b",
         r"C:\Repo\a<b",
         r"C:\Repo\a>b",
         r"C:\Repo\a:b",
@@ -90,6 +89,10 @@ fn dunce_s_rule_decides_which_drive_paths_keep_the_verbatim_spelling() {
         r"C:\Repo\a*b",
     ] {
         assert!(dunce_keeps_verbatim(kept), "{kept}");
+    }
+    for control in '\0'..='\u{1f}' {
+        let kept = format!(r"C:\Repo\a{control}b");
+        assert!(dunce_keeps_verbatim(&kept), "{kept:?}");
     }
     for cut in [
         r"C:\",
@@ -105,6 +108,7 @@ fn dunce_s_rule_decides_which_drive_paths_keep_the_verbatim_spelling() {
         r"C:\Repo\console",
         r"C:\Repo\ b",
         r"C:\Repo\a........a",
+        "C:\\Repo\\a\u{7f}b",
     ] {
         assert!(!dunce_keeps_verbatim(cut), "{cut}");
     }

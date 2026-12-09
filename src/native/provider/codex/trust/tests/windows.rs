@@ -202,9 +202,9 @@ fn codex_s_key_for_a_share_folder_declines_and_grants_only_through_the_flag_read
     verbatim_key_applies(&folder, &base, grants);
 }
 
-// dunce shortens a canonical drive path of at most 260 UTF-16 units, so Codex keys it as
-// `c:\…` and ignores a `\\?\c:\…` entry; one unit more and dunce keeps the verbatim path, which
-// Codex writes in ASCII lower case.
+// dunce shortens a canonical drive path of at most 260 UTF-16 units whose names are all valid
+// and none a DOS device name, so Codex keys it as `c:\…` and ignores a `\\?\c:\…` entry; one
+// unit more and dunce keeps the verbatim path, which Codex writes in ASCII lower case.
 #[test]
 fn codex_s_verbatim_key_for_a_drive_path_applies_only_past_dunce_s_length_limit() {
     let temp = tempfile::tempdir().unwrap();
@@ -218,27 +218,38 @@ fn codex_s_verbatim_key_for_a_drive_path_applies_only_past_dunce_s_length_limit(
         return;
     }
     let units = base.as_os_str().encode_wide().count() + r"\".len();
-    let [within, past] = [260, 261].map(|length| {
-        let name = format!("R{}", "e".repeat(length - units - 1));
-        let folder = base.join(name);
+    // The folder in `base` whose canonical path is `length` units long, if a name fits.
+    let folder = |length: usize| {
+        let name = length.checked_sub(units).filter(|&name| name > 0)?;
+        let folder = base.join(format!("R{}", "e".repeat(name - 1)));
         fs::create_dir(&folder).unwrap();
         let folder = folder.canonicalize().unwrap();
         assert_eq!(folder.as_os_str().encode_wide().count(), length);
-        folder
-    });
-    let key = within.to_str().unwrap().to_ascii_lowercase();
-    for level in ["untrusted", "trusted"] {
-        let home = base.join(level);
-        store_entry(&home, &key, level);
-        let env = Environment::at_home(&home);
-        assert!(!ADAPTER.store_lists_trusted(&within, &env, None).unwrap());
-        assert_eq!(
-            ADAPTER.workspace_trust(&within, &env, None).unwrap(),
-            Trust::Absent
-        );
+        Some(folder)
+    };
+    match folder(260) {
+        Some(within) => {
+            let key = within.to_str().unwrap().to_ascii_lowercase();
+            for level in ["untrusted", "trusted"] {
+                let home = base.join(level);
+                store_entry(&home, &key, level);
+                let env = Environment::at_home(&home);
+                assert!(!ADAPTER.store_lists_trusted(&within, &env, None).unwrap());
+                assert_eq!(
+                    ADAPTER.workspace_trust(&within, &env, None).unwrap(),
+                    Trust::Absent
+                );
+            }
+            let past = folder(261).unwrap();
+            verbatim_key_applies(&past, &base.join("past"), true);
+        }
+        None => report(format_args!(
+            "::warning::SKIP the 260- and 261-unit folders: {} leaves no room for a name",
+            base.display()
+        )),
     }
-    verbatim_key_applies(&past, &base.join("past"), true);
-    // Below a parent that is itself past the limit, every flag read opens a long path.
+    // Below a parent that is itself past the limit, the flag read of the parent opens a path
+    // longer than the limit.
     let mut deep = base.join("Repo");
     while deep.as_os_str().encode_wide().count() <= 300 {
         deep.push("Long-Folder-Name");
