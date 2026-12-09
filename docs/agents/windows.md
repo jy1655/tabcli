@@ -135,6 +135,11 @@
   termination request is refused waits up to one second (`REFUSED_TERMINATION_EXIT_WAIT`) for
   the process to exit and counts the exit as an end; only a process still running then fails
   the close.
+- Windows can refuse the identity read of a process that is ending: access denied for its
+  image path (Windows CI runner, 2026-12-09, #497), or the device error of one that has just
+  exited (#191). The close's wait for the process it attached by reads such a refusal as a
+  process still ending and reads again until its five-second deadline, which reports the last
+  refusal.
 - Windows refuses to replace a file while any other handle to it is open, and a launcher
   polls the records that a wrapper replaces. Replace such a record only through
   `persist_record`, which repeats the rename for a bounded time.

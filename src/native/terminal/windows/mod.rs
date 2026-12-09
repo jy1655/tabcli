@@ -1348,15 +1348,43 @@ fn console_close_message() -> u32 {
 }
 
 fn wait_for_console_process_exit(pid: u32, identity: &WindowsProcessIdentity) -> Result<()> {
+    wait_for_console_process_exit_with(|| verify_control_process_identity(pid, identity))
+}
+
+// `still_runs` reads whether the recorded process is still the running process. Windows can
+// refuse that read for a process that is ending: access denied for its image path (seen on the
+// Windows CI runner, #497), or the device error it gives for one that has just exited (#191).
+// Such a process is still ending, and the read is repeated until the deadline, which reports the
+// last refusal. Any other failed read, and a process that is another incarnation, ends the wait.
+fn wait_for_console_process_exit_with(mut still_runs: impl FnMut() -> Result<bool>) -> Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE};
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if !verify_control_process_identity(pid, identity)
-            .context("could not verify managed Windows console exit")?
-        {
-            return Ok(());
-        }
+        let refused = match still_runs() {
+            Ok(false) => return Ok(()),
+            Ok(true) => None,
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                        .is_some_and(|code| {
+                            code == ERROR_ACCESS_DENIED as i32 || code == ERROR_GEN_FAILURE as i32
+                        })
+                }) =>
+            {
+                Some(error)
+            }
+            Err(error) => {
+                return Err(error.context("could not verify managed Windows console exit"));
+            }
+        };
         if std::time::Instant::now() >= deadline {
-            bail!("managed Windows console did not close within 5 seconds");
+            let timed_out = "managed Windows console did not close within 5 seconds";
+            return Err(match refused {
+                Some(error) => error.context(timed_out),
+                None => anyhow::anyhow!(timed_out),
+            });
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

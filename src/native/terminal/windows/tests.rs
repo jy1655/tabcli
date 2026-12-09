@@ -327,6 +327,89 @@ fn missing_console_process_converges_to_the_standard_missing_result() {
     super::wait_for_console_process_exit(pid, &identity).unwrap();
 }
 
+// The error the identity read returns when Windows refuses the image-path query of a process
+// (`QueryFullProcessImageNameW`) with `code`.
+fn failed_identity_read(code: u32) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::from_raw_os_error(code as i32))
+        .context("failed to query process executable path")
+}
+
+// Windows can refuse the identity read of a process that is ending: access denied (seen on the
+// Windows CI runner, #497), or the device error it gives for a process that has just exited
+// (#191). The exit wait reads either as a process still ending and reads again, and the process
+// then seen gone ends the wait.
+#[test]
+fn an_exit_wait_reads_a_refused_identity_read_as_a_process_still_ending() {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE};
+    for code in [ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE] {
+        let (mut root, _pin) = private_console_process();
+        let pid = root.id();
+        let identity = query_process_identity(pid).unwrap();
+        let mut reads = 0;
+        super::wait_for_console_process_exit_with(|| {
+            reads += 1;
+            match reads {
+                1 => Err(failed_identity_read(code)),
+                2 => {
+                    root.kill()?;
+                    root.wait()?;
+                    Err(failed_identity_read(code))
+                }
+                _ => verify_control_process_identity(pid, &identity),
+            }
+        })
+        .unwrap_or_else(|error| panic!("os error {code}: {error:#}"));
+        assert_eq!(reads, 3, "os error {code}");
+    }
+}
+
+// A refusal that lasts until the deadline fails the wait, and the failure carries the last
+// refusal.
+#[test]
+fn an_exit_wait_refused_until_its_deadline_reports_the_refusal() {
+    let mut reads = 0;
+    let error = super::wait_for_console_process_exit_with(|| {
+        reads += 1;
+        Err(failed_identity_read(
+            windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED,
+        ))
+    })
+    .unwrap_err();
+    assert!(reads > 1, "the wait read once: {error:#}");
+    assert_eq!(
+        error.to_string(),
+        "managed Windows console did not close within 5 seconds"
+    );
+    assert_eq!(
+        format!("{error:#}"),
+        format!(
+            "managed Windows console did not close within 5 seconds: failed to query process executable path: {}",
+            std::io::Error::from_raw_os_error(
+                windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32
+            )
+        )
+    );
+}
+
+// Any other failed read still ends the wait at once, as does a read that shows another
+// incarnation.
+#[test]
+fn an_exit_wait_fails_at_once_on_any_other_failed_read() {
+    let mut reads = 0;
+    let error = super::wait_for_console_process_exit_with(|| {
+        reads += 1;
+        Err(failed_identity_read(
+            windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE,
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(reads, 1);
+    assert_eq!(
+        error.to_string(),
+        "could not verify managed Windows console exit"
+    );
+}
+
 // A PID that names a process created at another time is a reused PID: the recorded
 // incarnation has ended, as the console root presence probe says.
 #[test]
