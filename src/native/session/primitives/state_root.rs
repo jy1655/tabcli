@@ -291,6 +291,13 @@ mod request_deadline_tests {
     use super::*;
     use crate::native::session_start::deadline;
 
+    // The temporary root's parent, taken as durable so the ancestry walk syncs only that
+    // directory. Above it the walk would sync directories of the machine that a user without
+    // elevation cannot open for the sync on Windows, such as `C:\Users`.
+    fn durable_parent(root: &Path) -> [PathBuf; 1] {
+        [root.parent().unwrap().to_path_buf()]
+    }
+
     #[test]
     fn request_deadline_state_root_directory_is_absent() {
         let parent = tempfile::tempdir().unwrap();
@@ -332,9 +339,10 @@ mod request_deadline_tests {
     #[test]
     fn request_deadline_existing_private_root_reports_no_change() {
         let root = tempfile::tempdir().unwrap();
-        create_state_root(root.path(), &[]).unwrap();
+        let durable = durable_parent(root.path());
+        create_state_root(root.path(), &durable).unwrap();
         let error = deadline::expire_at("creating the Session directory", || {
-            create_directory(root.path(), &[])
+            create_directory(root.path(), &durable)
         })
         .unwrap_err();
         assert_eq!(
@@ -347,7 +355,7 @@ mod request_deadline_tests {
     fn request_deadline_state_root_receipt_is_absent() {
         let root = tempfile::tempdir().unwrap();
         let result = deadline::expire_at("writing the state root durability receipt", || {
-            create_state_root(root.path(), &[])
+            create_state_root(root.path(), &durable_parent(root.path()))
         });
         assert!(
             !state_root_durability_receipt_present(root.path()),
@@ -360,7 +368,7 @@ mod request_deadline_tests {
     fn request_deadline_session_directory_is_absent() {
         let root = tempfile::tempdir().unwrap();
         let result = deadline::expire_at("creating the Session directory", || {
-            create_directory(root.path(), &[])
+            create_directory(root.path(), &durable_parent(root.path()))
         });
         assert!(state_root_durability_receipt_present(root.path()));
         assert_eq!(

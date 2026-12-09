@@ -439,7 +439,9 @@ fn junction_prepares_the_target_and_preserves_its_owner() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    create_state_root(&link, &[]).unwrap();
+    // The temporary directory is taken as durable so the ancestry walk syncs nothing above
+    // it, such as `C:\Users`, which a user without elevation cannot open for the sync.
+    create_state_root(&link, &[temp.path().to_path_buf()]).unwrap();
     assert_eq!(SavedAccess::capture(&target, 0).owner(), owner);
     let saved = SavedAccess::capture(&target, 0);
     assert_private_dacl(&saved);

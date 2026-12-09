@@ -69,8 +69,10 @@ impl Fixture {
                 .transpose()?,
         );
         let (prepared, ()) = resolved.create_with(|spec, consent| {
-            let created =
-                create_session_within(self.root.path(), &[self.root.path().to_owned()], spec)?;
+            // The root's parent is taken as durable, so the ancestry walk syncs only that
+            // directory. Naming the root would bound nothing: the walk starts above it.
+            let durable = [self.root.path().parent().unwrap().to_owned()];
+            let created = create_session_within(self.root.path(), &durable, spec)?;
             // Stop before any terminal or provider could be launched.
             if self.receipt_directory {
                 fs::create_dir(created.directory.join(CoreRecord::Launch.name()))?;
@@ -2057,7 +2059,8 @@ fn resolve_with_carries_the_admitted_initial_transport_into_prepared() {
     assert_eq!(resolved.initial_transport.facts().name, expected_name);
     let (prepared, ()) = resolved
         .create_with(|spec, consent| {
-            let created = create_session_within(&root, std::slice::from_ref(&root), spec)?;
+            let durable = [root.parent().unwrap().to_owned()];
+            let created = create_session_within(&root, &durable, spec)?;
             record_consent(&created, consent)?;
             Ok((created, ()))
         })
@@ -2105,7 +2108,7 @@ fn create_logs_the_herdr_refusal_only_for_an_automatic_fallback() {
         let (prepared, ()) = resolved
             .create_with(|spec, _| {
                 Ok((
-                    create_session_within(&root, std::slice::from_ref(&root), spec)?,
+                    create_session_within(&root, &[root.parent().unwrap().to_owned()], spec)?,
                     (),
                 ))
             })

@@ -204,7 +204,7 @@ fn creation_binds_both_sessions_or_releases_the_source_reservation() {
             }
             let created = create_session_within(
                 root.path(),
-                &[root.path().to_owned()],
+                &[root.path().parent().unwrap().to_owned()],
                 SessionSpec {
                     provider: FirstPartyCli::Claude,
                     provider_path: PathBuf::from("claude"),
@@ -3772,7 +3772,7 @@ fn start_source_fixture_on(root: &Path, terminal_kind: terminal::TerminalKind) -
 fn attempt_fixture(root: &Path) -> ReopenAttempt {
     start_source_fixture(root)
         .create_with(|spec, consent| {
-            let created = create_session_within(root, &[root.to_owned()], spec)?;
+            let created = create_session_within(root, &[root.parent().unwrap().to_owned()], spec)?;
             session_start::record_consent(&created, consent)?;
             Ok(created)
         })
@@ -3887,7 +3887,7 @@ fn a_failure_before_the_launch_records_a_start_failed_refusal_and_releases_the_s
     let (died, _) = create_reopened_session(&died_source, died_id, &inspected, || {
         create_session_within(
             &root,
-            std::slice::from_ref(&root),
+            &[root.parent().unwrap().to_owned()],
             SessionSpec {
                 provider: FirstPartyCli::Claude,
                 provider_path: PathBuf::from("claude"),
