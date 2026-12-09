@@ -372,8 +372,8 @@ the screen comparison and key transmission in one request, atomic with screen up
 
 Warp requires a reachable, authorized official Warp Control endpoint, which Warp publishes only
 while its Scripting setting is on. That setting, the control listener, and the `warpctrl` wrapper
-all sit behind Warp's `WarpControlCli` feature flag. In Warp's source at commit `c1ec372`
-(2026-10-10) the flag is listed in `DOGFOOD_FLAGS`, which only the internal Dev and Local builds
+all sit behind Warp's `WarpControlCli` feature flag. In Warp's source at commit `7c3f1f9`
+(2026-12-09) the flag is listed in `DOGFOOD_FLAGS`, which only the internal Dev and Local builds
 enable: `PREVIEW_FLAGS` is empty, `RELEASE_FLAGS` and the default Cargo features leave it out, and
 no server experiment sets it. A Stable or Preview installation therefore shows no Settings >
 Scripting page and never publishes an endpoint, whatever the user does; its embedded CLI answers
@@ -381,7 +381,8 @@ Scripting page and never publishes an endpoint, whatever the user does; its embe
 2026-10-11). Warp's own specification (`specs/warp-control-cli/PRODUCT.md`) describes an opt-in on
 public channels, so the gap is upstream, not a TAB check. The condition is removable when Warp
 enables the flag on a public channel, or with a Warp built with `--features warp_control_cli`; the
-adapter already knows the OSS channel bundle.
+adapter already knows the OSS channel bundle. On every channel but Dev and Local, Scripting in
+such a build is off until the user turns it on in Settings > Scripting; TAB cannot turn it on.
 
 The tab route also requires enabled TabConfigs; new-window mode uses the separate Launch
 Configuration URI. Installed application/version checks alone are insufficient: required control
