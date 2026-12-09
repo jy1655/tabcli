@@ -51,8 +51,9 @@ running Git. With a `.git` directory in the launch folder, TAB asks Git for the 
 when an ancestor contains a `.git` entry.
 
 On Windows, TAB compares Codex project keys ignoring ASCII letter case and refuses ambiguous matches.
-For a folder on a network share, TAB compares both `\\server\share\…` and the
-`\\?\UNC\server\share\…` spelling that Codex writes.
+TAB compares both the folder's path (`C:\…` or `\\server\share\…`) and its verbatim form
+(`\\?\C:\…` or `\\?\UNC\server\share\…`), which Codex writes for a network share and for a path
+longer than 260 characters.
 A single untrusted ASCII-case match declines even if its spelling differs.
 If no key matches by ASCII case, TAB still honors a decline when the key and folder have
 the same Unicode lowercase spelling. A trusted entry cannot grant consent on that basis.

@@ -195,35 +195,61 @@ fn codex_s_key_for_a_share_folder_declines_and_grants_only_through_the_flag_read
     let Some(folder) = through_share(&local) else {
         return;
     };
+    assert!(folder.to_str().unwrap().starts_with(r"\\?\UNC\"));
+    verbatim_key_declines_and_grants_only_through_the_flag_read(&folder, &base);
+}
+
+// Codex keeps the verbatim canonical path of a drive path longer than 260 UTF-16 units, and
+// writes it in ASCII lower case.
+#[test]
+fn codex_s_key_for_a_long_drive_path_declines_and_grants_only_through_the_flag_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let mut local = base.join("Repo");
+    while consent::native_key(&local).unwrap().encode_utf16().count() <= 260 {
+        local.push("Long-Folder-Name");
+    }
+    fs::create_dir_all(&local).unwrap();
+    let folder = local.canonicalize().unwrap();
     let verbatim = folder.to_str().unwrap();
-    assert!(verbatim.starts_with(r"\\?\UNC\"), "{verbatim}");
-    let key = verbatim.to_ascii_lowercase();
-    let declined = base.join("declined");
+    assert!(
+        verbatim.starts_with(r"\\?\") && !verbatim.starts_with(r"\\?\UNC\"),
+        "{verbatim}"
+    );
+    verbatim_key_declines_and_grants_only_through_the_flag_read(&folder, &base);
+}
+
+// Codex's key for `folder`, its verbatim canonical path in ASCII lower case: a decline applies,
+// and a grant counts exactly where every directory down to the folder's parent reports
+// case-insensitive names. The stores are made under `homes`.
+fn verbatim_key_declines_and_grants_only_through_the_flag_read(folder: &Path, homes: &Path) {
+    let key = folder.to_str().unwrap().to_ascii_lowercase();
+    let declined = homes.join("declined");
     store_entry(&declined, &key, "untrusted");
     assert_eq!(
         ADAPTER
-            .workspace_trust(&folder, &Environment::at_home(&declined), None)
+            .workspace_trust(folder, &Environment::at_home(&declined), None)
             .unwrap(),
         Trust::Declined
     );
-    let granted = base.join("granted");
+    let granted = homes.join("granted");
     store_entry(&granted, &key, "trusted");
     let env = Environment::at_home(&granted);
-    assert!(ADAPTER.store_lists_trusted(&folder, &env, None).unwrap());
+    assert!(ADAPTER.store_lists_trusted(folder, &env, None).unwrap());
     let root = folder.ancestors().last().unwrap();
     report(format_args!(
         "the case-sensitivity flag of {} reads {:?}",
         root.display(),
         super::super::directory_case_sensitive(root)
     ));
-    let trust = ADAPTER.workspace_trust(&folder, &env, None).unwrap();
-    if insensitive_ancestors(&folder, super::super::directory_case_sensitive) {
+    let trust = ADAPTER.workspace_trust(folder, &env, None).unwrap();
+    if insensitive_ancestors(folder, super::super::directory_case_sensitive) {
         let Trust::Trusted(evidence) = trust else {
             panic!("{trust:?}")
         };
         assert_eq!(
             evidence.key,
-            consent::native_key(&folder).unwrap().to_lowercase()
+            consent::native_key(folder).unwrap().to_lowercase()
         );
     } else {
         assert_eq!(trust, Trust::Absent);

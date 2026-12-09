@@ -124,10 +124,11 @@
   first-party addressed input.
 
 - On Windows, TAB matches Codex project keys by ASCII case and refuses multiple matches as ambiguous.
-  For a folder on a share the keys are matched against two folder keys, `\\server\share\…` and
-  the verbatim `\\?\UNC\server\share\…`, as one set of matches: Codex keys a share folder by
-  its verbatim canonical path, which dunce 1.0.5 keeps for a share (read in the Codex 0.172.0
-  source, not run).
+  The keys are matched against two folder keys, `C:\…` or `\\server\share\…` and its verbatim
+  `\\?\C:\…` or `\\?\UNC\server\share\…`, as one set of matches: Codex keys a folder by its
+  canonical path as dunce 1.0.5 returns it, which keeps the verbatim form for a share and for a
+  drive path longer than 260 UTF-16 units or holding a reserved or invalid name (read in the
+  Codex 0.172.0 and 0.175.0 source, not run).
   A single untrusted entry declines for every matching spelling.
   With no ASCII-case match, TAB declines if any untrusted key equals a folder key after
   Unicode lowercasing of both, and reports no match otherwise.

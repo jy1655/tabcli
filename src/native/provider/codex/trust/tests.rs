@@ -9,9 +9,16 @@ fn projects(key: &str, level: &str) -> toml::Table {
 
 fn ambiguous(key: &str) -> String {
     format!(
-        r"Codex's store holds several entries for {key} that differ only in letter case or in the \\?\UNC\ prefix"
+        r"Codex's store holds several entries for {key} that differ only in letter case or in a verbatim \\?\ prefix"
     )
 }
+
+// A folder key of TAB's, and the key Codex writes for that folder where it keeps the verbatim
+// canonical path: a share, and a drive path longer than 260 UTF-16 units.
+const VERBATIM: [(&str, &str); 2] = [
+    (r"\\srv\shr\Repo", r"\\?\unc\srv\shr\repo"),
+    (r"C:\Repo", r"\\?\c:\repo"),
+];
 
 #[test]
 fn several_ascii_case_matches_are_ambiguous_even_with_an_exact_key() {
@@ -24,35 +31,36 @@ fn several_ascii_case_matches_are_ambiguous_even_with_an_exact_key() {
 }
 
 #[test]
-fn a_share_is_also_looked_up_in_its_verbatim_spelling() {
-    assert_eq!(codex_spellings(r"C:\Repo"), [r"C:\Repo"]);
+fn a_drive_or_share_folder_is_also_looked_up_in_its_verbatim_spelling() {
+    assert_eq!(codex_spellings(r"C:\Repo"), [r"C:\Repo", r"\\?\C:\Repo"]);
     assert_eq!(
         codex_spellings(r"\\srv\shr\Repo"),
         [r"\\srv\shr\Repo", r"\\?\UNC\srv\shr\Repo"]
     );
-    assert_eq!(codex_spellings(r"\\.\pipe\Repo"), [r"\\.\pipe\Repo"]);
+    for key in [r"\\.\pipe\Repo", "Repo", "C:Repo", r"1:\Repo"] {
+        assert_eq!(codex_spellings(key), [key]);
+    }
 }
 
-// Codex writes the key of a share folder from its verbatim canonical path in ASCII lower case.
 #[test]
-fn codex_s_verbatim_share_key_declines_and_grants_only_through_the_flag_read() {
-    let key = r"\\srv\shr\Repo";
-    let stored = r"\\?\unc\srv\shr\repo";
-    let declined = projects(stored, "untrusted");
-    assert_eq!(
-        windows_entry(&declined, key, || panic!("unexpected flag read")).unwrap(),
-        declined.get(stored)
-    );
-    let granted = projects(stored, "trusted");
-    for insensitive in [true, false] {
-        let mut read = false;
-        let entry = windows_entry(&granted, key, || {
-            read = true;
-            insensitive
-        })
-        .unwrap();
-        assert!(read);
-        assert_eq!(entry, insensitive.then(|| &granted[stored]));
+fn codex_s_verbatim_key_declines_and_grants_only_through_the_flag_read() {
+    for (key, stored) in VERBATIM {
+        let declined = projects(stored, "untrusted");
+        assert_eq!(
+            windows_entry(&declined, key, || panic!("unexpected flag read")).unwrap(),
+            declined.get(stored)
+        );
+        let granted = projects(stored, "trusted");
+        for insensitive in [true, false] {
+            let mut read = false;
+            let entry = windows_entry(&granted, key, || {
+                read = true;
+                insensitive
+            })
+            .unwrap();
+            assert!(read, "{stored}");
+            assert_eq!(entry, insensitive.then(|| &granted[stored]), "{stored}");
+        }
     }
 }
 
@@ -61,12 +69,16 @@ fn codex_s_verbatim_share_key_declines_and_grants_only_through_the_flag_read() {
 // is another spelling.
 #[test]
 fn an_exact_verbatim_spelling_decides_as_the_folders_own_spelling_does() {
-    let (exact, key) = (r"\\?\UNC\srv\shr\Repo", r"\\srv\shr\Repo");
-    let entries = projects(exact, "trusted");
-    assert_eq!(
-        windows_entry(&entries, key, || panic!("unexpected flag read")).unwrap(),
-        entries.get(exact)
-    );
+    for (exact, key) in [
+        (r"\\?\UNC\srv\shr\Repo", r"\\srv\shr\Repo"),
+        (r"\\?\C:\Repo", r"C:\Repo"),
+    ] {
+        let entries = projects(exact, "trusted");
+        assert_eq!(
+            windows_entry(&entries, key, || panic!("unexpected flag read")).unwrap(),
+            entries.get(exact)
+        );
+    }
     for (stored, key) in [
         (r"\\?\unc\srv\shr\Repo", r"\\srv\shr\Repo"),
         (r"\\?\UNC\srv\shr\repo", r"\\srv\shr\repo"),
@@ -86,32 +98,33 @@ fn an_exact_verbatim_spelling_decides_as_the_folders_own_spelling_does() {
 }
 
 #[test]
-fn one_entry_in_each_share_spelling_is_ambiguous() {
-    for level in ["trusted", "untrusted"] {
-        let mut entries = projects(r"\\srv\shr\repo", level);
-        entries.extend(projects(r"\\?\unc\srv\shr\repo", "untrusted"));
-        let result = windows_entry(&entries, r"\\srv\shr\Repo", || {
-            panic!("unexpected flag read")
-        });
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            ambiguous(r"\\srv\shr\Repo")
-        );
+fn one_entry_in_each_spelling_is_ambiguous() {
+    for (key, stored) in VERBATIM {
+        for level in ["trusted", "untrusted"] {
+            let mut entries = projects(&key.to_ascii_lowercase(), level);
+            entries.extend(projects(stored, "untrusted"));
+            let result = windows_entry(&entries, key, || panic!("unexpected flag read"));
+            assert_eq!(result.unwrap_err().to_string(), ambiguous(key));
+        }
     }
 }
 
 #[test]
 fn a_unicode_lowercase_decline_applies_in_the_verbatim_spelling() {
-    let stored = "\\\\?\\unc\\srv\\shr\\r\u{e9}po";
-    let judged = "\\\\srv\\shr\\R\u{c9}po";
-    for level in ["untrusted", "trusted"] {
-        let entries = projects(stored, level);
-        let selected = windows_entry(&entries, judged, || panic!("unexpected flag read")).unwrap();
-        assert_eq!(
-            selected,
-            (level == "untrusted").then(|| &entries[stored]),
-            "{level}"
-        );
+    for (stored, judged) in [
+        ("\\\\?\\unc\\srv\\shr\\r\u{e9}po", "\\\\srv\\shr\\R\u{c9}po"),
+        ("\\\\?\\c:\\r\u{e9}po", "C:\\R\u{c9}po"),
+    ] {
+        for level in ["untrusted", "trusted"] {
+            let entries = projects(stored, level);
+            let selected =
+                windows_entry(&entries, judged, || panic!("unexpected flag read")).unwrap();
+            assert_eq!(
+                selected,
+                (level == "untrusted").then(|| &entries[stored]),
+                "{stored} {level}"
+            );
+        }
     }
 }
 

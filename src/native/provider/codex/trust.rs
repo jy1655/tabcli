@@ -61,18 +61,23 @@ impl Lookup {
 }
 
 // The spellings of the folder whose key is `key` that Codex's keys are compared with: `key`
-// itself, and for a share (`\\server\share\…`) the verbatim form `\\?\UNC\server\share\…`,
-// which Codex keeps because dunce 1.0.5 removes `\\?\` from a drive path only.
+// itself, and its verbatim form, `\\?\C:\…` for a drive path and `\\?\UNC\server\share\…` for a
+// share (`\\server\share\…`). Codex keys a folder by its canonical path as dunce 1.0.5 returns
+// it, which keeps the verbatim form for a share and for a drive path longer than 260 UTF-16
+// units or holding a reserved or invalid name.
 #[cfg(any(test, windows))]
 fn codex_spellings(key: &str) -> Vec<String> {
-    let mut spellings = vec![key.to_owned()];
-    if let Some(share) = key
+    let verbatim = if let Some(share) = key
         .strip_prefix(r"\\")
         .filter(|rest| !rest.starts_with(r"?\") && !rest.starts_with(r".\"))
     {
-        spellings.push(format!(r"\\?\UNC\{share}"));
-    }
-    spellings
+        Some(format!(r"\\?\UNC\{share}"))
+    } else if matches!(key.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()) {
+        Some(format!(r"\\?\{key}"))
+    } else {
+        None
+    };
+    std::iter::once(key.to_owned()).chain(verbatim).collect()
 }
 
 // `insensitive` answers whether letter case can name no other folder on the path to `key`.
@@ -99,7 +104,7 @@ fn windows_entry<'a>(
     };
     if matches.next().is_some() {
         bail!(
-            r"Codex's store holds several entries for {key} that differ only in letter case or in the \\?\UNC\ prefix"
+            r"Codex's store holds several entries for {key} that differ only in letter case or in a verbatim \\?\ prefix"
         );
     }
     // Codex writes keys in ASCII lower case, so a key without an ASCII upper-case letter does
