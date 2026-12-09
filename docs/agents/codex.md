@@ -189,11 +189,16 @@
   check and each write; screen reads and drain waits remain outside that lock.
   Submit one guarded Return against the exact accepted full screen; a changed screen gets
   none. Write it no sooner than one second (`SUBMIT_SETTLE`) after the first read that
-  showed the complete draft: Codex read the last pasted character before it drew that
-  draft, so the Return is outside the 120 ms window. After a changed screen, read again and
-  guard a complete read whose draft equals that first read's; another draft ends the
-  delivery uncertain with no Return. The reads, the guard and its locked write check expire
-  ten seconds (`SUBMIT_WINDOW`) after that first read; then end uncertain. Remove the wait
+  showed the complete draft returned: Codex read the last pasted character before it drew
+  that draft, so the Return is outside the 120 ms window. After a guard answered "changed",
+  the only screen to guard again is the accepted screen with differences only in rows below
+  the composer that are blank or a recognized footer row (status line, hint line, notice) in
+  both screens; any other read ends the delivery uncertain with no Return. No Return is
+  written later than ten seconds (`SUBMIT_WINDOW`) after that first read returned: the
+  reads, the guards and their locked write checks expire then, and the expiry names a
+  screen change only after a guard answered "changed". A diagnostic that describes a read
+  screen names its class (while waiting for the complete draft, also its segment counts,
+  placeholder sizes and whether it ends with the marker), never its text. Remove the wait
   when every admitted Codex version ends the Enter-as-LF window when it applies a paste, or
   Codex offers an addressed way to submit the initial prompt. After body dispatch all
   unconfirmed failures are uncertain, except a helper's

@@ -193,8 +193,11 @@ struct Fake {
     read_bounds: Vec<Instant>,
     guard_bounds: Vec<Instant>,
     // Replace the claim (or close the session when `ended`) right after a guard finds the
-    // screen changed.
+    // screen changed, or right after a screen read.
     invalidate_on_changed: bool,
+    invalidate_after_read: bool,
+    // The first claim check after the marker was read takes this long.
+    slow_check: Option<Duration>,
 }
 impl Fake {
     fn new() -> (Self, turn::Claim, String) {
@@ -237,6 +240,8 @@ impl Fake {
                 read_bounds: vec![],
                 guard_bounds: vec![],
                 invalidate_on_changed: false,
+                invalidate_after_read: false,
+                slow_check: None,
             },
             claim,
             prompt,
@@ -256,6 +261,11 @@ impl Input for Fake {
     }
     fn current(&mut self) -> Result<()> {
         self.checks += 1;
+        if self.marker_seen.is_some()
+            && let Some(length) = self.slow_check.take()
+        {
+            self.now += length;
+        }
         if self.invalidate_at == Some(self.checks) {
             if self.ended {
                 update_status(self.root.path(), SessionState::Closed, None, None)?;
@@ -305,6 +315,9 @@ impl Input for Fake {
                 .contains(&format!("<!-- agent-bridge-codex-turn:{} -->", self.token))
         {
             self.marker_seen = Some(self.now);
+        }
+        if self.invalidate_after_read {
+            self.invalidate_at = Some(self.checks + 1);
         }
         Ok(self.last_screen.clone())
     }
@@ -957,7 +970,11 @@ fn body_prefix_without_marker_never_authorizes_submission() {
     io.fallback = frame("body");
     let error = io.execute(&prompt).unwrap_err();
     assert!(error.delivery_may_have_occurred());
-    assert!(error.error().to_string().contains("Inline(\"body\")"));
+    // The last parse is summarized without its text.
+    assert!(error.error().to_string().contains(
+        "populated: 1 inline text segments, placeholders [], does not end with the claim marker"
+    ));
+    assert!(!error.error().to_string().contains("body"));
     assert_eq!(io.texts, 2);
     assert!(!io.calls.contains(&"submit"));
     settle(claim, Err(error));
@@ -1043,10 +1060,9 @@ fn real_inline_and_separate_tail_captures_end_at_marker() {
         let (mut io, claim, _) = Fake::new();
         io.screens = [screen.clone()].into();
         let deadline = io.now + Duration::from_secs(1);
-        let (read, draft) =
-            applied(&mut io, deadline, &prompt, marker, Path::new(WORKSPACE)).unwrap();
-        assert_eq!(read, screen);
-        assert_eq!(draft, segments);
+        let accepted = applied(&mut io, deadline, &prompt, marker, Path::new(WORKSPACE)).unwrap();
+        assert_eq!(accepted.screen, screen);
+        assert_eq!(accepted.read_at, io.now);
         claim.retain();
         // Primary marker rule ignores all later rows, even unknown footer shapes.
         let truncated = screen
@@ -1086,8 +1102,10 @@ fn real_merged_tail_captures_use_normalized_total() {
         io.screens = [screen.clone()].into();
         let deadline = io.now + Duration::from_secs(1);
         assert_eq!(
-            applied(&mut io, deadline, &prompt, &marker, Path::new(WORKSPACE)).unwrap(),
-            (screen, segments)
+            applied(&mut io, deadline, &prompt, &marker, Path::new(WORKSPACE))
+                .unwrap()
+                .screen,
+            screen
         );
         claim.retain();
     }
@@ -1618,14 +1636,53 @@ fn guards_that_keep_finding_a_changed_screen_end_within_the_submit_window() {
     assert!(io.returns.is_empty());
     let error = result.unwrap_err();
     assert!(error.delivery_may_have_occurred());
-    assert!(error.error().to_string().contains("within 10 s"));
-    // The last read's class, as the final composer classification names it.
-    assert!(error.error().to_string().contains("populated"));
     assert!(io.calls.iter().filter(|c| **c == "submit").count() > 1);
     let limit = io.marker_seen.unwrap() + SUBMIT_WINDOW;
     assert!(io.now <= limit);
     assert!(io.read_bounds[1..].iter().all(|bound| *bound == limit));
     assert!(io.guard_bounds.iter().all(|bound| *bound == limit));
+    settle(claim, Err(error));
+}
+
+#[test]
+fn window_expiry_names_a_screen_change_only_after_a_guard_answered_changed() {
+    let window =
+        "the 10 s window after the first complete draft was read expired before the Return";
+    let change = "a guarded submission had found the screen changed";
+    for guard_changed in [false, true] {
+        let (mut io, claim, prompt) = Fake::new();
+        let before = unsent(UNSENT[0], &io.token).before;
+        io.screens = [before.clone()].into();
+        io.fallback = before;
+        if guard_changed {
+            io.changed = true;
+        } else {
+            // The window ends during the settle, before any guard.
+            io.slow_check = Some(Duration::from_secs(11));
+        }
+        let error = run_unsent(&mut io, &prompt).unwrap_err();
+        let message = error.error().to_string();
+        assert!(message.contains(window), "{message}");
+        assert_eq!(message.contains(change), guard_changed, "{message}");
+        assert_eq!(io.calls.contains(&"submit"), guard_changed, "{message}");
+        settle(claim, Err(error));
+    }
+}
+
+#[test]
+fn window_starts_when_the_first_complete_read_returns() {
+    let (mut io, claim, prompt) = Fake::new();
+    let before = unsent(UNSENT[0], &io.token).before;
+    io.screens = [before.clone()].into();
+    io.fallback = before;
+    // The claim check after the first complete read takes eleven seconds; the request still
+    // has time, but the ten seconds after that read have passed.
+    io.slow_check = Some(Duration::from_secs(11));
+    let result = run_unsent(&mut io, &prompt);
+    assert!(io.returns.is_empty(), "Return written at {:?}", io.returns);
+    assert!(!io.calls.contains(&"submit"));
+    let error = result.unwrap_err();
+    assert!(error.delivery_may_have_occurred());
     settle(claim, Err(error));
 }
 
@@ -1646,9 +1703,62 @@ fn changed_guard_diagnostics_carry_no_draft_text() {
         .error
         .unwrap();
     for text in [returned, stored] {
-        assert!(text.contains("composer changed"), "{text}");
+        assert!(text.contains("changed"), "{text}");
         assert!(!text.contains("neutral fixture prose"), "{text}");
         assert!(!text.contains("agent-bridge-codex-turn"), "{text}");
+    }
+}
+
+#[test]
+fn draft_observation_diagnostics_carry_no_draft_text() {
+    // While TAB waits for the complete draft: the deadline on a partial draft, a read that
+    // returns the complete draft after the deadline, and a claim replaced or a session closed
+    // right after a read.
+    for case in ["partial", "late read", "claim replaced", "session ended"] {
+        let (mut io, claim, prompt) = Fake::new();
+        let before = unsent(UNSENT[0], &io.token).before;
+        let partial = before
+            .split('\n')
+            .map(|row| {
+                if row.contains("agent-bridge-codex-turn") {
+                    console_row("")
+                } else {
+                    row.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(partial.contains("neutral fixture prose"));
+        io.screens.clear();
+        io.fallback = if case == "late read" { before } else { partial };
+        io.expire_read = case == "late read";
+        io.invalidate_after_read = case == "claim replaced" || case == "session ended";
+        io.ended = case == "session ended";
+        let error = run_unsent(&mut io, &prompt).unwrap_err();
+        assert!(error.delivery_may_have_occurred());
+        assert!(!io.calls.contains(&"submit"));
+        let returned = error.error().to_string();
+        settle(claim, Err(error));
+        let stored = Reader::open_unchecked(io.root.path())
+            .status()
+            .unwrap()
+            .error
+            .unwrap_or_default();
+        assert!(
+            returned.contains("paste observation: populated"),
+            "{case}: {returned}"
+        );
+        // A replaced claim or a closed session settles nothing into the status.
+        if !io.invalidate_after_read {
+            assert!(
+                stored.contains("paste observation: populated"),
+                "{case}: {stored}"
+            );
+        }
+        for text in [returned, stored] {
+            assert!(!text.contains("neutral fixture prose"), "{case}: {text}");
+            assert!(!text.contains("agent-bridge-codex-turn"), "{case}: {text}");
+        }
     }
 }
 
@@ -1680,7 +1790,10 @@ fn submit_window_bounds_a_slow_read() {
     assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 35);
     let error = result.unwrap_err();
     assert!(error.delivery_may_have_occurred());
-    assert!(error.error().to_string().contains("unreadable composer"));
+    let message = error.error().to_string();
+    assert!(message.contains("window"), "{message}");
+    assert!(message.contains("expired before the Return"), "{message}");
+    assert!(message.contains("unreadable composer"), "{message}");
     settle(claim, Err(error));
 }
 
@@ -1693,7 +1806,13 @@ fn submit_window_bounds_a_delayed_guard() {
     assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 36);
     let error = result.unwrap_err();
     assert!(error.delivery_may_have_occurred());
-    assert!(error.error().to_string().contains("stale"));
+    let message = error.error().to_string();
+    assert!(message.contains("window"), "{message}");
+    assert!(
+        message.contains("expired during the guarded Return"),
+        "{message}"
+    );
+    assert!(message.contains("stale"), "{message}");
     settle(claim, Err(error));
 }
 
@@ -1720,6 +1839,81 @@ fn retry_after_a_changed_guard_submits_only_the_same_draft() {
         assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
         settle(claim, Err(error));
     }
+}
+
+#[test]
+fn retry_guards_only_a_screen_that_differs_in_footer_rows() {
+    // (accepted screen, screen after the refused guard, prompt, Return expected)
+    let cases = |token: &str| {
+        let marker = format!("<!-- agent-bridge-codex-turn:{token} -->");
+        let before = unsent(UNSENT[0], token).before;
+        let notice_drawn = before.clone();
+        let no_notice = replace_row(&before, NOTICE, "");
+        // An ordinary line directly below the marker, where Codex draws the padding row.
+        let mut rows: Vec<_> = before.split('\n').map(str::to_owned).collect();
+        let at = rows.iter().position(|row| row.trim() == marker).unwrap();
+        assert!(rows[at + 1].trim().is_empty());
+        rows[at + 1] = console_row("  an ordinary line below the marker");
+        let line_below = rows.join("\n");
+        let fixture_prompt = format!("body\n{marker}");
+        let placeholders = |suffix: &str| {
+            frame(&format!(
+                "[Pasted Content 1200 chars]\n[Pasted Content 1200 chars] {suffix}\n{marker}"
+            ))
+        };
+        let placeholder_prompt = format!("{}\n{}\n{marker}", "a".repeat(1200), "b".repeat(1200));
+        [
+            (
+                "notice drawn",
+                no_notice,
+                notice_drawn,
+                fixture_prompt.clone(),
+                true,
+            ),
+            (
+                "line below the marker",
+                before,
+                line_below,
+                fixture_prompt,
+                false,
+            ),
+            (
+                "placeholder suffix",
+                placeholders("#2"),
+                placeholders("#3"),
+                placeholder_prompt,
+                false,
+            ),
+        ]
+    };
+    // Every case runs before the comparison, so a failure shows all three outcomes.
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for index in 0..3 {
+        let (mut io, claim, _) = Fake::new();
+        let (case, accepted, changed, prompt, submitted) =
+            cases(&io.token).into_iter().nth(index).unwrap();
+        io.screens = [accepted].into();
+        io.fallback = changed.clone();
+        io.guard_sees = [changed].into();
+        let result = run_unsent(&mut io, &prompt);
+        let refused = result.as_ref().is_err_and(|error| {
+            error
+                .error()
+                .to_string()
+                .contains("composer changed before guarded submission")
+        });
+        let guards = io.calls.iter().filter(|c| **c == "submit").count();
+        outcomes.push((case, io.returns.len(), refused, guards));
+        expected.push((
+            case,
+            usize::from(submitted),
+            !submitted,
+            1 + usize::from(submitted),
+        ));
+        settle(claim, result);
+    }
+    assert_eq!(outcomes, expected);
 }
 
 #[test]

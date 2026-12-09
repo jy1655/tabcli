@@ -120,13 +120,16 @@ hint-like draft line (such as `enter confirm · esc skip` quoted in a prompt) or
 action word on its own draft line (such as `quit`, `back` or `confirm`) is refused
 as unresolved UI: rephrase the line or press Enter yourself after checking the surface.
 TAB then requests one guarded Return: the helper compares the entire accepted screen and
-writes no Return if it changed. TAB requests it no sooner than one second after it first read
-the complete draft, because Codex 0.175.0 does not submit on a Return it reads within 120 ms of
-the last pasted character, even after it has drawn the paste. After a changed
-screen TAB reads the screen again and guards it only when it shows the same draft; another
-draft ends the delivery without a Return. Those reads, the guards and their locked write
-checks expire ten seconds after that first read. Injected text and Return helpers also check the addressed claim,
-session status and original expiry under the lifecycle lock immediately at dispatch. This assumes no
+writes no Return if it changed. TAB requests it no sooner than one second after the read that
+first showed the complete draft returned, because Codex 0.175.0 does not submit on a Return it
+reads within 120 ms of the last pasted character, even after it has drawn the paste. After a
+guard found the screen changed, TAB guards again only a screen that differs from the accepted
+one in footer rows below the composer (status line, hint line, warning notice, or a blank row
+there); any other difference ends the delivery without a Return. No Return is written later
+than ten seconds after that first read returned. Injected text and Return helpers also check
+the addressed claim, session status and expiry under the lifecycle lock immediately at
+dispatch; for the Return the expiry is the earlier of the request deadline and that ten-second
+window. Diagnostics name the composer's class and segment counts, never its text. This assumes no
 concurrent human input; screen comparison is not atomic with a TUI transition. A clipped or
 wrapped marker with no recognized footer remains unconfirmed.
 The UI recognizer is pinned to Codex 0.163.0 forms at the 120-column console widths of both
