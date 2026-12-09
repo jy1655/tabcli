@@ -251,7 +251,8 @@ fn readiness_timeout_with(directory: &Path, env: &crate::native::consent::Enviro
     if matches!(
         super::trust::workspace_trust(&manifest.workspace, env, None),
         Ok(crate::native::consent::Trust::Absent | crate::native::consent::Trust::Declined)
-    ) {
+    ) && !super::trust::repository_is_trusted(&manifest.workspace, env)
+    {
         message.push_str(&format!(
             "; Claude's own store records no trust for workspace {}, so the session may be waiting at Claude's workspace trust dialog: read it with `{} screen {}` and answer it in the managed terminal",
             terminal_safe_text(&manifest.workspace.to_string_lossy(), false),

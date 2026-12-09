@@ -2,9 +2,29 @@
 
 - TAB reads Claude's workspace entry first and checks its Git scope only for an accepted entry.
   A prospective Claude grant from another provider and a Claude dialog key also require exact scope.
-  A regular `.git` file in the launch folder establishes that folder as its own top level
-  without running Git. With a `.git` directory, Git decides the scope only when an ancestor
-  contains a `.git` entry.
+  See the [filesystem scope rules](trust.md) for exact consent.
+- Before spawning Claude for a fresh launch or reopen, TAB records the launch workspace and
+  its scope once in the private session record `claude-dialog-scope.json`, and later scope
+  observations can only withdraw eligibility for an automatic answer for the rest of that wait.
+  TAB does not see a change to a `.git` entry in the launch folder or one of its ancestors
+  that occurs after the record is written and is undone before the next scope observation,
+  and these checks do not defend against a writer in those folders during launch.
+  Claude Code 2.1.332 on Linux (observed 2026-12-09) kept the main working tree as the
+  approval scope after the linked worktree's `.git` file was removed.
+  Only a launch with its own `.git` directory or with no `.git` entry in its folder or any
+  ancestor can qualify for a key. Missing, unreadable, or mismatched scope evidence leaves it
+  manual.
+- TAB leaves the repository-variant launch dialog in a linked worktree for the user to answer.
+  Claude Code 2.1.340 on Linux (observed 2026-12-09) saves the approval under the main working
+  tree. Its worktree dialog lists the main tree's pre-approvals from
+  `.claude/settings.local.json` and omits the warnings for hooks and environment variables
+  declared in the main tree's `.claude/settings.json`.
+  A dialog that shows only the launch path for a folder with a regular `.git` file also
+  stays manual.
+- For a verified linked worktree, Claude's trust entry for the main working tree can satisfy
+  the dialog wait. On POSIX this lookup excludes a main working tree whose path contains a
+  literal backslash. TAB records a confirmed response only after sending its guarded key and
+  reading Claude's accepted entry for the launch folder.
 - Native Windows workspace approval is a bounded best-effort console fallback, derived
   from Claude Code 2.1.302's 150 ms input guard. The exact full dialog must be observed
   unchanged for one second before one combined Down/Enter response (or Enter when Yes
