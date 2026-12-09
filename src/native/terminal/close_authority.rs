@@ -581,7 +581,7 @@ pub(in crate::native) fn decide(
             }
             // The close that recorded the intent may finish without signalling anything
             // again, and only once the incarnation it verified no longer exists. A live
-            // or uninspectable incarnation keeps the rules below; a reused PID alone
+            // incarnation or one that cannot be judged keeps the rules below; a reused PID alone
             // grants nothing outside this exact-intent route. A kind whose core keeps its
             // terminals needs no intent: a gone owner's close proves the terminal by its
             // creation record on every OS (`owner_exit`).

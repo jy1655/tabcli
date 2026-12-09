@@ -195,8 +195,8 @@ impl<'a> Recorded<'a> {
 
     /// The refusal of a close on the creation record for a running terminal: TAB does not end
     /// it (the owner's decision of 2026-11-26). It says what TAB established (it could not
-    /// verify a live owner of this session, and why when the owner record or its process could
-    /// not be read), names the recorded core, and names what works, in this platform's `hc`
+    /// verify a live owner of this session, and why when the owner record could not be read or
+    /// its process could not be judged), names the recorded core, and names what works, in this platform's `hc`
     /// form on the recorded endpoint: look at the terminal, check the core and the session
     /// directory as the guide says, end the terminal there or wait for it to finish, then close
     /// the session again, which removes the finished terminal.

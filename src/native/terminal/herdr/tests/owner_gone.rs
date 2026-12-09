@@ -1917,7 +1917,7 @@ fn an_uninspectable_owner_process_never_strands_the_session() {
         (
             "this session's record",
             complete_owner(),
-            Some("its owner's process could not be inspected: owner inspection failed"),
+            Some("its owner's process could not be judged: owner inspection failed"),
         ),
         ("another session's record", foreign, None),
         ("an unbound record", unbound, None),

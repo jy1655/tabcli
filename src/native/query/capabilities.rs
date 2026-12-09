@@ -243,7 +243,7 @@ fn owner_control_gate(
     match owner {
         OwnerJudgment::Bound(attestation) => match requirement(attestation) {
             OwnerRequirement::Met | OwnerRequirement::Gone => Ok(()),
-            // The identity could not be read; its projection carries why.
+            // The identity could not be judged; its projection carries why.
             OwnerRequirement::Uninspected => Err(Stop::unknown(
                 "owner_unverified",
                 session::OwnerObservation::from(attestation).error,

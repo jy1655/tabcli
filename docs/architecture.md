@@ -785,7 +785,7 @@ Windows Repair retains an active managed console for explicit Close and settles 
 or failed session from its Records. When the Herdr core proves the terminal absent, explicit Close
 on macOS and Linux ends the live attested owner's foreground process group and settles the session.
 On Windows, Close ends the recorded provider and then the wrapper and settles after confirming
-their exits. If a validly recorded provider could still be live and cannot be inspected, Close
+their exits. If a validly recorded provider could still be live and its identity cannot be verified, Close
 retains the handle and ends neither process. Windows has no foreground process group, and TAB
 places the interactive provider in no job object, so descendants can survive
 ([#461](https://github.com/jy1655/tabcli/issues/461)).

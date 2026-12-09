@@ -60,8 +60,8 @@ pub(in crate::native) fn core_retains_finished(kind: TerminalKind) -> bool {
 /// here permits that, and nothing about the owner permits or refuses anything on this path.
 /// The evidence says why the close runs, and, for messages only: the PID of this session's
 /// owner when the OS reported its recorded process gone (the closed record's diagnosis), and
-/// why a live owner could not be verified when the owner record or its process could not be
-/// read (the refusal of a running terminal).
+/// why a live owner could not be verified when the owner record could not be read or its
+/// process could not be judged (the refusal of a running terminal).
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", windows)),
@@ -91,8 +91,8 @@ impl CreationEvidence {
             .map(crate::native::session::close::gone_owner_reason)
     }
 
-    /// Why a live owner of this session could not be verified, when the owner record or its
-    /// process could not be read.
+    /// Why a live owner of this session could not be verified, when the owner record could not
+    /// be read or its process could not be judged.
     pub(in crate::native::terminal) fn unverified(&self) -> Option<&str> {
         self.unverified.as_deref()
     }
@@ -145,7 +145,7 @@ pub(super) enum CoreKept {
 /// every other case the close on the creation record applies, which never ends a running
 /// terminal: a record that cannot be read, none, one that cannot be decoded, another session's
 /// or an unbound one (whose process is not inspected), a contradictory one, a process that
-/// cannot be inspected, a PID-only record of a live process, a gone process. Nothing about the
+/// cannot be judged, a PID-only record of a live process, a gone process. Nothing about the
 /// owner refuses a finished or absent terminal.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) fn core_kept(
@@ -199,9 +199,7 @@ pub(super) fn core_kept(
         }
         ProcessObservation::Unknown(reason) => created(
             None,
-            Some(format!(
-                "its owner's process could not be inspected: {reason}"
-            )),
+            Some(format!("its owner's process could not be judged: {reason}")),
         ),
         ProcessObservation::Live(Attested::PidOnly) => created(None, None),
         // For the diagnosis only.
