@@ -146,15 +146,18 @@ fn sessions_query(
             }
             let terminal = Reader::open_unchecked(&directory).terminal().ok();
             // Observation only, whether or not this listing repaired above.
+            let mut reference_budget =
+                session::origin::ReadBudget::for_query(None, origin_environment.clock);
+            let reference = session::origin::read_reference(
+                &Reader::open_unchecked(&directory),
+                &mut reference_budget,
+                origin_environment.clock,
+            );
             let mut origin_budget =
                 session::origin::ReadBudget::for_query(None, origin_environment.clock);
             let origin = session::origin::observe(
                 root,
-                session::origin::read_reference(
-                    &Reader::open_unchecked(&directory),
-                    &mut origin_budget,
-                    origin_environment.clock,
-                ),
+                reference,
                 &mut origin_budget,
                 &mut origin_environment,
             );
