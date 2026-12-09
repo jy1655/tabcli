@@ -1,7 +1,7 @@
 //! Follow-up input to a managed session.
 use super::args::{
-    CommonStartOptions, OptionSet, ValidatedStartOptions, option_value, parse_common_start_option,
-    set_once, validate_start_options,
+    CommonStartOptions, OptionSet, ValidatedStartOptions, parse_common_start_option, set_once,
+    text_option_value, validate_start_options,
 };
 use crate::native::reopen::{
     read_resumed_from, refuse_follow_up_to_shared_conversation, reopen_refusal_gate,
@@ -15,6 +15,7 @@ use crate::native::{
 };
 use agent_bridge::{FirstPartyCli, checked_deadline_from};
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -28,9 +29,10 @@ pub(crate) struct TellRequest {
     pub(super) context_results: Vec<context::ContextResultRef>,
 }
 
-pub(super) fn parse(args: &[String]) -> Result<NativeCommand> {
+pub(super) fn parse(args: &[OsString]) -> Result<NativeCommand> {
     let (id, options) = args.split_first().context("tell requires one session id")?;
-    require_valid_session_id(id)?;
+    let id = id.to_string_lossy();
+    require_valid_session_id(&id)?;
     let mut parsed = CommonStartOptions::default();
     let mut context_results = Vec::new();
     let mut context_mode = None;
@@ -41,15 +43,15 @@ pub(super) fn parse(args: &[String]) -> Result<NativeCommand> {
         if parse_common_start_option(options, &mut index, &mut parsed, OptionSet::FollowUp)? {
             continue;
         }
-        match options[index].as_str() {
+        match options[index].to_string_lossy().as_ref() {
             "--context-mode" => set_once(
                 &mut context_mode,
-                context::parse_mode(option_value(options, &mut index, "--context-mode")?)?,
+                context::parse_mode(&text_option_value(options, &mut index, "--context-mode")?)?,
                 "--context-mode",
             )?,
             "--context-result" => context::push_option(
                 &mut context_results,
-                option_value(options, &mut index, "--context-result")?,
+                &text_option_value(options, &mut index, "--context-result")?,
             )?,
             option => bail!("unknown tell option: {option}"),
         }
@@ -64,7 +66,7 @@ pub(super) fn parse(args: &[String]) -> Result<NativeCommand> {
         ..
     } = validate_start_options(parsed, "tell")?;
     Ok(NativeCommand::Tell(TellRequest {
-        id: id.to_owned(),
+        id: id.into_owned(),
         prompt,
         timeout: timeout.unwrap_or(Duration::from_secs(DEFAULT_TIMEOUT_SECS)),
         detach,

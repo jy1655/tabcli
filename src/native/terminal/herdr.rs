@@ -53,10 +53,15 @@ mod unix;
 #[cfg(any(windows, test))]
 mod windows_endpoint;
 
-#[cfg(windows)]
-pub(in crate::native::terminal) use pipe::Installed;
-#[cfg(unix)]
-pub(in crate::native::terminal) use unix::Installed;
+pub(in crate::native::terminal) struct Installed {
+    endpoint: Option<PathBuf>,
+}
+
+impl Installed {
+    pub(super) const fn discovery() -> Self {
+        Self { endpoint: None }
+    }
+}
 
 const HOST_COMMAND: &str = TerminalKind::Herdr.registration().host_command;
 const GENERATION: u64 = 1;
@@ -962,7 +967,7 @@ fn caller_on(core: &dyn Core, linked: &mut Linked<'_>, deadline: Instant) -> Res
     let Some(observed) = get(linked, &address, deadline)? else {
         return Ok(Caller::Outside(format!(
             "HC_TERMINAL_ID names {address}, which the Herdr Core at {} does not hold",
-            linked.socket().display()
+            linked.socket()
         )));
     };
     let (State::Live, Some(program)) = (observed.state, observed.pid) else {
@@ -1011,14 +1016,14 @@ fn caller_on(core: &dyn Core, linked: &mut Linked<'_>, deadline: Instant) -> Res
 }
 
 /// Automatic selection requires a verified caller before creating any Session records.
-fn verify_caller(core: &dyn Core, deadline: Instant) -> Result<()> {
+fn verify_caller(core: &dyn Core, deadline: Instant) -> Result<PathBuf> {
     let verify = || {
         remaining(deadline)?;
         let endpoint = core.endpoint(deadline)?;
         remaining(deadline)?;
         let mut linked = link(core, &endpoint, None, deadline)?;
         match caller_on(core, &mut linked, deadline)? {
-            Caller::Verified(_) => Ok(()),
+            Caller::Verified(_) => Ok(endpoint),
             Caller::Outside(reason) | Caller::Unverified(reason) => bail!(reason),
         }
     };
@@ -1027,11 +1032,19 @@ fn verify_caller(core: &dyn Core, deadline: Instant) -> Result<()> {
     ))
 }
 
-pub(in crate::native::terminal) fn verify_caller_terminal() -> Result<()> {
+fn caller_deadline() -> Result<Instant> {
     let limit = deadline_after(CALLER_TIMEOUT)?;
-    let deadline = crate::native::session_start::deadline::current()
-        .map_or(limit, |request| request.min(limit));
-    verify_caller(&Installed, deadline)
+    Ok(crate::native::session_start::deadline::current()
+        .map_or(limit, |request| request.min(limit)))
+}
+
+/// Discover and validate the endpoint without connecting. Opening uses this same path.
+pub(super) fn prepare_launch_endpoint(deadline: Instant) -> Result<PathBuf> {
+    Installed::discovery().endpoint(deadline)
+}
+
+pub(super) fn verify_caller_terminal() -> Result<PathBuf> {
+    verify_caller(&Installed::discovery(), caller_deadline()?)
 }
 
 /// The launch host's check, registered for Herdr: the bound surface names the terminal that
@@ -1079,8 +1092,15 @@ pub(in crate::native::terminal) struct Adapter<C: Core> {
 pub(in crate::native::terminal) type InstalledAdapter = Adapter<Installed>;
 impl Adapter<Installed> {
     /// The adapter over the running Herdr Core's endpoint and this machine's processes.
+    #[cfg(all(target_os = "macos", test))]
     pub(super) const fn installed() -> Self {
-        Self { core: Installed }
+        Self::installed_with_endpoint(None)
+    }
+
+    pub(super) const fn installed_with_endpoint(endpoint: Option<PathBuf>) -> Self {
+        Self {
+            core: Installed { endpoint },
+        }
     }
 }
 #[cfg(test)]

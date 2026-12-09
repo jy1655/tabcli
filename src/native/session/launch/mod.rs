@@ -241,16 +241,24 @@ pub(in crate::native) fn log(store: &Store, message: &str) {
     })();
 }
 
+pub(in crate::native) fn start_deadline(
+    now: Instant,
+    request_deadline: Option<Instant>,
+    spent: Duration,
+) -> Instant {
+    let limit = now + START_TIMEOUT.saturating_sub(spent);
+    request_deadline.map_or(limit, |request| request.clamp(now, limit))
+}
+
 pub(in crate::native) fn begin(
     store: &Store,
     token: &str,
     request_deadline: Instant,
 ) -> Result<Instant> {
     let directory = store.directory();
-    let budget = request_deadline
-        .saturating_duration_since(Instant::now())
-        .min(START_TIMEOUT);
-    let deadline = Instant::now() + budget;
+    let now = Instant::now();
+    let deadline = start_deadline(now, Some(request_deadline), Duration::ZERO);
+    let budget = deadline.duration_since(now);
     let _lock = Store::open_unchecked(directory).lock()?;
     Store::open_unchecked(directory)
         .record(CoreRecord::Launch)

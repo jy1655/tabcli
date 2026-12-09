@@ -8,7 +8,7 @@ pub(in crate::native) use super::posix_ownership as ownership;
 pub(in crate::native) mod process;
 pub(in crate::native) mod shell_environment;
 
-use std::{env, time::Instant};
+use std::{env, path::PathBuf, time::Instant};
 #[cfg(test)]
 use std::{path::Path, time::Duration};
 
@@ -74,6 +74,7 @@ pub(super) struct Dispatch<I, T, G, Z, W, H = herdr::InstalledAdapter> {
     herdr: H,
 }
 
+#[cfg(test)]
 impl<I, T, G, Z, W> Dispatch<I, T, G, Z, W> {
     pub(super) const fn new(iterm2: I, apple_terminal: T, ghostty: G, wezterm: Z, warp: W) -> Self {
         Self::with_herdr(
@@ -140,13 +141,22 @@ type InstalledDispatch = Dispatch<
     warp::InstalledAdapter,
 >;
 
-static INSTALLED_DISPATCH: InstalledDispatch = Dispatch::new(
-    iterm2::Adapter::installed(),
-    apple_terminal::Adapter::installed(),
-    ghostty::Adapter::installed(),
-    wezterm::Adapter::installed(),
-    warp::Adapter::installed(),
-);
+static INSTALLED_DISPATCH: InstalledDispatch = installed_dispatch(None);
+
+pub(super) fn installed_for_launch(endpoint: Option<PathBuf>) -> impl Adapters {
+    installed_dispatch(endpoint)
+}
+
+const fn installed_dispatch(endpoint: Option<PathBuf>) -> InstalledDispatch {
+    Dispatch::with_herdr(
+        iterm2::Adapter::installed(),
+        apple_terminal::Adapter::installed(),
+        ghostty::Adapter::installed(),
+        wezterm::Adapter::installed(),
+        warp::Adapter::installed(),
+        herdr::Adapter::installed_with_endpoint(endpoint),
+    )
+}
 
 /// The adapters over the installed terminals: `osascript` for iTerm2 and Terminal.app,
 /// Ghostty's scripting dictionary and `osascript`, the installed `wezterm`, the

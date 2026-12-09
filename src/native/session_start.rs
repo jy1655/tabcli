@@ -1,7 +1,7 @@
 //! One start operation; each source owns resolution, creation and provider-specific gates.
 use super::args::{
-    CommonStartOptions, OptionSet, ValidatedStartOptions, option_value, parse_common_start_option,
-    set_once, validate_start_options,
+    CommonStartOptions, OptionSet, ValidatedStartOptions, os_option_value,
+    parse_common_start_option, set_once, text_option_value, validate_start_options,
 };
 use crate::native::failure_kind::DeliveryUncertain;
 use crate::native::provider_installation::{check_provider_version_until, resolve_provider};
@@ -13,6 +13,7 @@ use crate::native::{
 };
 use agent_bridge::{FirstPartyCli, PUBLIC_COMMAND, checked_deadline_from};
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -29,11 +30,18 @@ pub(super) struct StartOptions {
     pub(super) json: bool,
 }
 
+struct HerdrEndpoint {
+    path: PathBuf,
+    // Explicit discovery spends the same launch budget as surface opening.
+    discovery_elapsed: Option<Duration>,
+}
+
 // In production, only `resolve_at` constructs a Resolved.
 pub(super) struct Resolved {
     // Attachments are applied, but delegation framing belongs to create.
     spec: SessionSpec,
     terminal_kind: terminal::TerminalKind,
+    endpoint: Option<HerdrEndpoint>,
     // The automatic fallback reason to log once the Session exists.
     herdr_refusal: Option<anyhow::Error>,
     // The initial-prompt Transport selected by post-probe surface admission, carried
@@ -63,6 +71,7 @@ impl Resolved {
         Self {
             spec,
             terminal_kind,
+            endpoint: None,
             herdr_refusal: None,
             initial_transport,
             context_sources,
@@ -94,6 +103,7 @@ impl Resolved {
                 created,
                 provider,
                 terminal_kind: self.terminal_kind,
+                endpoint: self.endpoint,
                 initial_transport: self.initial_transport,
                 context_sources: self.context_sources,
             },
@@ -106,6 +116,7 @@ pub(super) struct Prepared {
     pub(super) created: CreatedSession,
     pub(super) provider: FirstPartyCli,
     pub(super) terminal_kind: terminal::TerminalKind,
+    endpoint: Option<HerdrEndpoint>,
     pub(super) initial_transport: Box<dyn delivery::Transport>,
     pub(super) context_sources: Vec<requests::ContextSource>,
 }
@@ -291,17 +302,30 @@ pub(super) fn resolve_at(
         herdr_refusal,
     } = admit_choice(provider, surface, Some(&provider_version))?;
     // An automatic choice that ends on Herdr launches there only if its caller check passed.
-    if terminal_kind == terminal::TerminalKind::Herdr
+    let endpoint = if terminal_kind == terminal::TerminalKind::Herdr
         && matches!(surface, terminal::Selection::Herdr { .. })
     {
         match caller {
-            CallerCheck::Passed => {}
+            CallerCheck::Passed(path) => Some(HerdrEndpoint {
+                path,
+                discovery_elapsed: None,
+            }),
             CallerCheck::Failed(error) => return Err(error),
             CallerCheck::NotNeeded => {
                 bail!("the automatic choice of Herdr was not checked against its caller")
             }
         }
-    }
+    } else {
+        let discovery_started = Instant::now();
+        let launch_deadline =
+            launch::start_deadline(discovery_started, deadline::current(), Duration::ZERO);
+        terminal::prepare_launch_endpoint(terminal_kind, launch_deadline)?.map(|path| {
+            HerdrEndpoint {
+                path,
+                discovery_elapsed: Some(discovery_started.elapsed()),
+            }
+        })
+    };
     let requested_title = title.unwrap_or_else(|| {
         let workspace_name = workspace
             .file_name()
@@ -331,6 +355,7 @@ pub(super) fn resolve_at(
             prompt,
         },
         terminal_kind,
+        endpoint,
         initial_transport,
         context_sources,
         herdr_refusal,
@@ -338,7 +363,7 @@ pub(super) fn resolve_at(
     })
 }
 
-/// Paths embedded in a launch command must survive conversion to text exactly.
+/// Return the exact Unicode spelling of a path TAB records, sends, or opens by name.
 pub(in crate::native) fn launch_path_text<'a>(path: &'a Path, field: &str) -> Result<&'a str> {
     path.to_str()
         .with_context(|| format!("{field} path is not Unicode text"))
@@ -408,7 +433,7 @@ pub(super) enum CallerCheck {
     // Nothing to prove: an explicit choice, a choice outside hc, or an automatic choice the
     // provider takes on its fallback at every version.
     NotNeeded,
-    Passed,
+    Passed(PathBuf),
     // A check that failed where the provider's version decides the choice (Codex off
     // Windows): an automatic choice that ends on Herdr is refused with it, and one that the
     // version gives its fallback launches there.
@@ -450,7 +475,7 @@ pub(super) fn choose_launch_surface(
 pub(super) fn check_caller(
     selection: terminal::Selection,
     provider: Option<FirstPartyCli>,
-    verify: impl FnOnce(terminal::Selection) -> Result<()>,
+    verify: impl FnOnce(terminal::Selection) -> Result<PathBuf>,
 ) -> Result<CallerCheck> {
     if !matches!(selection, terminal::Selection::Herdr { .. }) {
         return Ok(CallerCheck::NotNeeded);
@@ -468,7 +493,7 @@ pub(super) fn check_caller(
     let outcome = verify(selection);
     deadline::before("using the Herdr caller check")?;
     match outcome {
-        Ok(()) => Ok(CallerCheck::Passed),
+        Ok(endpoint) => Ok(CallerCheck::Passed(endpoint)),
         Err(error) if version_decides => Ok(CallerCheck::Failed(error)),
         Err(error) => Err(error),
     }
@@ -670,12 +695,19 @@ impl Start {
         let expected_claim_token = initial_claim.token().to_owned();
         let receipt = initial_claim.receipt().clone();
         report.addressed(created.id.clone(), receipt.request_id.clone());
+        let endpoint = prepared.endpoint.as_ref();
+        let launch_deadline = endpoint
+            .and_then(|endpoint| endpoint.discovery_elapsed)
+            .map_or(deadline, |spent| {
+                launch::start_deadline(Instant::now(), Some(deadline), spent)
+            });
         let terminal_session = match launch::launcher::start(
             created,
             prepared.terminal_kind,
+            endpoint.map(|endpoint| endpoint.path.as_path()),
             &mut initial_claim,
             &expected_claim_token,
-            deadline,
+            launch_deadline,
         ) {
             Ok(surface) => surface,
             Err(error) => {
@@ -828,11 +860,12 @@ pub(crate) struct AskRequest {
     pub(crate) context_results: Vec<context::ContextResultRef>,
 }
 
-pub(super) fn parse_ask(args: &[String]) -> Result<NativeCommand> {
+pub(super) fn parse_ask(args: &[OsString]) -> Result<NativeCommand> {
     let (provider, options) = args
         .split_first()
         .context("ask requires codex, claude, agy, or pi")?;
-    let provider = FirstPartyCli::from_str(provider).map_err(anyhow::Error::msg)?;
+    let provider =
+        FirstPartyCli::from_str(&provider.to_string_lossy()).map_err(anyhow::Error::msg)?;
     let mut workspace = None;
     let mut parsed = CommonStartOptions::default();
     let mut context_results = Vec::new();
@@ -842,20 +875,20 @@ pub(super) fn parse_ask(args: &[String]) -> Result<NativeCommand> {
         if parse_common_start_option(options, &mut index, &mut parsed, OptionSet::Start)? {
             continue;
         }
-        match options[index].as_str() {
+        match options[index].to_string_lossy().as_ref() {
             "--workspace" => set_once(
                 &mut workspace,
-                PathBuf::from(option_value(options, &mut index, "--workspace")?),
+                PathBuf::from(os_option_value(options, &mut index, "--workspace")?),
                 "--workspace",
             )?,
             "--context-mode" => set_once(
                 &mut context_mode,
-                context::parse_mode(option_value(options, &mut index, "--context-mode")?)?,
+                context::parse_mode(&text_option_value(options, &mut index, "--context-mode")?)?,
                 "--context-mode",
             )?,
             "--context-result" => context::push_option(
                 &mut context_results,
-                option_value(options, &mut index, "--context-result")?,
+                &text_option_value(options, &mut index, "--context-result")?,
             )?,
             option => bail!("unknown ask option: {option}"),
         }

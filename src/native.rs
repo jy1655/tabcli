@@ -3,6 +3,7 @@ use crate::native::session::schema::{SESSION_SCHEMA, SessionManifest};
 use crate::native::session::{CoreRecord, Reader, SessionState, Store, launch, update_status};
 use agent_bridge::FirstPartyCli;
 use anyhow::{Context, Result, bail};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 #[cfg(test)]
@@ -54,7 +55,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 900;
 #[derive(Debug)]
 pub(crate) enum NativeCommand {
     Describe(describe::Request),
-    Consent(Vec<String>),
+    Consent(Vec<OsString>),
     Settings(Vec<String>),
     Ask(AskRequest),
     SelfTest(self_test::Request),
@@ -115,10 +116,15 @@ struct SessionSpec {
 
 pub(crate) struct CommandSpec {
     pub(crate) name: &'static str,
-    parse: fn(&str, &[String]) -> Result<NativeCommand>,
+    parse: Parser,
     // A public command is one with a contract, whose synopsis is the only source of its Usage lines.
     contract: Option<&'static describe::Contract>,
     failure: Option<failure_policy::Policy>,
+}
+
+enum Parser {
+    Text(fn(&str, &[String]) -> Result<NativeCommand>),
+    Native(fn(&[OsString]) -> Result<NativeCommand>),
 }
 
 impl CommandSpec {
@@ -132,7 +138,7 @@ impl CommandSpec {
 pub(crate) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "describe",
-        parse: |_, args| describe::parse(args),
+        parse: Parser::Text(|_, args| describe::parse(args)),
         failure: Some(failure_policy::Policy {
             parse_order: Some(0),
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -142,7 +148,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "ask",
-        parse: |_, args| session_start::parse_ask(args),
+        parse: Parser::Native(session_start::parse_ask),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::TurnReport,
@@ -152,7 +158,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "self-test",
-        parse: |_, args| self_test::parse(args),
+        parse: Parser::Native(self_test::parse),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Stderr(6),
@@ -162,7 +168,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "tell",
-        parse: |_, args| tell::parse(args),
+        parse: Parser::Native(tell::parse),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::TurnReport,
@@ -172,7 +178,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hold",
-        parse: |_, args| hold::parse(args),
+        parse: Parser::Text(|_, args| hold::parse(args)),
         failure: Some(failure_policy::Policy {
             parse_order: Some(1),
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -182,7 +188,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "cancel",
-        parse: |_, args| cancel::parse(args),
+        parse: Parser::Text(|_, args| cancel::parse(args)),
         failure: Some(failure_policy::Policy {
             parse_order: Some(2),
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -192,7 +198,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "reopen",
-        parse: |_, args| reopen::parse_reopen(args),
+        parse: Parser::Native(reopen::parse_reopen),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::TurnReport,
@@ -202,7 +208,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "sessions",
-        parse: |_, args| sessions::parse(args),
+        parse: Parser::Native(sessions::parse),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Stderr(2),
@@ -212,7 +218,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "status",
-        parse: |_, args| query::status::parse(args),
+        parse: Parser::Native(query::status::parse),
         failure: Some(failure_policy::Policy {
             parse_order: Some(5),
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -222,7 +228,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspect",
-        parse: |_, args| query::parse_inspect(args),
+        parse: Parser::Text(|_, args| query::parse_inspect(args)),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -232,7 +238,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "screen",
-        parse: |_, args| query::screen::parse(args),
+        parse: Parser::Text(|_, args| query::screen::parse(args)),
         failure: Some(failure_policy::Policy {
             parse_order: Some(3),
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -242,7 +248,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "result",
-        parse: |_, args| query::parse_result(args),
+        parse: Parser::Text(|_, args| query::parse_result(args)),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -252,7 +258,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "wait",
-        parse: |_, args| query::wait::parse(args),
+        parse: Parser::Text(|_, args| query::wait::parse(args)),
         failure: Some(failure_policy::Policy {
             parse_order: Some(4),
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -262,7 +268,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "search",
-        parse: |_, args| query::search::parse_search(args),
+        parse: Parser::Native(query::search::parse_search),
         failure: Some(failure_policy::Policy {
             parse_order: Some(6),
             runtime: failure_policy::RuntimeFailure::Envelope,
@@ -272,7 +278,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "doctor",
-        parse: |_, args| doctor::parse_args(args),
+        parse: Parser::Text(|_, args| doctor::parse_args(args)),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Stderr(5),
@@ -282,7 +288,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "consent",
-        parse: |_, args| parse_consent(args),
+        parse: Parser::Native(parse_consent),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Stderr(0),
@@ -292,7 +298,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "settings",
-        parse: |_, args| parse_settings(args),
+        parse: Parser::Text(|_, args| parse_settings(args)),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Stderr(1),
@@ -302,7 +308,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "prune-sessions",
-        parse: |_, args| prune::parse(args),
+        parse: Parser::Text(|_, args| prune::parse(args)),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Stderr(3),
@@ -312,7 +318,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "close-session",
-        parse: |_, args| close::parse(args),
+        parse: Parser::Text(|_, args| close::parse(args)),
         failure: Some(failure_policy::Policy {
             parse_order: None,
             runtime: failure_policy::RuntimeFailure::Stderr(4),
@@ -322,73 +328,89 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "native-session",
-        parse: |_, args| parse_session(args),
+        parse: Parser::Text(|_, args| parse_session(args)),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: "native-hook",
-        parse: |_, args| hook::parse(args),
+        parse: Parser::Text(|_, args| hook::parse(args)),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: "native-provider-control",
-        parse: |_, args| parse_provider_control(args),
+        parse: Parser::Text(|_, args| parse_provider_control(args)),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: "native-console-control",
-        parse: |_, args| console_control::parse(args),
+        parse: Parser::Text(|_, args| console_control::parse(args)),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: terminal::host::CONSOLE_HOST_COMMAND,
-        parse: |command, rest| terminal::host::parse(command, rest).map(NativeCommand::Host),
+        parse: Parser::Text(|command, rest| {
+            terminal::host::parse(command, rest).map(NativeCommand::Host)
+        }),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: terminal::host::ITERM2_HOST_COMMAND,
-        parse: |command, rest| terminal::host::parse(command, rest).map(NativeCommand::Host),
+        parse: Parser::Text(|command, rest| {
+            terminal::host::parse(command, rest).map(NativeCommand::Host)
+        }),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: terminal::host::APPLE_TERMINAL_HOST_COMMAND,
-        parse: |command, rest| terminal::host::parse(command, rest).map(NativeCommand::Host),
+        parse: Parser::Text(|command, rest| {
+            terminal::host::parse(command, rest).map(NativeCommand::Host)
+        }),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: terminal::host::WEZTERM_HOST_COMMAND,
-        parse: |command, rest| terminal::host::parse(command, rest).map(NativeCommand::Host),
+        parse: Parser::Text(|command, rest| {
+            terminal::host::parse(command, rest).map(NativeCommand::Host)
+        }),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: terminal::host::HERDR_HOST_COMMAND,
-        parse: |command, rest| terminal::host::parse(command, rest).map(NativeCommand::Host),
+        parse: Parser::Text(|command, rest| {
+            terminal::host::parse(command, rest).map(NativeCommand::Host)
+        }),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: terminal::host::GHOSTTY_HOST_COMMAND,
-        parse: |command, rest| terminal::host::parse(command, rest).map(NativeCommand::Host),
+        parse: Parser::Text(|command, rest| {
+            terminal::host::parse(command, rest).map(NativeCommand::Host)
+        }),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: terminal::host::WARP_HOST_COMMAND,
-        parse: |command, rest| terminal::host::parse(command, rest).map(NativeCommand::Host),
+        parse: Parser::Text(|command, rest| {
+            terminal::host::parse(command, rest).map(NativeCommand::Host)
+        }),
         contract: None,
         failure: None,
     },
     CommandSpec {
         name: terminal::host::TMUX_HOST_COMMAND,
-        parse: |command, rest| terminal::host::parse(command, rest).map(NativeCommand::Host),
+        parse: Parser::Text(|command, rest| {
+            terminal::host::parse(command, rest).map(NativeCommand::Host)
+        }),
         contract: None,
         failure: None,
     },
@@ -401,27 +423,37 @@ pub(crate) fn is_command(value: &str) -> bool {
 pub(crate) fn parse_args<I, S>(args: I) -> Result<NativeCommand>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
     let args = args
         .into_iter()
         .map(|value| value.as_ref().to_owned())
         .collect::<Vec<_>>();
     let (command, rest) = args.split_first().context("native command is required")?;
+    let command = command.to_string_lossy();
     let entry = COMMANDS
         .iter()
-        .find(|entry| entry.name == command)
+        .find(|entry| entry.name == command.as_ref())
         .with_context(|| format!("unknown native command: {command}"))?;
-    let parsed = (entry.parse)(command, rest);
+    let text_args = || {
+        rest.iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let parsed = match entry.parse {
+        Parser::Native(parse) => parse(rest),
+        Parser::Text(parse) => parse(&command, &text_args()),
+    };
     if let Err(error) = &parsed
         && let Some(policy) = entry.failure
+        && policy.parse_order.is_some()
     {
         policy.emit_parse_failure(rest, error)?;
     }
     parsed
 }
 
-fn parse_consent(rest: &[String]) -> Result<NativeCommand> {
+fn parse_consent(rest: &[OsString]) -> Result<NativeCommand> {
     Ok(NativeCommand::Consent(rest.to_vec()))
 }
 

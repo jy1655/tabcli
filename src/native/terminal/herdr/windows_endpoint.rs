@@ -46,59 +46,59 @@ fn nonempty(value: &Option<OsString>) -> Option<&OsString> {
     value.as_ref().filter(|value| !value.is_empty())
 }
 
-/// The pipe of the core that `hc` addresses from these inputs. A session name `hc` would
-/// refuse, a configuration it cannot read and a name that is not a local pipe are refused:
-/// TAB never guesses another endpoint. hc falls back to `C:\` for a missing profile;
-/// TAB refuses instead of reading a configuration from there.
+#[cfg(test)]
 pub(super) fn resolve_pipe(
     inputs: &WindowsEndpointInputs,
     config_socket: &dyn Fn(&Path) -> Result<Option<String>>,
 ) -> Result<PathBuf> {
-    let session = core_session(inputs.hc_session.as_deref())?;
-    let chosen = match nonempty(&inputs.hc_socket) {
-        Some(socket) => Some(PathBuf::from(socket)),
-        None => {
-            let config_home = match (
-                nonempty(&inputs.xdg_config_home),
-                nonempty(&inputs.appdata),
-                nonempty(&inputs.userprofile),
-            ) {
-                (Some(config), _, _) => PathBuf::from(config),
-                (None, Some(appdata), _) => PathBuf::from(appdata),
-                (None, None, Some(profile)) => {
-                    PathBuf::from(profile).join("AppData").join("Roaming")
-                }
-                (None, None, None) => bail!(
-                    "neither APPDATA nor USERPROFILE is set, so the Herdr Core configuration cannot be located"
-                ),
-            };
-            config_socket(&config_home.join("herdr-core").join("config.toml"))?.map(PathBuf::from)
-        }
-    };
-    let pipe = match chosen {
-        Some(pipe) => pipe,
-        None => {
-            let user: String = inputs
-                .username
-                .as_deref()
-                .unwrap_or_default()
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .collect();
-            PathBuf::from(format!(
-                "{LOCAL_PIPE_PREFIX}herdr-core-{user}-{session}.sock"
-            ))
-        }
-    };
+    let pipe = select_pipe(inputs, config_socket)?;
     local_pipe_name(&pipe)?;
     Ok(pipe)
 }
 
+/// The pipe of the core that hc addresses. hc falls back to `C:\` for a missing profile.
+/// TAB refuses instead of reading a configuration from there.
+pub(super) fn select_pipe(
+    inputs: &WindowsEndpointInputs,
+    config_socket: &dyn Fn(&Path) -> Result<Option<String>>,
+) -> Result<PathBuf> {
+    if let Some(socket) = nonempty(&inputs.hc_socket) {
+        let pipe = PathBuf::from(socket);
+        crate::native::session_start::launch_path_text(&pipe, "HC_SOCKET")?;
+        core_session(inputs.hc_session.as_deref())?;
+        return Ok(pipe);
+    }
+    let session = core_session(inputs.hc_session.as_deref())?;
+    let config_home = match (
+        nonempty(&inputs.xdg_config_home),
+        nonempty(&inputs.appdata),
+        nonempty(&inputs.userprofile),
+    ) {
+        (Some(config), _, _) => PathBuf::from(config),
+        (None, Some(appdata), _) => PathBuf::from(appdata),
+        (None, None, Some(profile)) => PathBuf::from(profile).join("AppData").join("Roaming"),
+        (None, None, None) => bail!(
+            "neither APPDATA nor USERPROFILE is set, so the Herdr Core configuration cannot be located"
+        ),
+    };
+    if let Some(pipe) = config_socket(&config_home.join("herdr-core").join("config.toml"))? {
+        return Ok(PathBuf::from(pipe));
+    }
+    let user: String = inputs
+        .username
+        .as_deref()
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    Ok(PathBuf::from(format!(
+        "{LOCAL_PIPE_PREFIX}herdr-core-{user}-{session}.sock"
+    )))
+}
+
 /// The name after `\\.\pipe\` of a local pipe; anything else is refused.
 pub(super) fn local_pipe_name(pipe: &Path) -> Result<&str> {
-    let text = pipe
-        .to_str()
-        .with_context(|| format!("the Herdr Core pipe {} is not text", pipe.display()))?;
+    let text = crate::native::session_start::launch_path_text(pipe, "Herdr Core pipe")?;
     let name = text
         .get(..LOCAL_PIPE_PREFIX.len())
         .filter(|prefix| prefix.eq_ignore_ascii_case(LOCAL_PIPE_PREFIX))

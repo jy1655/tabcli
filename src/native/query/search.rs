@@ -1,7 +1,10 @@
 //! Budgeted substring search over published results.
 use super::observe_snapshot_with;
 use crate::native::NativeCommand;
-use crate::native::args::{WorkspaceScope, option_value, set_flag_once, set_once, workspace_scope};
+use crate::native::args::{
+    WorkspaceScope, set_flag_once, set_once, text_option_value, workspace_option_value,
+    workspace_scope,
+};
 use crate::native::envelope;
 use crate::native::session::Reader;
 use crate::native::session::enumerate::{CheckOrder, Fault, Scope, enumerate};
@@ -12,6 +15,7 @@ use agent_bridge::{FirstPartyCli, PUBLIC_COMMAND, terminal_safe_text};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -56,7 +60,7 @@ pub(crate) struct SearchRequest {
 }
 
 /// Parse only; the command registry owns structured argument-failure output.
-pub(in crate::native) fn parse_search(args: &[String]) -> Result<NativeCommand> {
+pub(in crate::native) fn parse_search(args: &[impl AsRef<OsStr>]) -> Result<NativeCommand> {
     parse_search_options(args)
 }
 
@@ -78,8 +82,9 @@ fn search_error_value(query: Option<&String>, error: &anyhow::Error) -> Value {
     )
 }
 
-fn parse_search_options(args: &[String]) -> Result<NativeCommand> {
+fn parse_search_options(args: &[impl AsRef<OsStr>]) -> Result<NativeCommand> {
     let (query, options) = args.split_first().context("search requires a query")?;
+    let query = query.as_ref().to_string_lossy();
     if query.trim().is_empty() {
         bail!("search requires a non-empty query");
     }
@@ -91,21 +96,21 @@ fn parse_search_options(args: &[String]) -> Result<NativeCommand> {
     let mut json = false;
     let mut index = 0;
     while index < options.len() {
-        match options[index].as_str() {
+        match options[index].as_ref().to_string_lossy().as_ref() {
             "--workspace" => set_once(
                 &mut workspace,
-                PathBuf::from(option_value(options, &mut index, "--workspace")?),
+                workspace_option_value(options, &mut index)?,
                 "--workspace",
             )?,
             "--all-workspaces" => set_flag_once(&mut all_workspaces, "--all-workspaces")?,
             "--provider" => set_once(
                 &mut provider,
-                FirstPartyCli::from_str(option_value(options, &mut index, "--provider")?)
+                FirstPartyCli::from_str(&text_option_value(options, &mut index, "--provider")?)
                     .map_err(anyhow::Error::msg)?,
                 "--provider",
             )?,
             "--limit" => {
-                let value = option_value(options, &mut index, "--limit")?;
+                let value = text_option_value(options, &mut index, "--limit")?;
                 let parsed = value
                     .parse::<usize>()
                     .with_context(|| format!("invalid search limit: {value}"))?;
@@ -120,7 +125,7 @@ fn parse_search_options(args: &[String]) -> Result<NativeCommand> {
             // otherwise it is an unknown option like any other, and it can never raise the
             // budget above [`SEARCH_BYTE_BUDGET`].
             "--max-bytes" if search_test_aids_enabled() => {
-                let value = option_value(options, &mut index, "--max-bytes")?;
+                let value = text_option_value(options, &mut index, "--max-bytes")?;
                 let parsed = value
                     .parse::<u64>()
                     .with_context(|| format!("invalid search byte budget: {value}"))?;
@@ -137,7 +142,7 @@ fn parse_search_options(args: &[String]) -> Result<NativeCommand> {
     // Same canonical form that `sessions --workspace` compares against the manifest.
     let scope = SearchScope::from(workspace_scope("search", workspace, all_workspaces)?);
     Ok(NativeCommand::Search(SearchRequest {
-        query: query.clone(),
+        query: query.into_owned(),
         scope,
         provider,
         limit: limit.unwrap_or(SEARCH_DEFAULT_LIMIT),

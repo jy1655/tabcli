@@ -6,9 +6,9 @@ use crate::native::reopen::parse_reopen;
 use crate::native::session_start::parse_ask;
 use crate::native::{NativeCommand, tell, terminal};
 use anyhow::Result;
-use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::{ffi::OsString, fs};
 
 fn parse(command: &str, options: &[&str]) -> Result<NativeCommand> {
     let mut args = vec![
@@ -17,9 +17,9 @@ fn parse(command: &str, options: &[&str]) -> Result<NativeCommand> {
         } else {
             "session-source"
         }
-        .to_owned(),
+        .into(),
     ];
-    args.extend(options.iter().map(|s| (*s).to_owned()));
+    args.extend(options.iter().map(OsString::from));
     if command == "ask" {
         parse_ask(&args)
     } else {
@@ -174,7 +174,7 @@ fn positional_and_command_specific_matrix() {
         format!("session-{}", "a".repeat(89)),
     ] {
         assert_eq!(
-            parse_reopen(std::slice::from_ref(&value))
+            parse_reopen(&[value.clone().into()])
                 .unwrap_err()
                 .to_string(),
             format!("invalid TAB session id: {value:?}")
@@ -185,7 +185,7 @@ fn positional_and_command_specific_matrix() {
         "session-a_A9".into(),
         format!("session-{}", "a".repeat(88)),
     ] {
-        assert!(parse_reopen(&[value, "--prompt".into(), "x".into()]).is_ok());
+        assert!(parse_reopen(&[value.into(), "--prompt".into(), "x".into()]).is_ok());
     }
     for provider in ["codex", "claude", "agy", "pi"] {
         assert!(parse_ask(&[provider.into(), "--prompt".into(), "x".into()]).is_ok());
@@ -400,8 +400,8 @@ fn success_defaults_values_and_terminal_alias_matrix() {
 #[test]
 fn tell_rejects_session_shaping_options_as_unknown() {
     let tell_error = |options: &[&str]| {
-        let mut args = vec!["session-target".to_owned()];
-        args.extend(options.iter().map(|option| (*option).to_owned()));
+        let mut args = vec!["session-target".into()];
+        args.extend(options.iter().map(OsString::from));
         tell::parse(&args).unwrap_err().to_string()
     };
     for (option, value) in [
@@ -420,7 +420,7 @@ fn tell_rejects_session_shaping_options_as_unknown() {
             format!("unknown tell option: {option}")
         );
         // The follow-up set leaves the token where it stands, before any value is read.
-        let options = vec![option.to_owned()];
+        let options = vec![option.into()];
         let mut index = 0;
         assert!(
             !parse_common_start_option(

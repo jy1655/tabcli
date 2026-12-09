@@ -16,6 +16,23 @@
   `HC_SESSION`. An unreadable or unparsable config, an invalid session name, and a relative or
   too long path are refused, never guessed around. The socket must be this user's, in a
   directory others cannot write, served by a process of this user.
+  On every supported platform, TAB treats a non-Unicode `HC_SESSION` as absent and uses the
+  `default` session name, as hc does ([0.1.21 `paths.rs`](https://github.com/herdrdev/herdr-core/blob/v0.1.21/crates/herdr-core/src/paths.rs#L17-L18),
+  [0.1.23 `paths.rs`](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/paths.rs#L17-L18)).
+  With `XDG_RUNTIME_DIR` unset, the Unix runtime lookup uses the state directory whenever
+  `/run/user/<uid>` cannot be confirmed as a directory, as in hc.
+  When Unix discovery needs a home-based config or state default, TAB requires `HOME`.
+  When `HOME` is absent, Herdr Core 0.1.21 and 0.1.22 use `/`. Herdr Core 0.1.23 uses
+  the account's home directory when available and falls back to `/`
+  ([`platform/unix.rs`](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/platform/unix.rs#L142-L145)).
+- On every supported platform, TAB refuses a selected Herdr endpoint that is not Unicode text
+  before assessing workspace consent or creating a Session, and names the source of the path.
+  With either explicit or automatic Herdr selection, TAB discovers and validates the endpoint
+  before creating the new Session. The Unix socket path must be absolute and fit the system
+  limit. On Windows the named pipe must be local and fit the system limit.
+  Surface opening uses the endpoint selected during admission even if the configuration changes.
+  The core serving that path must pass the opening connection checks, even if it replaced
+  the core that answered the caller check.
 - Every action opens one connection, checks `hello` (generation 1, the six methods TAB
   uses and, for an existing handle, the recorded permanent `core.id`) and acts on that same
   connection. A missing or refusing socket or a different core id is unknown, never absence;
@@ -254,6 +271,8 @@
   otherwise refused with the check's error; one that takes the fallback ignores the check.
   The automatic caller check shares the earlier of the request deadline and ten seconds across
   configuration discovery, connection, core requests and the walk of parent processes.
+  Explicit Herdr discovery and surface opening share the launch budget, which lasts at most
+  30 seconds within the request deadline and reserves two seconds for surface cleanup.
   The deadline bounds waits, although decoding a reply received just before expiry, a
   configuration read or a parent lookup already in progress can finish later.
   On Windows, a cancelled pipe operation may return later because the system must finish
@@ -266,6 +285,8 @@
   (`retry_interrupted_launch_fence`) runs after the selection, the caller check and the
   lookup of the source directory, as in 0.4.49. Before this retry TAB checks the state root,
   executable and, when the manifest is readable, the source workspace for representable paths.
+  Automatic Herdr selection checks the endpoint as part of the caller check before the retry.
+  An explicit Herdr selection checks the endpoint after the retry.
   A manifest read error is returned after the retry. The judgment of the source's marker, the
   other source gates, the provider's reopen support and the rest of the resolution, the
   consent assessment included, can still refuse afterwards and leave that child `Failed`, as
@@ -295,6 +316,9 @@
   and digits of `USERNAME`. Only a local pipe (`\\.\pipe\<name>`, at most 256 characters) is
   accepted: another machine's pipe, a file or a socket path is refused. Where hc falls back to
   `C:\` for a missing profile, TAB refuses rather than read a configuration from there.
+  A non-Unicode `USERNAME` leaves the user component of the default pipe name empty, as in hc
+  ([0.1.21 `platform/windows.rs`](https://github.com/herdrdev/herdr-core/blob/v0.1.21/crates/herdr-core/src/platform/windows.rs#L352-L355),
+  [0.1.23 `platform/windows.rs`](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/platform/windows.rs#L375-L378)).
 - hc serves the pipe to SYSTEM and its own user only, rejects remote clients and labels it
   with its integrity level; its own client checks no server. TAB connects as hc does
   (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, so a server cannot act as TAB's user),

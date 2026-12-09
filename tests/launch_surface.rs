@@ -444,6 +444,84 @@ fn a_stale_caller_refuses_only_a_launch_that_uses_herdr() {
     }
 }
 
+fn explicit_herdr_endpoint_refusal(socket: &str, expected: &str) {
+    let fixture = Fixture::new();
+    let provider = fixture.printing("pi", "1.5.0");
+    let environment = fixture.homes();
+    let mut environment: Vec<_> = environment
+        .iter()
+        .map(|(name, path)| (*name, path.as_os_str()))
+        .collect();
+    environment.extend([
+        ("PATH", provider.as_os_str()),
+        ("HC_SOCKET", OsStr::new(socket)),
+    ]);
+    let output = fixture
+        .command_from(
+            &fixture.base,
+            &[
+                "ask",
+                "pi",
+                "--terminal",
+                "herdr",
+                "--prompt",
+                "fixture",
+                "--json",
+            ],
+            Caller::InheritedMarker,
+            &environment,
+        )
+        .output()
+        .unwrap();
+    let reply = refusal(output);
+    assert!(
+        !fixture.state_root().exists(),
+        "created the state root for an invalid endpoint: {reply}"
+    );
+    assert_eq!(error(&reply), expected, "{reply}");
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_herdr_refuses_a_relative_socket_before_session_creation() {
+    explicit_herdr_endpoint_refusal(
+        "relative.sock",
+        "the Herdr Core socket relative.sock is not an absolute path",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_herdr_refuses_a_long_socket_before_session_creation() {
+    let socket = format!("/{}.sock", "long".repeat(35));
+    explicit_herdr_endpoint_refusal(
+        &socket,
+        &format!("the Herdr Core socket {socket} is longer than this system allows"),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn explicit_herdr_refuses_a_remote_pipe_before_session_creation() {
+    let pipe = r"\\remote\pipe\tabcli-fixture";
+    explicit_herdr_endpoint_refusal(
+        pipe,
+        &format!(
+            r"the Herdr Core endpoint {pipe} is not a local named pipe (\\.\pipe\<name>); TAB connects to no other endpoint"
+        ),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn explicit_herdr_refuses_a_long_pipe_before_session_creation() {
+    let pipe = format!(r"\\.\pipe\{}", "long".repeat(70));
+    explicit_herdr_endpoint_refusal(
+        &pipe,
+        &format!("the Herdr Core pipe {pipe} is longer than Windows allows"),
+    );
+}
+
 // A reopen checks an automatic Herdr choice against its caller before it reads its source, as
 // in 0.4.49: inside a Herdr terminal whose caller cannot be verified it is refused there, even
 // for an absent source. An explicit Herdr is not checked, and the absent source is reported.

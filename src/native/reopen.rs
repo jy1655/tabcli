@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -730,18 +731,22 @@ pub(crate) struct ReopenRequest {
     pub(crate) json: bool,
 }
 
-pub(super) fn parse_reopen(args: &[String]) -> Result<NativeCommand> {
+pub(super) fn parse_reopen(args: &[OsString]) -> Result<NativeCommand> {
     let (id, options) = args
         .split_first()
         .context("reopen requires one closed session id")?;
-    require_valid_session_id(id)?;
+    let id = id.to_string_lossy();
+    require_valid_session_id(&id)?;
     let mut parsed = CommonStartOptions::default();
     let mut index = 0;
     while index < options.len() {
         if parse_common_start_option(options, &mut index, &mut parsed, OptionSet::Start)? {
             continue;
         }
-        bail!("unknown reopen option: {}", options[index]);
+        bail!(
+            "unknown reopen option: {}",
+            options[index].to_string_lossy()
+        );
     }
     let ValidatedStartOptions {
         prompt,
@@ -755,7 +760,7 @@ pub(super) fn parse_reopen(args: &[String]) -> Result<NativeCommand> {
         json,
     } = validate_start_options(parsed, "reopen")?;
     Ok(NativeCommand::Reopen(ReopenRequest {
-        id: id.to_owned(),
+        id: id.into_owned(),
         prompt,
         title,
         model,

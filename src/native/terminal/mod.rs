@@ -44,7 +44,11 @@ fn posix_installed() -> &'static dyn posix::Adapters {
     return &linux::INSTALLED;
 }
 
-use std::{path::Path, str::FromStr, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Instant,
+};
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 use anyhow::Context;
@@ -478,16 +482,29 @@ fn herdr_environment(marker: bool, term_program: Option<&str>) -> bool {
     marker && term_program.is_some_and(|value| value.eq_ignore_ascii_case("ghostty"))
 }
 
-/// The caller check of an automatic Herdr choice, before any session is created: the caller's
-/// `HC_TERMINAL_ID` must name a live terminal of the running core that this process runs in.
-/// Any other selection has nothing to prove here.
-pub(super) fn admit_selection(selection: Selection) -> Result<()> {
+/// Verify the caller on the endpoint an automatic Herdr launch will use.
+pub(super) fn admit_selection(selection: Selection) -> Result<PathBuf> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if let Selection::Herdr { .. } = selection {
+    if matches!(selection, Selection::Herdr { .. }) {
         return herdr::verify_caller_terminal();
     }
     let _ = selection;
-    Ok(())
+    anyhow::bail!("the terminal selection does not have a Herdr caller");
+}
+
+pub(super) fn prepare_launch_endpoint(
+    kind: TerminalKind,
+    launch_deadline: Instant,
+) -> Result<Option<PathBuf>> {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if kind == TerminalKind::Herdr {
+        let startup_deadline = launch_deadline
+            .checked_sub(STARTUP_CLEANUP_RESERVE)
+            .unwrap_or_else(Instant::now);
+        return herdr::prepare_launch_endpoint(startup_deadline).map(Some);
+    }
+    let _ = (kind, launch_deadline);
+    Ok(None)
 }
 
 /// The command a user runs to watch or type in a surface that has no window of its own.
@@ -558,6 +575,7 @@ pub(in crate::native) fn refuse_before_launch(kind: TerminalKind, directory: &Pa
 // for a one-writer host offer/start decision before the provider process can run.
 pub(super) fn open_bound_tab<F, U>(
     kind: TerminalKind,
+    endpoint: Option<&Path>,
     command: &str,
     directory: &Path,
     deadline: Instant,
@@ -574,31 +592,27 @@ where
     }
     #[cfg(windows)]
     {
-        windows_dispatch::open_bound_tab(
-            windows_installed(),
-            kind,
-            command,
-            directory,
-            deadline,
-            bind,
-            unbind,
-        )
+        let launch_adapters =
+            endpoint.map(|path| windows::installed_for_launch(Some(path.to_path_buf())));
+        let adapters: &dyn windows_dispatch::Adapters = match &launch_adapters {
+            Some(adapters) => adapters,
+            None => windows_installed(),
+        };
+        windows_dispatch::open_bound_tab(adapters, kind, command, directory, deadline, bind, unbind)
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        posix::open_bound_tab(
-            posix_installed(),
-            kind,
-            command,
-            directory,
-            deadline,
-            bind,
-            unbind,
-        )
+        let launch_adapters =
+            endpoint.map(|path| platform::installed_for_launch(Some(path.to_path_buf())));
+        let adapters: &dyn posix::Adapters = match &launch_adapters {
+            Some(adapters) => adapters,
+            None => posix_installed(),
+        };
+        posix::open_bound_tab(adapters, kind, command, directory, deadline, bind, unbind)
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        let _ = (directory, deadline);
+        let _ = (directory, deadline, endpoint);
         let mut session = platform::open_tab(kind, command)?;
         if let Err(error) = bind(&mut session) {
             let cleanup = platform::close_session(&session);

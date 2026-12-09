@@ -20,6 +20,7 @@ use std::{path::Path, time::Instant};
 pub(in crate::native) fn start(
     created: &CreatedSession,
     terminal_kind: terminal::TerminalKind,
+    endpoint: Option<&Path>,
     initial_claim: &mut Claim,
     expected_claim_token: &str,
     deadline: Instant,
@@ -53,6 +54,7 @@ pub(in crate::native) fn start(
     let opened = terminal::refuse_before_launch(terminal_kind, &created.directory).and_then(|()| {
         terminal::open_bound_tab(
             terminal_kind,
+            endpoint,
             &bridge_command,
             &created.directory,
             launch_deadline,

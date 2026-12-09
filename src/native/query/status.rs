@@ -1,7 +1,9 @@
 //! Read-only Session observations within a workspace and a shared scan budget.
 use super::search::{IncompleteReason, SEARCH_TIME_BUDGET, SearchScope};
 use super::*;
-use crate::native::args::{option_value, set_flag_once, set_once, workspace_scope};
+use crate::native::args::{
+    set_flag_once, set_once, text_option_value, workspace_option_value, workspace_scope,
+};
 use crate::native::clock::{Clock, SystemClock};
 use crate::native::process_identity::{Gone, ProcessObservation};
 use crate::native::session;
@@ -15,6 +17,7 @@ use observation::judgment::{
     ResultCandidate, Turn,
 };
 use observation::{Observation, QuestionFocus, StatusObservation};
+use std::ffi::OsStr;
 
 macro_rules! attention_flags {
     ($($variant:ident => $name:literal,)*) => {
@@ -79,11 +82,11 @@ fn error_value(error: &anyhow::Error) -> Value {
     crate::native::failure_policy::runtime_error("status", error, serde_json::Map::new())
 }
 
-pub(in crate::native) fn parse(args: &[String]) -> Result<NativeCommand> {
+pub(in crate::native) fn parse(args: &[impl AsRef<OsStr>]) -> Result<NativeCommand> {
     parse_options(args).map(NativeCommand::Status)
 }
 
-fn parse_options(args: &[String]) -> Result<StatusRequest> {
+fn parse_options(args: &[impl AsRef<OsStr>]) -> Result<StatusRequest> {
     let mut workspace = None;
     let mut all_workspaces = false;
     let mut provider = None;
@@ -91,16 +94,16 @@ fn parse_options(args: &[String]) -> Result<StatusRequest> {
     let mut json = false;
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
+        match args[index].as_ref().to_string_lossy().as_ref() {
             "--workspace" => set_once(
                 &mut workspace,
-                PathBuf::from(option_value(args, &mut index, "--workspace")?),
+                workspace_option_value(args, &mut index)?,
                 "--workspace",
             )?,
             "--all-workspaces" => set_flag_once(&mut all_workspaces, "--all-workspaces")?,
             "--provider" => set_once(
                 &mut provider,
-                FirstPartyCli::from_str(option_value(args, &mut index, "--provider")?)
+                FirstPartyCli::from_str(&text_option_value(args, &mut index, "--provider")?)
                     .map_err(anyhow::Error::msg)?,
                 "--provider",
             )?,

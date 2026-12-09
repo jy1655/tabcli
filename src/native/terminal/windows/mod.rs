@@ -67,7 +67,16 @@ pub(in crate::native::terminal) struct ManagedConsole;
 
 /// The installed Windows lookup. Its type fixes which adapter serves which kind.
 pub(super) static INSTALLED: Dispatch<ManagedConsole, super::herdr::InstalledAdapter> =
-    Dispatch::new(ManagedConsole, super::herdr::Adapter::installed());
+    installed_for_launch(None);
+
+pub(super) const fn installed_for_launch(
+    endpoint: Option<std::path::PathBuf>,
+) -> Dispatch<ManagedConsole, super::herdr::InstalledAdapter> {
+    Dispatch::new(
+        ManagedConsole,
+        super::herdr::Adapter::installed_with_endpoint(endpoint),
+    )
+}
 
 impl WindowsTerminalAdapter for ManagedConsole {
     fn open_bound_tab(

@@ -26,13 +26,24 @@ const MAX_SOCKET_PATH: usize = 103;
 #[cfg(target_os = "linux")]
 const MAX_SOCKET_PATH: usize = 107;
 
-pub(in crate::native::terminal) struct Installed;
+impl super::Installed {
+    pub(super) fn discover_endpoint(deadline: Instant) -> Result<PathBuf> {
+        select_socket(
+            &EndpointInputs::from_env(),
+            &|path| super::read_config_socket(path, deadline),
+            system_runtime_directory,
+        )
+    }
+}
 
-impl Core for Installed {
+impl Core for super::Installed {
     fn endpoint(&self, deadline: Instant) -> Result<PathBuf> {
-        resolve_socket(&EndpointInputs::from_env(), &|path| {
-            super::read_config_socket(path, deadline)
-        })
+        let socket = self
+            .endpoint
+            .clone()
+            .map_or_else(|| Self::discover_endpoint(deadline), Ok)?;
+        validate_socket(&socket)?;
+        Ok(socket)
     }
 
     fn connect(&self, socket: &Path, deadline: Instant) -> Result<Box<dyn super::Connection + '_>> {
@@ -109,13 +120,13 @@ pub(super) struct EndpointInputs {
     pub(super) xdg_state_home: Option<OsString>,
     pub(super) xdg_config_home: Option<OsString>,
     pub(super) xdg_runtime_dir: Option<OsString>,
-    /// `/run/user/<uid>` when that directory exists.
+    /// A fixture for the system runtime directory.
+    #[cfg(test)]
     pub(super) run_user: Option<PathBuf>,
 }
 
 impl EndpointInputs {
     fn from_env() -> Self {
-        let run_user = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
         Self {
             hc_socket: std::env::var_os("HC_SOCKET"),
             hc_session: std::env::var("HC_SESSION").ok(),
@@ -123,7 +134,8 @@ impl EndpointInputs {
             xdg_state_home: std::env::var_os("XDG_STATE_HOME"),
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
             xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
-            run_user: run_user.is_dir().then_some(run_user),
+            #[cfg(test)]
+            run_user: None,
         }
     }
 }
@@ -132,47 +144,17 @@ fn nonempty(value: &Option<OsString>) -> Option<&OsStr> {
     value.as_deref().filter(|value| !value.is_empty())
 }
 
-/// The socket of the core that `hc` addresses from these inputs. A session name or socket
-/// that `hc` itself would refuse, and a configuration it cannot read, are refused here
-/// too: TAB never guesses another endpoint.
+#[cfg(test)]
 pub(super) fn resolve_socket(
     inputs: &EndpointInputs,
     config_socket: &dyn Fn(&Path) -> Result<Option<String>>,
 ) -> Result<PathBuf> {
-    let session = core_session(inputs.hc_session.as_deref())?;
-    let home = || {
-        nonempty(&inputs.home)
-            .map(PathBuf::from)
-            .context("HOME is not set, so the Herdr Core socket cannot be located")
-    };
-    let state = match nonempty(&inputs.xdg_state_home) {
-        Some(state) => PathBuf::from(state),
-        None => home()?.join(".local/state"),
-    }
-    .join("herdr-core")
-    .join(session);
-    let chosen = match nonempty(&inputs.hc_socket) {
-        Some(socket) => Some(PathBuf::from(socket)),
-        None => {
-            let config = match nonempty(&inputs.xdg_config_home) {
-                Some(config) => PathBuf::from(config),
-                None => home()?.join(".config"),
-            }
-            .join("herdr-core")
-            .join("config.toml");
-            config_socket(&config)?.map(PathBuf::from)
-        }
-    };
-    let socket = match chosen {
-        Some(socket) => socket,
-        None => {
-            let run = match nonempty(&inputs.xdg_runtime_dir) {
-                Some(run) => Some(PathBuf::from(run).join("herdr-core")),
-                None => inputs.run_user.as_ref().map(|run| run.join("herdr-core")),
-            };
-            run.unwrap_or(state).join(format!("{session}.sock"))
-        }
-    };
+    let socket = select_socket(inputs, config_socket, || inputs.run_user.clone())?;
+    validate_socket(&socket)?;
+    Ok(socket)
+}
+
+fn validate_socket(socket: &Path) -> Result<()> {
     if !socket.is_absolute() {
         bail!(
             "the Herdr Core socket {} is not an absolute path",
@@ -185,6 +167,57 @@ pub(super) fn resolve_socket(
             socket.display()
         );
     }
+    Ok(())
+}
+
+fn system_runtime_directory() -> Option<PathBuf> {
+    let directory = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    // As in hc, an entry that cannot be confirmed as a directory leaves the state fallback.
+    directory.is_dir().then_some(directory)
+}
+
+/// Select the same endpoint as hc, resolving only the sources needed by the chosen path.
+fn select_socket(
+    inputs: &EndpointInputs,
+    config_socket: &dyn Fn(&Path) -> Result<Option<String>>,
+    system_runtime: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf> {
+    use crate::native::session_start::launch_path_text;
+
+    if let Some(socket) = nonempty(&inputs.hc_socket) {
+        let socket = PathBuf::from(socket);
+        launch_path_text(&socket, "HC_SOCKET")?;
+        core_session(inputs.hc_session.as_deref())?;
+        return Ok(socket);
+    }
+    let session = core_session(inputs.hc_session.as_deref())?;
+    let home = || {
+        nonempty(&inputs.home)
+            .map(PathBuf::from)
+            .context("HOME is not set, so the Herdr Core socket cannot be located")
+    };
+    let config = match nonempty(&inputs.xdg_config_home) {
+        Some(config) => PathBuf::from(config),
+        None => home()?.join(".config"),
+    }
+    .join("herdr-core")
+    .join("config.toml");
+    if let Some(socket) = config_socket(&config)? {
+        return Ok(PathBuf::from(socket));
+    }
+    let (base, source) = if let Some(run) = nonempty(&inputs.xdg_runtime_dir) {
+        (PathBuf::from(run).join("herdr-core"), "XDG_RUNTIME_DIR")
+    } else if let Some(run) = system_runtime() {
+        (run.join("herdr-core"), "Herdr Core runtime directory")
+    } else {
+        let (state, source) = match nonempty(&inputs.xdg_state_home) {
+            Some(state) => (PathBuf::from(state), "XDG_STATE_HOME"),
+            None => (home()?.join(".local/state"), "HOME"),
+        };
+        (state.join("herdr-core").join(session), source)
+    };
+    let socket = base.join(format!("{session}.sock"));
+    launch_path_text(&socket, source)?;
     Ok(socket)
 }
 

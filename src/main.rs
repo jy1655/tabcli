@@ -251,10 +251,7 @@ fn parse_args_from(args: impl IntoIterator<Item = OsString>) -> Result<Launch> {
     }
 
     let command = first.to_string_lossy().into_owned();
-    let rest = args[1..]
-        .iter()
-        .map(|value| value.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
+    let rest = &args[1..];
     if !command.starts_with('-')
         && !LEGACY_COMMANDS.contains(&command.as_str())
         && rest
@@ -270,19 +267,7 @@ fn parse_args_from(args: impl IntoIterator<Item = OsString>) -> Result<Launch> {
         return Ok(Launch::CommandHelp(page));
     }
     if native::is_command(&command) {
-        let mut parsed = native::parse_args(std::iter::once(command).chain(rest))?;
-        // The CLI grammar uses strings, but launch admission needs the original path.
-        if let Some([_, workspace]) = args
-            .array_windows()
-            .find(|[option, value]| option == "--workspace" && value.to_str().is_none())
-        {
-            match &mut parsed {
-                native::NativeCommand::Ask(ask) => ask.workspace = workspace.into(),
-                native::NativeCommand::SelfTest(test) => test.ask.workspace = workspace.into(),
-                _ => {}
-            }
-        }
-        return Ok(Launch::Native(parsed));
+        return Ok(Launch::Native(native::parse_args(args)?));
     }
 
     if LEGACY_COMMANDS.contains(&command.as_str())
@@ -616,7 +601,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn routing_keeps_lossy_os_string_conversion() {
+    fn routing_preserves_native_consent_operands() {
         use std::os::unix::ffi::OsStringExt;
         let invalid = OsString::from_vec(vec![b'-', 0xff]);
         assert_eq!(
@@ -624,7 +609,7 @@ mod tests {
             "unknown command or option: -\u{fffd}"
         );
         assert!(
-            matches!(parse_args_from([OsString::from("consent"), invalid]).unwrap(), Launch::Native(native::NativeCommand::Consent(args)) if args == ["-\u{fffd}"])
+            matches!(parse_args_from([OsString::from("consent"), invalid.clone()]).unwrap(), Launch::Native(native::NativeCommand::Consent(args)) if args == [invalid])
         );
     }
 

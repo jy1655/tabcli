@@ -210,12 +210,16 @@ fn serve(mut stream: impl Read + Write, runs: &AtomicUsize, terminals: &Mutex<Ve
 #[cfg(unix)]
 impl ScriptedHerdrCore {
     pub(in crate::native) fn start() -> Self {
+        Self::start_in(&tempfile::env::temp_dir())
+    }
+
+    pub(in crate::native) fn start_in(parent: &Path) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let private = std::fs::Permissions::from_mode(0o700);
         let directory = tempfile::Builder::new()
             .permissions(private.clone())
-            .tempdir()
+            .tempdir_in(parent)
             .unwrap();
         // Restore owner access if the umask suppressed it at creation.
         std::fs::set_permissions(directory.path(), private).unwrap();

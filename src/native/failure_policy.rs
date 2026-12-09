@@ -3,6 +3,7 @@
 use super::{COMMANDS, envelope};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
+use std::ffi::OsString;
 
 #[derive(Clone, Copy)]
 pub(super) enum Fields {
@@ -30,7 +31,7 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    fn fields(self, query: Option<&String>) -> Map<String, Value> {
+    fn fields(self, query: Option<&str>) -> Map<String, Value> {
         match self.fields {
             Fields::Empty => Map::new(),
             Fields::Sessions => json!({"sessions": []}).as_object().unwrap().clone(),
@@ -45,16 +46,19 @@ impl Policy {
         }
     }
 
-    pub(super) fn emit_parse_failure(self, args: &[String], error: &anyhow::Error) -> Result<()> {
+    pub(super) fn emit_parse_failure(self, args: &[OsString], error: &anyhow::Error) -> Result<()> {
         if self.parse_order.is_none() {
             return Ok(());
         }
         // Search's first argument is a query even when its exact text is "--json".
-        let options = match self.fields {
-            Fields::Search => args.get(1..).unwrap_or_default(),
-            _ => args,
+        let (options, query) = match self.fields {
+            Fields::Search => (
+                args.get(1..).unwrap_or_default(),
+                args.first().map(|query| query.to_string_lossy()),
+            ),
+            _ => (args, None),
         };
-        let query = args.first().filter(|query| !query.trim().is_empty());
+        let query = query.as_deref().filter(|query| !query.trim().is_empty());
         envelope::parse_failure(options, error, self.fields(query))
     }
 }
