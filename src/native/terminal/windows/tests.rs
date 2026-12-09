@@ -323,31 +323,40 @@ fn missing_console_process_converges_to_the_standard_missing_result() {
 
 thread_local! {
     static REFUSE_IDENTITY_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static BEFORE_EXIT_WAIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static ENDING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+// Runs the armed trigger once, at whichever the exit wait reaches first: a refused image-path
+// query or the start of the blocking wait.
+fn trigger_ending() {
+    if let Some(trigger) = ENDING.with(|slot| slot.borrow_mut().take()) {
+        trigger();
+    }
 }
 
 // Asked by every image-path query: whether it is refused with access denied on this thread.
 pub(super) fn identity_reads_refused() -> bool {
-    REFUSE_IDENTITY_READS.with(std::cell::Cell::get)
+    let refused = REFUSE_IDENTITY_READS.with(std::cell::Cell::get);
+    if refused {
+        trigger_ending();
+    }
+    refused
 }
 
 // Raised by the close's exit wait just before it starts.
 pub(super) fn before_console_exit_wait() {
-    BEFORE_EXIT_WAIT.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().as_mut() {
-            hook();
-        }
-    });
+    trigger_ending();
 }
 
-// While it is held, every identity read of this thread is refused as Windows refuses one of a
-// process that is ending, and `then` runs just before each exit wait starts.
+// While it is held, every image-path query of this thread is refused with access denied, as
+// Windows refuses one of a process that is ending, and `then` runs once, from inside the exit
+// wait (see `trigger_ending`).
 struct IdentityReadsRefused;
 
 impl IdentityReadsRefused {
-    fn new(then: impl FnMut() + 'static) -> Self {
+    fn new(then: impl FnOnce() + 'static) -> Self {
         REFUSE_IDENTITY_READS.with(|refused| refused.set(true));
-        BEFORE_EXIT_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(then)));
+        ENDING.with(|slot| *slot.borrow_mut() = Some(Box::new(then)));
         Self
     }
 }
@@ -355,21 +364,36 @@ impl IdentityReadsRefused {
 impl Drop for IdentityReadsRefused {
     fn drop(&mut self) {
         REFUSE_IDENTITY_READS.with(|refused| refused.set(false));
-        BEFORE_EXIT_WAIT.with(|slot| *slot.borrow_mut() = None);
+        ENDING.with(|slot| *slot.borrow_mut() = None);
     }
+}
+
+// The exit wait of this revision for a process held open, with its PID and recorded identity.
+fn wait_for_exit_of(
+    _pid: u32,
+    _identity: &super::WindowsProcessIdentity,
+    held: &OwnedHandle,
+) -> anyhow::Result<()> {
+    super::wait_for_console_process_exit(held)
 }
 
 // Windows can refuse the identity read of a process that is ending (access denied for its image
 // path, seen on the Windows CI runner, #497). The close's exit wait reads no identity: it waits
-// on the handle the close holds, so a process that exits ends the wait although every identity
-// read is refused. The process is ended just before the wait starts.
+// on the handle the close holds. The child still runs when the wait is entered and is ended from
+// inside it, at the first refused image-path query or at the start of the blocking wait,
+// whichever comes first; the wait must then succeed.
 #[test]
 fn the_exit_wait_reads_no_identity_of_the_process_it_waits_for() {
     let (mut exiting, _pin) = private_console_process();
     let pid = exiting.id();
+    let identity = query_process_identity(pid).unwrap();
     let held = listed(pid).handle;
     let _refused = IdentityReadsRefused::new(move || end_now(pid));
-    super::wait_for_console_process_exit(&held).unwrap();
+    assert!(
+        exiting.try_wait().unwrap().is_none(),
+        "the child ended before the wait"
+    );
+    wait_for_exit_of(pid, &identity, &held).unwrap();
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
 }
 
