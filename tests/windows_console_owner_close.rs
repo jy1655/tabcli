@@ -71,13 +71,17 @@ impl Fixture {
 
     // The console root, as the launch records it.
     fn bind_root(&self, root: &Process) {
+        self.bind_root_identity(root.pid, root.identity());
+    }
+
+    fn bind_root_identity(&self, pid: u32, identity: Value) {
         self.write(
             "terminal.json",
             json!({
                 "terminal": "windows-console",
-                "session_id": root.pid.to_string(),
+                "session_id": pid.to_string(),
                 "managed_session_id": SESSION,
-                "windows_process_identity": root.identity(),
+                "windows_process_identity": identity,
             }),
         );
     }
@@ -258,17 +262,26 @@ fn suspended() -> Process {
 }
 
 // The root has ended while the wrapper that it started still runs in the console with its
-// provider. The close reaches the console through the wrapper, ends both and then the tab host
-// the session recorded, and the session is closed; the console window and the tab give the
-// same result.
+// provider: it exited, or its PID now names a process created at another time. The close
+// reaches the console through the wrapper, ends both and then the tab host the session
+// recorded, and the session is closed; the console window and the tab give the same result.
+// The process that has the root's PID is another process, and is left running.
 #[test]
 fn a_live_owner_whose_root_has_ended_is_closed_through_its_console() {
-    for in_tab in [false, true] {
+    for (reused, in_tab) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("reused {reused}, in tab {in_tab}");
         let fixture = Fixture::new();
         // Held open, so that its PID stays its own after it has ended.
         let root = suspended();
-        fixture.bind_root(&root);
-        root.end();
+        if reused {
+            // The recorded root was created at another time than the process with its PID.
+            let mut identity = root.identity();
+            identity["creation_time"] = json!(identity["creation_time"].as_u64().unwrap() - 1);
+            fixture.bind_root_identity(root.pid, identity);
+        } else {
+            fixture.bind_root(&root);
+            root.end();
+        }
         let (owner, provider) = console();
         fixture.bind_owner(&owner);
         let host = in_tab.then(|| {
@@ -279,23 +292,30 @@ fn a_live_owner_whose_root_has_ended_is_closed_through_its_console() {
 
         let closed = fixture.close();
 
-        assert_eq!(closed["closed"], true, "in tab {in_tab}: {closed}");
+        assert_eq!(closed["closed"], true, "{case}: {closed}");
         let wait = Duration::from_secs(10);
         assert_eq!(
             provider.exit_code_within(wait),
             Some(1),
-            "in tab {in_tab}: the provider still runs"
+            "{case}: the provider still runs"
         );
         assert_eq!(
             owner.exit_code_within(wait),
             Some(1),
-            "in tab {in_tab}: the owner still runs"
+            "{case}: the owner still runs"
         );
         if let Some(host) = &host {
             // Without a failure code, so that Windows Terminal closes the tab.
-            assert_eq!(host.exit_code_within(wait), Some(0));
+            assert_eq!(host.exit_code_within(wait), Some(0), "{case}");
         }
-        assert_eq!(fixture.state(), "closed", "in tab {in_tab}");
+        if reused {
+            assert_eq!(
+                root.exit_code_within(Duration::ZERO),
+                None,
+                "{case}: the process with the root's PID was ended"
+            );
+        }
+        assert_eq!(fixture.state(), "closed", "{case}");
     }
 }
 

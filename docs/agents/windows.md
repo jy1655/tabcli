@@ -106,11 +106,20 @@
   holds for both surfaces.
 - An owned close attaches by the root, or, once the root has ended, by the session's owner
   while a bound owner record attests its live incarnation: the wrapper is attached to the
-  console the root created (#460). The console window and the tab take the same path. An
+  console the root created (#460). A root has ended when no process has its PID or the
+  process that has it was created at another time; the recorded creation time with another
+  image is an error. The console window and the tab take the same path. An
   owner that has ended, or no bound owner record, leaves the session ended with its root; a
   bound owner that may run but cannot be verified ends nothing, the tab host included, and
-  settles nothing. A verified live owner ends after the console's other processes and before
-  the root, so that no process is ended after the wrapper that started it.
+  settles nothing.
+- Of the processes an owned close ends itself, a verified live owner ends after the console's
+  other processes and before the root. The window close message posted first reaches every
+  attached process, and the wrapper handles no console control event, so a wrapper can end
+  before its provider.
+- Windows refuses to end a process that is already ending (by its own exit, or because the
+  last handle to its job closed) until it has exited. A close that is refused waits up to one
+  second for the process to exit (`REFUSED_TERMINATION_EXIT_WAIT`) and counts an exit as an
+  end; only a process still running then fails the close.
 - Windows refuses to replace a file while any other handle to it is open, and a launcher
   polls the records that a wrapper replaces. Replace such a record only through
   `persist_record`, which repeats the rename for a bounded time.

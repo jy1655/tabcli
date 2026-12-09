@@ -50,8 +50,8 @@ mod security;
 mod tab;
 pub(in crate::native) use process::query_process_identity;
 use process::{
-    open_verified_control_process, query_process_identity_from_handle,
-    verify_control_process_identity,
+    REFUSED_TERMINATION_EXIT_WAIT, open_recorded_incarnation, query_process_identity_from_handle,
+    terminate_or_see_exit, verify_control_process_identity,
 };
 pub(super) use process::{pin_teardown_process, verify_process_identity};
 pub(in crate::native) use security::{private_sddl, process_user_sid, set_private_permissions};
@@ -635,6 +635,27 @@ pub(in crate::native) fn powershell_executable() -> Result<String> {
     crate::native::provider_process::windows_command_path(&executable, "PowerShell 7 executable")
 }
 
+// A test build can refuse every attach (`tests::attach_refusal`), so that the attach loop runs
+// in the test process without detaching it from its console or attaching it to another.
+fn attach_console(pid: u32) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(refusal) = tests::attach_refusal(pid) {
+        return Err(refusal);
+    }
+    if unsafe { AttachConsole(pid) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn free_console() {
+    #[cfg(test)]
+    if tests::attach_refused() {
+        return;
+    }
+    unsafe { FreeConsole() };
+}
+
 // The process a control request attaches by: the console root, or, for a close once the root
 // has ended, the session's verified live owner, which is attached to the same console.
 struct ConsoleAnchor {
@@ -670,8 +691,9 @@ pub(in crate::native) fn console_control(
         }
         bail!("{}", console_control::MISSING_PROCESS)
     };
-    // The root is gone. A close reaches the console through the owner while the owner runs;
-    // an owner that may run but cannot be verified ends nothing and settles nothing.
+    // The root has ended: it exited, or its PID now names another creation. A close reaches
+    // the console through the owner while the owner runs; an owner that may run but cannot be
+    // verified ends nothing and settles nothing.
     let root_ended = || -> Result<ConsoleAnchor> {
         if !close_requested {
             return session_ended();
@@ -694,15 +716,14 @@ pub(in crate::native) fn console_control(
             }),
         }
     };
-    let mut anchor = match open_verified_control_process(pid, identity) {
-        Ok(process) => ConsoleAnchor {
+    let mut anchor = match open_recorded_incarnation(pid, identity)? {
+        Some(process) => ConsoleAnchor {
             pid,
             identity: identity.clone(),
             process,
             owner: false,
         },
-        Err(error) if console_control::helper_reports_missing(&error.to_string()) => root_ended()?,
-        Err(error) => return Err(error),
+        None => root_ended()?,
     };
     let window_deadline = match action {
         ResolvedAction::Window { timeout } => Some(
@@ -719,9 +740,8 @@ pub(in crate::native) fn console_control(
         window_deadline.or_else(|| close_requested.then(|| Instant::now() + CLOSE_ATTACH_WAIT));
     // This runs only in the short-lived helper process so detaching its inherited
     // console cannot disturb the user's invoking PowerShell or cmd session.
-    unsafe { FreeConsole() };
-    while unsafe { AttachConsole(anchor.pid) } == 0 {
-        let error = std::io::Error::last_os_error();
+    free_console();
+    while let Err(error) = attach_console(anchor.pid) {
         if unsafe { WaitForSingleObject(anchor.process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
             // The process ended while the close was coming: the root, after which the close
             // goes on as above, or the owner after it.
@@ -824,7 +844,7 @@ pub(in crate::native) fn console_control(
             Ok(())
         }
     };
-    unsafe { FreeConsole() };
+    free_console();
     result?;
     if close_requested {
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -887,7 +907,7 @@ fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> 
     }
     // The pid cannot be given to another process while `watched` is open, so this is
     // the same process.
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, *pid) };
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, *pid) };
     if handle.is_null() {
         return Err(std::io::Error::last_os_error()).with_context(|| {
             format!("failed to open the stalled Windows Terminal tab host {pid}")
@@ -895,12 +915,12 @@ fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> 
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
     crate::native::session::close::budget::check()?;
-    let terminated = unsafe { TerminateProcess(handle.as_raw_handle(), 0) };
-    let error = std::io::Error::last_os_error();
-    if terminated == 0 && !ended(Duration::ZERO) {
-        return Err(error)
-            .with_context(|| format!("failed to end the stalled Windows Terminal tab host {pid}"));
-    }
+    terminate_or_see_exit(
+        handle.as_raw_handle(),
+        0,
+        host_wait()?.min(REFUSED_TERMINATION_EXIT_WAIT),
+    )
+    .with_context(|| format!("failed to end the stalled Windows Terminal tab host {pid}"))?;
     if !ended(host_wait()?) {
         bail!("the stalled Windows Terminal tab host {pid} did not end");
     }
@@ -1261,7 +1281,9 @@ fn terminate_by_identity(
 }
 
 // The owner goes after the processes of the session, the root after the owner it started,
-// and the tab host last and without a failure code, so that the tab closes.
+// and the tab host last and without a failure code, so that the tab closes. The window
+// close message posted before can end any of them first, in any order, and a process that
+// is ending when its turn comes is let exit.
 fn terminate_console_processes(
     processes: &[ConsoleProcess],
     root_pid: u32,
@@ -1289,15 +1311,8 @@ fn terminate_console_processes(
             continue;
         }
         let exit_code = if Some(process.pid) == tab_host { 0 } else { 1 };
-        let terminated = unsafe { TerminateProcess(handle, exit_code) };
-        let error = std::io::Error::last_os_error();
-        if terminated == 0
-            && unsafe { WaitForSingleObject(handle, 0) }
-                != windows_sys::Win32::Foundation::WAIT_OBJECT_0
-        {
-            return Err(error)
-                .with_context(|| format!("failed to terminate console process {}", process.pid));
-        }
+        terminate_or_see_exit(handle, exit_code, REFUSED_TERMINATION_EXIT_WAIT)
+            .with_context(|| format!("failed to terminate console process {}", process.pid))?;
         #[cfg(test)]
         tests::after_console_termination(process.pid, exit_code)?;
     }

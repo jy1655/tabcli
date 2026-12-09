@@ -70,19 +70,14 @@ pub(in crate::native) fn owner_at_close(directory: &Path) -> OwnerAtClose {
             let Some(identity) = owner.windows_process_identity else {
                 return unverified("The recorded owner has no Windows process identity".into());
             };
-            match super::open_verified_control_process(pid, &identity) {
-                Ok(process) => OwnerAtClose::Live {
+            // The owner can end, and its PID be reused, after the attestation.
+            match super::open_recorded_incarnation(pid, &identity) {
+                Ok(Some(process)) => OwnerAtClose::Live {
                     pid,
                     identity,
                     process,
                 },
-                Err(error)
-                    if crate::native::console_control::helper_reports_missing(
-                        &error.to_string(),
-                    ) =>
-                {
-                    OwnerAtClose::Ended
-                }
+                Ok(None) => OwnerAtClose::Ended,
                 Err(error) => unverified(format!("{error:#}")),
             }
         }
