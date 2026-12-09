@@ -30,9 +30,10 @@
   labels `tabcli-session` and a random `tabcli-launch`, and a random local name
   (`tabcli-` and 24 hexadecimal digits). On every OS, on the launch connection, verify the local caller's
   marker, live terminal and program ancestry before setting `parent` and `outlive_parent`.
-  With no verified caller, use `no_parent`. A parented terminal counts in hc child waits; the
-  app lists it under its caller only when the caller has a pane in a tab (herdr-app 0.1.21
-  `window.rs`, `world`). hc stores `die_with_parent: false` and `notify: false`
+  With no verified caller, use `no_parent`. A parented terminal counts in hc child waits;
+  `herdr-app ls` lists it in its caller's `sub_agents` only when the caller has a pane in a tab
+  (herdr-app 0.1.21 `window.rs`, `world`). How the app's own agent list shows it when the
+  caller has no pane was not checked. hc stores `die_with_parent: false` and `notify: false`
   in its terminal registry. Read from Herdr's source, not measured: the app's `terminal.kill`
   of the caller also ends such a terminal unless it has a pane or a `herdr.space` label
   (herdr-app 0.1.21 `commands.rs`, `scripts/test-terminal-lifetime`). Closing the caller's

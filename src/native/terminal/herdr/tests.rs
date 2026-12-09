@@ -2505,6 +2505,7 @@ fn windows_creation_names_the_caller_its_process_ancestry_verifies() {
     }
     let mut outsider = Outsider(
         std::process::Command::new("cmd.exe")
+            .arg("/D")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

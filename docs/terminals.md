@@ -172,7 +172,8 @@ tabcli ask claude --terminal herdr --workspace /path/to/project --prompt "Explai
 
 When you launch from a verified Herdr terminal that has a pane in a Herdr tab, the app lists the
 new session as a sub-agent under that tab. This also works with an explicit `--terminal herdr`.
-A caller without a pane, such as another TAB session's terminal, has no tab to list it under.
+How the app shows a session whose caller has no pane, such as another TAB session's terminal,
+has not been checked.
 Open the sub-agent to watch the session or answer a provider dialog. From outside Herdr, an
 explicit launch creates a parentless terminal. The returned `attach_command` opens that exact
 session from a shell in either case. Herdr displays a generated `tabcli-<24 hex digits>` name.
