@@ -395,7 +395,8 @@ impl Store {
     /// Acquires the lifecycle lock for the launcher's early decisions and doctor's Reopen
     /// marker observation. Opens the existing lock file for reading and writing without creating,
     /// truncating, or changing its permissions. On Unix the open is nonblocking, so a special
-    /// file cannot hold it. Only a regular file is accepted, with one exclusive lock attempt.
+    /// file cannot hold it. The opened handle must refer to a regular file (the open follows a
+    /// link at the path), and the helper makes one exclusive lock attempt.
     pub(in crate::native) fn try_lock_existing(&self) -> Result<ExistingLock> {
         let mut options = OpenOptions::new();
         options.read(true).write(true);

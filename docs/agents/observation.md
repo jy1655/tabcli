@@ -11,9 +11,10 @@
   Do not add an entry for something no record holds.
 - Doctor's `state_root` row reads the selected root under the Session creator's privacy rule in
   both report modes. The observation never creates or repairs the root.
-- Doctor's `reopen_marker` row takes a refused target's lifecycle lock only from an existing
-  lock file, without creating it or changing its permissions, and reports the cleanup as
-  unverified when the file is absent, while `reopen` acquires the lock with creation enabled.
+- For a `launch-failed` refusal, doctor's `reopen_marker` row takes the target's lifecycle
+  lock only from an existing lock file, without creating it or changing its permissions, and
+  reports cleanup as unverified when the file is absent, while `reopen` attempts to acquire
+  the lock with creation enabled.
 - Doctor's `terminal_selection` row reports the Surface `ask` would choose
   (`session_start::automatic_surface`), with the fallback as `evidence.fallback` inside hc. It
   opens no connection, so it never runs the caller check of an automatic Herdr choice. Where
