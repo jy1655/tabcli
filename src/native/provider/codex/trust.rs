@@ -60,6 +60,21 @@ impl Lookup {
     }
 }
 
+// The spellings of the folder whose key is `key` that Codex's keys are compared with: `key`
+// itself, and for a share (`\\server\share\…`) the verbatim form `\\?\UNC\server\share\…`,
+// which Codex keeps because dunce 1.0.5 removes `\\?\` from a drive path only.
+#[cfg(any(test, windows))]
+fn codex_spellings(key: &str) -> Vec<String> {
+    let mut spellings = vec![key.to_owned()];
+    if let Some(share) = key
+        .strip_prefix(r"\\")
+        .filter(|rest| !rest.starts_with(r"?\") && !rest.starts_with(r".\"))
+    {
+        spellings.push(format!(r"\\?\UNC\{share}"));
+    }
+    spellings
+}
+
 // `insensitive` answers whether letter case can name no other folder on the path to `key`.
 #[cfg(any(test, windows))]
 fn windows_entry<'a>(
@@ -67,24 +82,31 @@ fn windows_entry<'a>(
     key: &str,
     insensitive: impl FnOnce() -> bool,
 ) -> Result<Option<&'a toml::Value>> {
-    let mut matches = projects
-        .iter()
-        .filter(|(stored, _)| stored.eq_ignore_ascii_case(key));
+    let spellings = codex_spellings(key);
+    let mut matches = projects.iter().filter(|(stored, _)| {
+        spellings
+            .iter()
+            .any(|spelling| stored.eq_ignore_ascii_case(spelling))
+    });
     let Some((stored, entry)) = matches.next() else {
-        let folded = key.to_lowercase();
+        let folded: Vec<_> = spellings.iter().map(|s| s.to_lowercase()).collect();
         let decline = projects.iter().find_map(|(stored, entry)| {
             let untrusted =
                 entry.get("trust_level").and_then(toml::Value::as_str) == Some("untrusted");
-            (untrusted && stored.to_lowercase() == folded).then_some(entry)
+            (untrusted && folded.contains(&stored.to_lowercase())).then_some(entry)
         });
         return Ok(decline);
     };
     if matches.next().is_some() {
-        bail!("Codex's store holds several entries for {key} that differ only in letter case");
+        bail!(
+            r"Codex's store holds several entries for {key} that differ only in letter case or in the \\?\UNC\ prefix"
+        );
     }
     // Codex writes keys in ASCII lower case, so a key without an ASCII upper-case letter does
-    // not show which spelling of the folder was approved, even when it equals this one.
-    let names_this_spelling = stored == key && key.bytes().any(|b| b.is_ascii_uppercase());
+    // not show which spelling of the folder was approved, even when it equals this one. The
+    // `UNC` of the verbatim spelling is no letter of the folder's own spelling.
+    let names_this_spelling =
+        spellings.contains(stored) && key.bytes().any(|b| b.is_ascii_uppercase());
     if !names_this_spelling
         && entry.get("trust_level").and_then(toml::Value::as_str) == Some("trusted")
         && !insensitive()

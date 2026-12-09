@@ -51,13 +51,15 @@ running Git. With a `.git` directory in the launch folder, TAB asks Git for the 
 when an ancestor contains a `.git` entry.
 
 On Windows, TAB compares Codex project keys ignoring ASCII letter case and refuses ambiguous matches.
+For a folder on a network share, TAB compares both `\\server\share\…` and the
+`\\?\UNC\server\share\…` spelling that Codex writes.
 A single untrusted ASCII-case match declines even if its spelling differs.
 If no key matches by ASCII case, TAB still honors a decline when the key and folder have
 the same Unicode lowercase spelling. A trusted entry cannot grant consent on that basis.
-A trusted entry must use the exact folder spelling, with at least one ASCII upper-case letter,
-under a case-sensitive directory or when TAB cannot read a directory's case-sensitivity flag on
-the path to the folder's parent. Codex stores keys in ASCII lower case, so a key without an
-upper-case letter does not show which spelling of the folder was approved.
+A trusted entry must use an exact folder spelling, and the folder's path must have at least one
+ASCII upper-case letter, under a case-sensitive directory or when TAB cannot read a directory's
+case-sensitivity flag on the path to the folder's parent. Codex stores keys in ASCII lower case,
+so a key without an upper-case letter does not show which spelling of the folder was approved.
 
 Linked git worktrees are the one exception to the directory rule. See the
 [consent rule, its limits and registration repair](agents/trust.md).

@@ -2,7 +2,18 @@ use super::*;
 use crate::native::consent::{self, Environment, Trust};
 use crate::native::provider::{NativeProviderAdapter, codex::ADAPTER};
 use crate::native::session::primitives::write_private;
-use std::{fs, io::Write, process::Command};
+use std::{fmt::Display, fs, io::Write, path::PathBuf, process::Command};
+
+// A line that libtest does not capture: direct stderr remains visible when libtest captures a
+// passing test's output.
+fn report(line: impl Display) {
+    writeln!(
+        std::io::stderr().lock(),
+        "{line} ({})",
+        std::thread::current().name().unwrap_or("unnamed test")
+    )
+    .unwrap();
+}
 
 fn case_sensitive_root() -> Option<tempfile::TempDir> {
     let temp = tempfile::Builder::new()
@@ -15,19 +26,36 @@ fn case_sensitive_root() -> Option<tempfile::TempDir> {
         .arg("enable")
         .output();
     if !matches!(&output, Ok(result) if result.status.success()) {
-        // Direct stderr remains visible when libtest captures a passing test's output.
-        writeln!(
-            std::io::stderr().lock(),
-            "::warning::SKIP {}: {output:?}",
-            std::thread::current()
-                .name()
-                .unwrap_or("case-sensitive directory test")
-        )
-        .unwrap();
+        report(format_args!("::warning::SKIP {output:?}"));
         return None;
     }
     assert!(super::super::directory_case_sensitive(temp.path()).unwrap());
     Some(temp)
+}
+
+// `folder`, canonical on a local drive, reached through its drive's administrative share on this
+// computer, canonical there (`\\?\UNC\localhost\C$\…`). None, after a SKIP line, where that share
+// cannot be reached.
+fn through_share(folder: &Path) -> Option<PathBuf> {
+    let Some((drive, rest)) = folder
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .and_then(|local| local.split_once(r":\"))
+    else {
+        report(format_args!(
+            "::warning::SKIP {} is not on a drive",
+            folder.display()
+        ));
+        return None;
+    };
+    let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+    match share.canonicalize() {
+        Ok(path) => Some(path),
+        Err(error) => {
+            report(format_args!("::warning::SKIP {}: {error}", share.display()));
+            None
+        }
+    }
 }
 
 fn codex_key(workspace: &Path) -> String {
@@ -36,18 +64,23 @@ fn codex_key(workspace: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-fn store_entry(home: &Path, key: &str, level: &str) {
+fn store_entries(home: &Path, entries: &[(&str, &str)]) {
     let store = home.join(".codex/config.toml");
     fs::create_dir_all(store.parent().unwrap()).unwrap();
-    write_private(
-        &store,
-        format!(
-            "[projects.{}]\ntrust_level = '{level}'\n",
-            serde_json::to_string(key).unwrap()
-        )
-        .as_bytes(),
-    )
-    .unwrap();
+    let text: String = entries
+        .iter()
+        .map(|(key, level)| {
+            format!(
+                "[projects.{}]\ntrust_level = '{level}'\n",
+                serde_json::to_string(key).unwrap()
+            )
+        })
+        .collect();
+    write_private(&store, text.as_bytes()).unwrap();
+}
+
+fn store_entry(home: &Path, key: &str, level: &str) {
+    store_entries(home, &[(key, level)]);
 }
 
 #[test]
@@ -150,4 +183,109 @@ fn the_store_screen_accepts_a_folded_key_after_its_parent_disappears() {
         ADAPTER.workspace_trust(&workspace, &env, None).unwrap(),
         Trust::Absent
     );
+}
+
+// Codex writes the key of a share folder from its verbatim canonical path in ASCII lower case.
+#[test]
+fn codex_s_key_for_a_share_folder_declines_and_grants_only_through_the_flag_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let local = base.join("Repo");
+    fs::create_dir(&local).unwrap();
+    let Some(folder) = through_share(&local) else {
+        return;
+    };
+    let verbatim = folder.to_str().unwrap();
+    assert!(verbatim.starts_with(r"\\?\UNC\"), "{verbatim}");
+    let key = verbatim.to_ascii_lowercase();
+    let declined = base.join("declined");
+    store_entry(&declined, &key, "untrusted");
+    assert_eq!(
+        ADAPTER
+            .workspace_trust(&folder, &Environment::at_home(&declined), None)
+            .unwrap(),
+        Trust::Declined
+    );
+    let granted = base.join("granted");
+    store_entry(&granted, &key, "trusted");
+    let env = Environment::at_home(&granted);
+    assert!(ADAPTER.store_lists_trusted(&folder, &env, None).unwrap());
+    let root = folder.ancestors().last().unwrap();
+    report(format_args!(
+        "the case-sensitivity flag of {} reads {:?}",
+        root.display(),
+        super::super::directory_case_sensitive(root)
+    ));
+    let trust = ADAPTER.workspace_trust(&folder, &env, None).unwrap();
+    if insensitive_ancestors(&folder, super::super::directory_case_sensitive) {
+        let Trust::Trusted(evidence) = trust else {
+            panic!("{trust:?}")
+        };
+        assert_eq!(
+            evidence.key,
+            consent::native_key(&folder).unwrap().to_lowercase()
+        );
+    } else {
+        assert_eq!(trust, Trust::Absent);
+    }
+}
+
+// Codex's decline of a linked worktree on a share, in the verbatim spelling Codex writes, stops
+// the inheritance of the consent that Codex's exact entry gives its main working tree.
+#[test]
+fn codex_s_decline_of_a_linked_worktree_on_a_share_stops_inheritance() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let local = base.join("Share");
+    fs::create_dir(&local).unwrap();
+    let git = consent::registered(&local);
+    // Relative pointers, as `git worktree add --relative-paths` writes them, name the same
+    // files when the trees are reached through the share.
+    fs::write(
+        git.worktree.join(".git"),
+        "gitdir: ../repository/.git/worktrees/worktree\n",
+    )
+    .unwrap();
+    fs::write(
+        git.repository.join(".git/worktrees/worktree/gitdir"),
+        "../../../../worktree/.git\n",
+    )
+    .unwrap();
+    let Some(root) = through_share(&local) else {
+        return;
+    };
+    let repository = root.join("repository");
+    let worktree = root.join("worktree");
+    // TAB's exact spelling of the main working tree has an upper-case letter, so its entry
+    // grants without the flag read.
+    let main = consent::native_key(&repository).unwrap();
+    assert!(main.bytes().any(|b| b.is_ascii_uppercase()), "{main}");
+    let declined = worktree.to_str().unwrap().to_ascii_lowercase();
+    for decline in [false, true] {
+        let state = base.join(if decline { "declines" } else { "inherits" });
+        let home = state.join("home");
+        let mut entries = vec![(main.as_str(), "trusted")];
+        if decline {
+            entries.push((declined.as_str(), "untrusted"));
+        }
+        store_entries(&home, &entries);
+        let directory = state.join("session-test");
+        fs::create_dir(&directory).unwrap();
+        let assessment = consent::prepare_at_home(&directory, &worktree, &home).unwrap();
+        if decline {
+            assert_eq!(assessment.state, "unverified");
+            assert_eq!(assessment.source, None);
+            assert_eq!(assessment.repository_root, None);
+        } else {
+            assert_eq!(assessment.state, "verified");
+            assert_eq!(
+                assessment.source.map(|source| source.provider),
+                Some("codex".into())
+            );
+            assert_eq!(
+                assessment.repository_root,
+                Some(consent::identity(&repository).unwrap())
+            );
+        }
+    }
 }

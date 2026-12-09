@@ -48,16 +48,19 @@
   to identify the top level. TAB refuses scope if the launch folder's `.git` is a link or
   another special file.
 - On Windows, a Codex grant requires a project key matching the folder spelling up to ASCII letter case.
+  A folder on a share (`\\server\share\…`) has a second spelling, the verbatim
+  `\\?\UNC\server\share\…` that Codex writes, and the matches of both spellings count together.
   TAB refuses multiple ASCII-case matches as ambiguous.
   A single untrusted match declines regardless of spelling.
   When there is no ASCII-case match, TAB declines if any untrusted key has the same Unicode
-  lowercase spelling as the folder. If none does, the lookup is absent.
+  lowercase spelling as a folder spelling. If none does, the lookup is absent.
   A single trusted match passes the worktree screen without inspecting the claimed folder.
-  To grant consent under a different spelling, or under the exact spelling when it has no ASCII
-  upper-case letter (Codex writes keys in ASCII lower case), every directory from the volume root
-  through the folder's parent must report case-insensitive names.
-  A case-sensitive directory or an unreadable flag leaves a grant only to an exact spelling that
-  contains an ASCII upper-case letter.
+  To grant consent under a different spelling, or under the exact spelling when the folder's path
+  has no ASCII upper-case letter (Codex writes keys in ASCII lower case; the `UNC` of the verbatim
+  spelling does not count), every directory from the volume root through the folder's parent
+  must report case-insensitive names. Codex's `\\?\unc\` is a different spelling from `\\?\UNC\`.
+  A case-sensitive directory or an unreadable flag leaves a grant only to an exact spelling of a
+  path that contains an ASCII upper-case letter.
 - When acquiring a source, TAB considers inheritance only if no provider trusts the workspace exactly
   (`exact_trust_comes_first_and_consent_extends_to_no_child_or_parent`).
 - A linked worktree can inherit the consent of its main working tree when Git's registration

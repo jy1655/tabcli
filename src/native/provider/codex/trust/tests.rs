@@ -1,4 +1,4 @@
-use super::{insensitive_ancestors, windows_entry, windows_override_key};
+use super::{codex_spellings, insensitive_ancestors, windows_entry, windows_override_key};
 use std::io;
 use std::path::Path;
 
@@ -7,15 +7,110 @@ fn projects(key: &str, level: &str) -> toml::Table {
     toml::Table::from_iter([(key.into(), entry.into())])
 }
 
+fn ambiguous(key: &str) -> String {
+    format!(
+        r"Codex's store holds several entries for {key} that differ only in letter case or in the \\?\UNC\ prefix"
+    )
+}
+
 #[test]
 fn several_ascii_case_matches_are_ambiguous_even_with_an_exact_key() {
     for level in ["trusted", "untrusted"] {
         let mut entries = projects("Repo", level);
         entries.extend(projects("repo", "untrusted"));
         let result = windows_entry(&entries, "Repo", || panic!("unexpected flag read"));
+        assert_eq!(result.unwrap_err().to_string(), ambiguous("Repo"));
+    }
+}
+
+#[test]
+fn a_share_is_also_looked_up_in_its_verbatim_spelling() {
+    assert_eq!(codex_spellings(r"C:\Repo"), [r"C:\Repo"]);
+    assert_eq!(
+        codex_spellings(r"\\srv\shr\Repo"),
+        [r"\\srv\shr\Repo", r"\\?\UNC\srv\shr\Repo"]
+    );
+    assert_eq!(codex_spellings(r"\\.\pipe\Repo"), [r"\\.\pipe\Repo"]);
+}
+
+// Codex writes the key of a share folder from its verbatim canonical path in ASCII lower case.
+#[test]
+fn codex_s_verbatim_share_key_declines_and_grants_only_through_the_flag_read() {
+    let key = r"\\srv\shr\Repo";
+    let stored = r"\\?\unc\srv\shr\repo";
+    let declined = projects(stored, "untrusted");
+    assert_eq!(
+        windows_entry(&declined, key, || panic!("unexpected flag read")).unwrap(),
+        declined.get(stored)
+    );
+    let granted = projects(stored, "trusted");
+    for insensitive in [true, false] {
+        let mut read = false;
+        let entry = windows_entry(&granted, key, || {
+            read = true;
+            insensitive
+        })
+        .unwrap();
+        assert!(read);
+        assert_eq!(entry, insensitive.then(|| &granted[stored]));
+    }
+}
+
+// The verbatim spelling decides as the folder's own spelling does: exactly, and with an ASCII
+// upper-case letter in the folder's spelling, without the flag read; Codex's lower-case `unc`
+// is another spelling.
+#[test]
+fn an_exact_verbatim_spelling_decides_as_the_folders_own_spelling_does() {
+    let (exact, key) = (r"\\?\UNC\srv\shr\Repo", r"\\srv\shr\Repo");
+    let entries = projects(exact, "trusted");
+    assert_eq!(
+        windows_entry(&entries, key, || panic!("unexpected flag read")).unwrap(),
+        entries.get(exact)
+    );
+    for (stored, key) in [
+        (r"\\?\unc\srv\shr\Repo", r"\\srv\shr\Repo"),
+        (r"\\?\UNC\srv\shr\repo", r"\\srv\shr\repo"),
+    ] {
+        let entries = projects(stored, "trusted");
+        assert_eq!(
+            windows_entry(&entries, key, || false).unwrap(),
+            None,
+            "{stored}"
+        );
+        assert_eq!(
+            windows_entry(&entries, key, || true).unwrap(),
+            entries.get(stored),
+            "{stored}"
+        );
+    }
+}
+
+#[test]
+fn one_entry_in_each_share_spelling_is_ambiguous() {
+    for level in ["trusted", "untrusted"] {
+        let mut entries = projects(r"\\srv\shr\repo", level);
+        entries.extend(projects(r"\\?\unc\srv\shr\repo", "untrusted"));
+        let result = windows_entry(&entries, r"\\srv\shr\Repo", || {
+            panic!("unexpected flag read")
+        });
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Codex's store holds several entries for Repo that differ only in letter case"
+            ambiguous(r"\\srv\shr\Repo")
+        );
+    }
+}
+
+#[test]
+fn a_unicode_lowercase_decline_applies_in_the_verbatim_spelling() {
+    let stored = "\\\\?\\unc\\srv\\shr\\r\u{e9}po";
+    let judged = "\\\\srv\\shr\\R\u{c9}po";
+    for level in ["untrusted", "trusted"] {
+        let entries = projects(stored, level);
+        let selected = windows_entry(&entries, judged, || panic!("unexpected flag read")).unwrap();
+        assert_eq!(
+            selected,
+            (level == "untrusted").then(|| &entries[stored]),
+            "{level}"
         );
     }
 }

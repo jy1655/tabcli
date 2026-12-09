@@ -124,15 +124,20 @@
   first-party addressed input.
 
 - On Windows, TAB matches Codex project keys by ASCII case and refuses multiple matches as ambiguous.
+  For a folder on a share the keys are matched against two folder keys, `\\server\share\…` and
+  the verbatim `\\?\UNC\server\share\…`, as one set of matches: Codex keys a share folder by
+  its verbatim canonical path, which dunce 1.0.5 keeps for a share (read in the Codex 0.172.0
+  source, not run).
   A single untrusted entry declines for every matching spelling.
-  With no ASCII-case match, TAB declines if any untrusted key equals the folder key after
+  With no ASCII-case match, TAB declines if any untrusted key equals a folder key after
   Unicode lowercasing of both, and reports no match otherwise.
-  A trusted entry requires the exact spelling, containing an ASCII upper-case letter, if any
-  directory from the volume root through the folder's parent is case-sensitive or its flag
-  cannot be read, including on volumes that do not support the query: Codex writes keys in
-  ASCII lower case, so a key without such a letter does not show which spelling was approved.
-  The launch override lowercases ASCII letters, while the key in recorded evidence retains
-  the Unicode lowercase spelling of the judged folder.
+  A trusted entry requires an exact folder key, and an ASCII upper-case letter in the folder's
+  path (the `UNC` of the verbatim key does not count), if any directory from the volume root
+  through the folder's parent is case-sensitive or its flag cannot be read, including on
+  volumes that do not support the query: Codex writes keys in ASCII lower case, so a key
+  without such a letter does not show which spelling was approved.
+  The launch override and the key in recorded evidence use the first folder key: the override
+  lowercases its ASCII letters, while the evidence retains its Unicode lowercase spelling.
 
 - The injected Windows initial paste is a bounded best-effort console fallback (#124),
   pinned to Codex 0.163.0. It assumes no concurrent input; screen snapshots are not atomic
