@@ -1,8 +1,9 @@
-//! Optional, read-only Reopen marker Observation. The command re-observes under its
-//! source lock before changing a marker; doctor only renders the same Judgment.
+//! The caller supplies the target lifecycle-lock policy for the Reopen marker Observation.
+//! When cleanup requires the lock, reopen may create the lock file, while doctor uses only
+//! an existing file and reports cleanup as unverified when it is absent.
 use super::{
-    RecordedReopenRefusal, RefusedLaunchCleanup, ReopenGate, read_reopen_launch_refusal,
-    refused_launch_cleanup, reopen_refusal, valid_session_id,
+    RecordedReopenRefusal, RefusedLaunchCleanup, ReopenGate, observe_refused_launch_cleanup,
+    read_reopen_launch_refusal, reopen_refusal, valid_session_id,
 };
 use crate::native::diagnostics::vocabulary::{CheckId, Reason};
 use crate::native::diagnostics::{Availability, Check};
@@ -43,7 +44,10 @@ pub(super) enum Cleanup {
 
 // Reading and decoding remain distinct: an unreadable record propagates its original
 // error to the command, whereas malformed JSON refuses with already-reopened.
-pub(super) fn observe(directory: &Path) -> Result<Judgment> {
+pub(super) fn observe(
+    directory: &Path,
+    launch_cleanup: impl FnOnce(&Path, &RecordedReopenRefusal) -> Result<RefusedLaunchCleanup>,
+) -> Result<Judgment> {
     let reader = Reader::open_unchecked(directory);
     let record = reader.record(CoreRecord::ReopenMarker);
     let Some(text) = record.text()? else {
@@ -70,7 +74,7 @@ pub(super) fn observe(directory: &Path) -> Result<Judgment> {
         if !fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
             Target::MissingRecords
         } else if let Some(record) = read_reopen_launch_refusal(&target) {
-            let cleanup = match refused_launch_cleanup(&target, &record) {
+            let cleanup = match launch_cleanup(&target, &record) {
                 Ok(cleanup) if cleanup.releases_marker() => Cleanup::Reconcilable(cleanup),
                 Ok(cleanup) => Cleanup::Retained(cleanup),
                 Err(error) => Cleanup::Unverified(error),
@@ -132,7 +136,7 @@ impl Judgment {
 
 pub(in crate::native) fn check(reader: &Reader, source: &str, checks: &mut Vec<Check>) {
     use Availability::*;
-    let observation = observe(reader.directory());
+    let observation = observe(reader.directory(), observe_refused_launch_cleanup);
     let judgment = match observation {
         Ok(Judgment::Absent) => return,
         Ok(Judgment::Malformed(error)) | Err(error) => {
@@ -193,7 +197,7 @@ pub(in crate::native) fn check(reader: &Reader, source: &str, checks: &mut Vec<C
                 Unknown,
                 Reason::REOPEN_MARKER_UNVERIFIED,
                 format!(
-                    "The reopen as {id} was refused at launch (gate {}) but its records cannot be verified: {error:#}",
+                    "The reopen as {id} was refused at launch (gate {}). Cleanup could not be verified: {error:#}",
                     record.gate
                 ),
                 Value::Null,

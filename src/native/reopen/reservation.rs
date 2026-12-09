@@ -4,7 +4,9 @@ use super::gate::{ReopenGate, reopen_refusal, reopen_refusal_gate};
 use crate::native::session::primitives::{unix_ms, valid_session_id};
 use crate::native::session::schema::{ProviderProcessRecord, RecordedReopenRefusal, ReopenMarker};
 use crate::native::session::turn::TURN_CLAIM_SEQUENCE;
-use crate::native::session::{self, CoreRecord, Reader, RecordStore, SessionState, Store, record};
+use crate::native::session::{
+    self, CoreRecord, ExistingLock, Reader, RecordStore, SessionState, Store, record,
+};
 use crate::native::terminal;
 use agent_bridge::process_is_alive;
 use anyhow::{Context, Result, bail};
@@ -287,24 +289,46 @@ impl std::fmt::Display for RefusedLaunchCleanup {
     }
 }
 
-// Read-only: ready/working sessions are not refused launches. A pre-spawn refusal proves
-// no spawn only without a provider record; an existing record must be verified.
 fn refused_launch_cleanup(
     refused_directory: &Path,
     refusal: &RecordedReopenRefusal,
 ) -> Result<RefusedLaunchCleanup> {
-    refused_launch_cleanup_with(refused_directory, refusal, observe_provider_process)
+    refused_launch_cleanup_with(
+        refused_directory,
+        refusal,
+        || Store::open_unchecked(refused_directory).try_lock(),
+        observe_provider_process,
+    )
 }
 
-fn refused_launch_cleanup_with(
+fn observe_refused_launch_cleanup(
     refused_directory: &Path,
     refusal: &RecordedReopenRefusal,
+) -> Result<RefusedLaunchCleanup> {
+    refused_launch_cleanup_with(
+        refused_directory,
+        refusal,
+        || match Store::open_unchecked(refused_directory).try_lock_existing()? {
+            ExistingLock::Held(lock) => Ok(Some(lock)),
+            ExistingLock::Busy => Ok(None),
+            ExistingLock::Unavailable => anyhow::bail!(
+                "the target has no lifecycle lock file available. Doctor does not create one. The next reopen attempts to acquire the lock and checks whether the marker can be released."
+            ),
+        },
+        observe_provider_process,
+    )
+}
+
+fn refused_launch_cleanup_with<Lock>(
+    refused_directory: &Path,
+    refusal: &RecordedReopenRefusal,
+    try_lock: impl FnOnce() -> Result<Option<Lock>>,
     observe: impl FnOnce(&ProviderProcessRecord) -> ProviderProcessObservation,
 ) -> Result<RefusedLaunchCleanup> {
-    let store = Store::open_unchecked(refused_directory);
+    let reader = Reader::open_unchecked(refused_directory);
     let generic = refusal.gate == ReopenGate::LaunchFailed.as_str();
     let _lock = if generic {
-        let Some(lock) = store.try_lock()? else {
+        let Some(lock) = try_lock()? else {
             return Ok(RefusedLaunchCleanup::Pending(
                 "provider startup holds the lifecycle lock".to_owned(),
             ));
@@ -318,7 +342,7 @@ fn refused_launch_cleanup_with(
             .claim_token
             .as_deref()
             .context("the launch refusal has no claim token")?;
-        let evidence = session::launch::failed_start_evidence_locked(&store, token)?;
+        let evidence = session::launch::failed_start_evidence_locked(&reader, token)?;
         if let session::launch::FailedStartEvidence::Pending(reason) = evidence {
             return Ok(RefusedLaunchCleanup::Pending(reason));
         }
@@ -332,20 +356,21 @@ fn refused_launch_cleanup_with(
         .unwrap_or_default();
     // The refused session's own status decides whether cleanup is even possible, so it is
     // read like the other evidence here: a link at `status.json` is refused, not followed.
-    let status_path = Reader::open_unchecked(refused_directory)
-        .record(CoreRecord::Status)
-        .path()
-        .to_owned();
-    let state = Reader::open_unchecked(refused_directory)
+    let state = reader
         .status_if_present()?
-        .with_context(|| format!("failed to read {}", status_path.display()))?
+        .with_context(|| {
+            format!(
+                "failed to read {}",
+                reader.record(CoreRecord::Status).path().display()
+            )
+        })?
         .state;
     if state.accepts_prompt() || state == SessionState::Working {
         return Ok(RefusedLaunchCleanup::Pending(format!(
             "refused session {refused_session} is {state}"
         )));
     }
-    let record = Reader::open_unchecked(refused_directory).provider_process_if_present()?;
+    let record = reader.provider_process_if_present()?;
     let Some(record) = record else {
         if refusal.gate == ReopenGate::ProviderUnsupported.as_str()
             || refusal.gate == ReopenGate::StartFailed.as_str()
@@ -367,8 +392,8 @@ fn refused_launch_cleanup_with(
             record.managed_session_id, record.schema
         )));
     }
-    let surfaces = terminal::foreign::SurfaceRecords::read(&store);
-    if let Some(copy) = surfaces.evidence(&store, &session::owner::observe(&store)) {
+    let surfaces = terminal::foreign::SurfaceRecords::read(&reader);
+    if let Some(copy) = surfaces.evidence(&reader, &session::owner::observe(&reader)) {
         return Ok(RefusedLaunchCleanup::Pending(
             copy.observation_refusal().to_string(),
         ));
@@ -392,9 +417,11 @@ fn refused_launch_cleanup_with(
         && match surfaces.marker {
             Ok(marker) => marker.is_some(),
             // A malformed or unreadable regular marker still counts as a file here.
-            Err(_) => store.record(CoreRecord::TerminalClosed).is_regular_file()?,
+            Err(_) => reader
+                .record(CoreRecord::TerminalClosed)
+                .is_regular_file()?,
         }
-        && Reader::open_unchecked(refused_directory)
+        && reader
             .closed_if_present()?
             .is_some_and(|closed| closed.state == SessionState::Closed);
     Ok(RefusedLaunchCleanup::ProviderProcessGone {
@@ -612,7 +639,7 @@ pub(super) fn verify_reopen_source_is_closed(
             ));
         }
     }
-    marker::observe(directory)?.into_stale(id)
+    marker::observe(directory, refused_launch_cleanup)?.into_stale(id)
 }
 
 // Only claiming the source lock has a request deadline. Once the marker is written,

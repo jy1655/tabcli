@@ -382,18 +382,18 @@ pub(in crate::native) enum FailedStartEvidence {
 }
 
 pub(in crate::native) fn failed_start_evidence_locked(
-    store: &Store,
+    reader: &Reader,
     expected_token: &str,
 ) -> Result<FailedStartEvidence> {
     let pending = |reason: &str| Ok(FailedStartEvidence::Pending(reason.to_owned()));
-    let state = store.status()?.state;
+    let state = reader.status()?.state;
     if state.accepts_prompt() || state == SessionState::Working {
         return pending("the session can already accept or execute prompts");
     }
-    if turn::current_claim_token(store)?.is_some_and(|token| token != expected_token) {
+    if turn::current_claim_token(reader)?.is_some_and(|token| token != expected_token) {
         return pending("the current claim belongs to another request");
     }
-    let Some(record) = read(store)? else {
+    let Some(record) = read(reader)? else {
         return pending("the failed launch has no receipt");
     };
     if record.claim_token != expected_token {
@@ -401,7 +401,11 @@ pub(in crate::native) fn failed_start_evidence_locked(
     }
     match record.phase {
         Phase::Pending if state.ended() => {
-            if store.record(CoreRecord::ProviderProcess).bytes()?.is_none() {
+            if reader
+                .record(CoreRecord::ProviderProcess)
+                .bytes()?
+                .is_none()
+            {
                 Ok(FailedStartEvidence::NoUnresolvedSpawn)
             } else {
                 Ok(FailedStartEvidence::SpawnAttempted)
