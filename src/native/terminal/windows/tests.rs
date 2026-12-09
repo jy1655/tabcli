@@ -2,7 +2,7 @@ use super::security::private_sddl;
 use super::{
     build_console_input_records, console_command_line, console_creation_flags,
     open_recorded_incarnation, query_process_identity, query_process_identity_from_handle,
-    resolve_executable_from_path, verify_control_process_identity, verify_process_identity,
+    resolve_executable_from_path, verify_process_identity,
 };
 use crate::native::clock::FakeClock;
 use crate::native::console_control;
@@ -275,13 +275,11 @@ fn verified_control_handle_retains_the_exact_process_object_after_exit() {
 }
 
 #[test]
-fn invalid_console_pid_is_an_error_for_verify_retain_terminate_and_wait() {
+fn invalid_console_pid_is_an_error_for_retain_and_terminate() {
     let identity = query_process_identity(std::process::id()).unwrap();
     for error in [
-        verify_control_process_identity(0, &identity).unwrap_err(),
         open_recorded_incarnation(0, &identity).unwrap_err(),
         super::terminate_by_identity(0, &identity, Instant::now()).unwrap_err(),
-        super::wait_for_console_process_exit(0, &identity).unwrap_err(),
     ] {
         assert_eq!(
             error.root_cause().to_string(),
@@ -291,15 +289,13 @@ fn invalid_console_pid_is_an_error_for_verify_retain_terminate_and_wait() {
 }
 
 #[test]
-fn conflicting_console_image_fails_verify_retain_terminate_and_wait() {
+fn conflicting_console_image_fails_retain_and_terminate() {
     let (mut root, _pinned) = private_console_process();
     let mut identity = query_process_identity(root.id()).unwrap();
     identity.executable_path.push_str(".different");
     for error in [
-        verify_control_process_identity(root.id(), &identity).unwrap_err(),
         open_recorded_incarnation(root.id(), &identity).unwrap_err(),
         super::terminate_by_identity(root.id(), &identity, Instant::now()).unwrap_err(),
-        super::wait_for_console_process_exit(root.id(), &identity).unwrap_err(),
     ] {
         assert_eq!(
             error.root_cause().to_string(),
@@ -321,92 +317,73 @@ fn missing_console_process_converges_to_the_standard_missing_result() {
         creation_time: 0,
         executable_path: String::new(),
     };
-    assert!(!verify_control_process_identity(pid, &identity).unwrap());
     assert!(open_recorded_incarnation(pid, &identity).unwrap().is_none());
     super::terminate_by_identity(pid, &identity, Instant::now()).unwrap();
-    super::wait_for_console_process_exit(pid, &identity).unwrap();
 }
 
-// The error the identity read returns when Windows refuses the image-path query of a process
-// (`QueryFullProcessImageNameW`) with `code`.
-fn failed_identity_read(code: u32) -> anyhow::Error {
-    anyhow::Error::new(std::io::Error::from_raw_os_error(code as i32))
-        .context("failed to query process executable path")
+thread_local! {
+    static REFUSE_IDENTITY_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_EXIT_WAIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
-// Windows can refuse the identity read of a process that is ending: access denied (seen on the
-// Windows CI runner, #497), or the device error it gives for a process that has just exited
-// (#191). The exit wait reads either as a process still ending and reads again, and the process
-// then seen gone ends the wait.
-#[test]
-fn an_exit_wait_reads_a_refused_identity_read_as_a_process_still_ending() {
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE};
-    for code in [ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE] {
-        let (mut root, _pin) = private_console_process();
-        let pid = root.id();
-        let identity = query_process_identity(pid).unwrap();
-        let mut reads = 0;
-        super::wait_for_console_process_exit_with(|| {
-            reads += 1;
-            match reads {
-                1 => Err(failed_identity_read(code)),
-                2 => {
-                    root.kill()?;
-                    root.wait()?;
-                    Err(failed_identity_read(code))
-                }
-                _ => verify_control_process_identity(pid, &identity),
-            }
-        })
-        .unwrap_or_else(|error| panic!("os error {code}: {error:#}"));
-        assert_eq!(reads, 3, "os error {code}");
+// Asked by every image-path query: whether it is refused with access denied on this thread.
+pub(super) fn identity_reads_refused() -> bool {
+    REFUSE_IDENTITY_READS.with(std::cell::Cell::get)
+}
+
+// Raised by the close's exit wait just before it starts.
+pub(super) fn before_console_exit_wait() {
+    BEFORE_EXIT_WAIT.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+// While it is held, every identity read of this thread is refused as Windows refuses one of a
+// process that is ending, and `then` runs just before each exit wait starts.
+struct IdentityReadsRefused;
+
+impl IdentityReadsRefused {
+    fn new(then: impl FnMut() + 'static) -> Self {
+        REFUSE_IDENTITY_READS.with(|refused| refused.set(true));
+        BEFORE_EXIT_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(then)));
+        Self
     }
 }
 
-// A refusal that lasts until the deadline fails the wait, and the failure carries the last
-// refusal.
-#[test]
-fn an_exit_wait_refused_until_its_deadline_reports_the_refusal() {
-    let mut reads = 0;
-    let error = super::wait_for_console_process_exit_with(|| {
-        reads += 1;
-        Err(failed_identity_read(
-            windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED,
-        ))
-    })
-    .unwrap_err();
-    assert!(reads > 1, "the wait read once: {error:#}");
-    assert_eq!(
-        error.to_string(),
-        "managed Windows console did not close within 5 seconds"
-    );
-    assert_eq!(
-        format!("{error:#}"),
-        format!(
-            "managed Windows console did not close within 5 seconds: failed to query process executable path: {}",
-            std::io::Error::from_raw_os_error(
-                windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32
-            )
-        )
-    );
+impl Drop for IdentityReadsRefused {
+    fn drop(&mut self) {
+        REFUSE_IDENTITY_READS.with(|refused| refused.set(false));
+        BEFORE_EXIT_WAIT.with(|slot| *slot.borrow_mut() = None);
+    }
 }
 
-// Any other failed read still ends the wait at once, as does a read that shows another
-// incarnation.
+// Windows can refuse the identity read of a process that is ending (access denied for its image
+// path, seen on the Windows CI runner, #497). The close's exit wait reads no identity: it waits
+// on the handle the close holds, so a process that exits ends the wait although every identity
+// read is refused. The process is ended just before the wait starts.
 #[test]
-fn an_exit_wait_fails_at_once_on_any_other_failed_read() {
-    let mut reads = 0;
-    let error = super::wait_for_console_process_exit_with(|| {
-        reads += 1;
-        Err(failed_identity_read(
-            windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE,
-        ))
-    })
-    .unwrap_err();
-    assert_eq!(reads, 1);
+fn the_exit_wait_reads_no_identity_of_the_process_it_waits_for() {
+    let (mut exiting, _pin) = private_console_process();
+    let pid = exiting.id();
+    let held = listed(pid).handle;
+    let _refused = IdentityReadsRefused::new(move || end_now(pid));
+    super::wait_for_console_process_exit(&held).unwrap();
+    assert_eq!(exiting.wait().unwrap().code(), Some(7));
+}
+
+// A held process that does not exit within five seconds times out, with nothing about an
+// identity read in the failure.
+#[test]
+fn the_exit_wait_times_out_on_a_held_process_that_does_not_exit() {
+    let (running, _pin) = private_console_process();
+    let held = listed(running.id()).handle;
+    let _refused = IdentityReadsRefused::new(|| {});
+    let error = super::wait_for_console_process_exit(&held).unwrap_err();
     assert_eq!(
-        error.to_string(),
-        "could not verify managed Windows console exit"
+        format!("{error:#}"),
+        "managed Windows console did not close within 5 seconds"
     );
 }
 
@@ -1059,7 +1036,6 @@ fn listed(pid: u32) -> super::ConsoleProcess {
 fn anchor(pid: u32, owner: bool) -> super::ConsoleAnchor {
     super::ConsoleAnchor {
         pid,
-        identity: query_process_identity(pid).unwrap(),
         process: listed(pid).handle,
         owner,
     }

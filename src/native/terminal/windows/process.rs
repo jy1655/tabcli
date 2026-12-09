@@ -13,18 +13,6 @@ use windows_sys::Win32::{
 use super::WindowsProcessIdentity;
 use crate::native::terminal::close_authority::windows_herdr::ProcessPin;
 
-pub(super) fn verify_control_process_identity(
-    pid: u32,
-    identity: &WindowsProcessIdentity,
-) -> Result<bool> {
-    anyhow::ensure!(pid != 0, "invalid Windows console pid");
-    let Some(live) = observe_process_identity(pid)? else {
-        return Ok(false);
-    };
-    verify_identity_values(&live, identity.creation_time, &identity.executable_path)?;
-    Ok(true)
-}
-
 /// The recorded incarnation, held open so that its PID names it until the handle is dropped;
 /// `None` once it has ended: no process has the PID, or the process that has it was created at
 /// another time than a complete recorded identity says (a reused PID). An identity without its
@@ -151,6 +139,15 @@ pub(super) fn query_process_identity_from_handle(
     if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
         return Err(std::io::Error::last_os_error())
             .context("failed to query process creation time");
+    }
+    // A test build can refuse every image-path query, as Windows can for a process that is
+    // ending (`tests::identity_reads_refused`).
+    #[cfg(test)]
+    if super::tests::identity_reads_refused() {
+        return Err(std::io::Error::from_raw_os_error(
+            windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32,
+        ))
+        .context("failed to query process executable path");
     }
     let mut path = vec![0u16; 32768];
     let mut path_len = path.len() as u32;

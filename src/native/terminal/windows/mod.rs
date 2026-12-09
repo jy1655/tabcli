@@ -51,7 +51,7 @@ mod tab;
 pub(in crate::native) use process::query_process_identity;
 use process::{
     REFUSED_TERMINATION_EXIT_WAIT, open_recorded_incarnation, query_process_identity_from_handle,
-    terminate_or_see_exit, verify_control_process_identity,
+    terminate_or_see_exit,
 };
 pub(super) use process::{pin_teardown_process, verify_process_identity};
 pub(in crate::native) use security::{private_sddl, process_user_sid, set_private_permissions};
@@ -660,7 +660,6 @@ fn free_console() {
 // has ended, the session's verified live owner, which is attached to the same console.
 struct ConsoleAnchor {
     pid: u32,
-    identity: WindowsProcessIdentity,
     process: OwnedHandle,
     owner: bool,
 }
@@ -708,13 +707,8 @@ pub(in crate::native) fn console_control(
                 "The recorded Windows Console root has ended, and the recorded owner cannot be verified: {reason}. End the console, then run `tabcli close-session {} --explicit` again once process {pid} has ended.",
                 session.managed_session_id.as_deref().unwrap_or_default()
             ),
-            ownership::OwnerAtClose::Live {
+            ownership::OwnerAtClose::Live { pid, process, .. } => Ok(ConsoleAnchor {
                 pid,
-                identity,
-                process,
-            } => Ok(ConsoleAnchor {
-                pid,
-                identity,
                 process,
                 owner: true,
             }),
@@ -723,7 +717,6 @@ pub(in crate::native) fn console_control(
     let mut anchor = match open_recorded_incarnation(pid, identity)? {
         Some(process) => ConsoleAnchor {
             pid,
-            identity: identity.clone(),
             process,
             owner: false,
         },
@@ -887,7 +880,7 @@ fn end_console_processes(
         false => (Some(recorded_root), live_owner()),
     };
     terminate_console_processes(processes, root, owner, tab_host)?;
-    wait_for_console_process_exit(anchor.pid, &anchor.identity)
+    wait_for_console_process_exit(&anchor.process)
 }
 
 // The host of a tab waits for the root and ends on its own, without a failure code, once
@@ -1347,46 +1340,18 @@ fn console_close_message() -> u32 {
     WM_CLOSE
 }
 
-fn wait_for_console_process_exit(pid: u32, identity: &WindowsProcessIdentity) -> Result<()> {
-    wait_for_console_process_exit_with(|| verify_control_process_identity(pid, identity))
-}
-
-// `still_runs` reads whether the recorded process is still the running process. Windows can
-// refuse that read for a process that is ending: access denied for its image path (seen on the
-// Windows CI runner, #497), or the device error it gives for one that has just exited (#191).
-// Such a process is still ending, and the read is repeated until the deadline, which reports the
-// last refusal. Any other failed read, and a process that is another incarnation, ends the wait.
-fn wait_for_console_process_exit_with(mut still_runs: impl FnMut() -> Result<bool>) -> Result<()> {
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE};
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let refused = match still_runs() {
-            Ok(false) => return Ok(()),
-            Ok(true) => None,
-            Err(error)
-                if error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<std::io::Error>()
-                        .and_then(std::io::Error::raw_os_error)
-                        .is_some_and(|code| {
-                            code == ERROR_ACCESS_DENIED as i32 || code == ERROR_GEN_FAILURE as i32
-                        })
-                }) =>
-            {
-                Some(error)
-            }
-            Err(error) => {
-                return Err(error.context("could not verify managed Windows console exit"));
-            }
-        };
-        if std::time::Instant::now() >= deadline {
-            let timed_out = "managed Windows console did not close within 5 seconds";
-            return Err(match refused {
-                Some(error) => error.context(timed_out),
-                None => anyhow::anyhow!(timed_out),
-            });
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+// Waits up to five seconds for the process the close attached by to exit, on the handle the
+// close holds: Windows gives its PID to no other process while that handle is open, so the
+// wait reads no identity, which Windows can refuse for a process that is ending (#497).
+fn wait_for_console_process_exit(process: &OwnedHandle) -> Result<()> {
+    #[cfg(test)]
+    tests::before_console_exit_wait();
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => bail!("managed Windows console did not close within 5 seconds"),
+        WAIT_FAILED => Err(std::io::Error::last_os_error())
+            .context("could not wait for managed Windows console exit"),
+        other => bail!("unexpected Windows console exit wait result {other}"),
     }
 }
 
