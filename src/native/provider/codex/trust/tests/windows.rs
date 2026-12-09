@@ -3,7 +3,8 @@ use crate::native::consent::{self, Environment, Trust};
 use crate::native::provider::{NativeProviderAdapter, codex::ADAPTER};
 use crate::native::session::primitives::write_private;
 use std::os::windows::ffi::OsStrExt;
-use std::{fmt::Display, fs, io::Write, path::PathBuf, process::Command};
+use std::path::{Component, PathBuf, Prefix};
+use std::{fmt::Display, fs, io::Write, process::Command};
 
 // A line that libtest does not capture: direct stderr remains visible when libtest captures a
 // passing test's output. It starts on a line of its own, after libtest's `test <name> ... `, so
@@ -203,8 +204,8 @@ fn codex_s_key_for_a_share_folder_declines_and_grants_only_through_the_flag_read
 }
 
 // dunce shortens a canonical drive path of at most 260 UTF-16 units whose names are all valid
-// and none a DOS device name, so Codex keys it as `c:\…` and ignores a `\\?\c:\…` entry; one
-// unit more and dunce keeps the verbatim path, which Codex writes in ASCII lower case.
+// and none a DOS device name, and TAB then does not read a `\\?\c:\…` entry; one unit more and
+// dunce keeps the verbatim path, which Codex writes in ASCII lower case.
 #[test]
 fn codex_s_verbatim_key_for_a_drive_path_applies_only_past_dunce_s_length_limit() {
     let temp = tempfile::tempdir().unwrap();
@@ -227,7 +228,16 @@ fn codex_s_verbatim_key_for_a_drive_path_applies_only_past_dunce_s_length_limit(
         assert_eq!(folder.as_os_str().encode_wide().count(), length);
         Some(folder)
     };
-    match folder(260) {
+    // The pair tests the length limit alone, so `base` must be a drive path (dunce's first
+    // condition) that TAB looks up in one spelling, which is one dunce shortens. Below such a
+    // base, a name that is valid and no device name leaves the length as the one input that
+    // differs between the two folders.
+    let on_a_drive = matches!(
+        base.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+    );
+    let shortened = on_a_drive && codex_spellings(&consent::native_key(&base).unwrap()).len() == 1;
+    match shortened.then(|| folder(260)).flatten() {
         Some(within) => {
             let key = within.to_str().unwrap().to_ascii_lowercase();
             for level in ["untrusted", "trusted"] {
@@ -244,7 +254,7 @@ fn codex_s_verbatim_key_for_a_drive_path_applies_only_past_dunce_s_length_limit(
             verbatim_key_applies(&past, &base.join("past"), true);
         }
         None => report(format_args!(
-            "::warning::SKIP the 260- and 261-unit folders: {} leaves no room for a name",
+            "::warning::SKIP the 260- and 261-unit folders: {} is not a drive path that dunce shortens, or leaves no room for a name",
             base.display()
         )),
     }

@@ -114,8 +114,9 @@ fn dunce_s_rule_decides_which_drive_paths_keep_the_verbatim_spelling() {
     }
 }
 
-// For a drive path that dunce shortens, Codex keys the folder as `c:\…` only and ignores a
-// `\\?\c:\…` entry, and so does TAB, in either direction and next to an ordinary entry.
+// For a drive path that dunce shortens, TAB does not read a `\\?\c:\…` entry, in either
+// direction and next to an ordinary entry: Codex keys the folder as `c:\…`, and reads the
+// verbatim spelling there only when it was started in that spelling.
 #[test]
 fn a_verbatim_key_for_a_drive_path_that_dunce_shortens_is_not_read() {
     let key = r"C:\Repo";

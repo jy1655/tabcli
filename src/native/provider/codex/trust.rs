@@ -83,10 +83,10 @@ fn codex_spellings(key: &str) -> Vec<String> {
 
 // Whether dunce 1.0.5 leaves `\\?\{key}`, the canonical path of the drive path `key`, verbatim
 // (`is_safe_to_strip_unc` is false for it): the verbatim path is longer than 260 UTF-16 units,
-// or a name in it is longer than 255 UTF-16 units, holds a control character or one of
-// `<>:"/|?*`, ends in a space or a dot, or is a DOS device name (`CON`, `COM1`, …) once its
-// extension and then trailing spaces and dots are removed, ignoring ASCII case. It reads the
-// string only, so the store-only screen stays free of file reads.
+// or a name in it is longer than 255 UTF-16 units, holds a character from U+0000 through U+001F
+// or one of `<>:"/|?*`, ends in a space or a dot, or is a DOS device name (`CON`, `COM1`, …)
+// once its extension and then trailing spaces and dots are removed, ignoring ASCII case. It
+// reads the string only, so the store-only screen stays free of file reads.
 #[cfg(any(test, windows))]
 fn dunce_keeps_verbatim(key: &str) -> bool {
     const DEVICES: [&str; 22] = [
