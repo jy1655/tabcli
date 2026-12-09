@@ -21,12 +21,36 @@ fn several_ascii_case_matches_are_ambiguous_even_with_an_exact_key() {
 }
 
 #[test]
-fn an_exact_trusted_spelling_decides_without_a_flag_read() {
+fn an_exact_trusted_spelling_with_an_upper_case_letter_decides_without_a_flag_read() {
     let entries = projects("Repo", "trusted");
     assert_eq!(
         windows_entry(&entries, "Repo", || panic!("unexpected flag read")).unwrap(),
         entries.get("Repo")
     );
+}
+
+// Codex folds ASCII letters only, so a key with no ASCII upper-case letter is the spelling
+// Codex writes for every folder that differs from it in ASCII case.
+#[test]
+fn an_exact_trusted_spelling_without_an_ascii_upper_case_letter_requires_the_flag_read() {
+    for key in [r"\\srv\shr\repo", "\\\\srv\\shr\\r\u{c9}po"] {
+        let entries = projects(key, "trusted");
+        for insensitive in [true, false] {
+            let mut read = false;
+            let entry = windows_entry(&entries, key, || {
+                read = true;
+                insensitive
+            })
+            .unwrap();
+            assert!(read, "{key}");
+            assert_eq!(entry, insensitive.then(|| &entries[key]), "{key}");
+        }
+        let declined = projects(key, "untrusted");
+        assert_eq!(
+            windows_entry(&declined, key, || panic!("unexpected flag read")).unwrap(),
+            declined.get(key)
+        );
+    }
 }
 
 #[test]

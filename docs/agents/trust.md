@@ -53,9 +53,11 @@
   When there is no ASCII-case match, TAB declines if any untrusted key has the same Unicode
   lowercase spelling as the folder. If none does, the lookup is absent.
   A single trusted match passes the worktree screen without inspecting the claimed folder.
-  To grant consent under a different spelling, every directory from the volume root through
-  the folder's parent must report case-insensitive names.
-  A case-sensitive directory or an unreadable flag requires an exact spelling for a grant.
+  To grant consent under a different spelling, or under the exact spelling when it has no ASCII
+  upper-case letter (Codex writes keys in ASCII lower case), every directory from the volume root
+  through the folder's parent must report case-insensitive names.
+  A case-sensitive directory or an unreadable flag leaves a grant only to an exact spelling that
+  contains an ASCII upper-case letter.
 - When acquiring a source, TAB considers inheritance only if no provider trusts the workspace exactly
   (`exact_trust_comes_first_and_consent_extends_to_no_child_or_parent`).
 - A linked worktree can inherit the consent of its main working tree when Git's registration

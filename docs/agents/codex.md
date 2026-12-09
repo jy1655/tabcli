@@ -127,9 +127,10 @@
   A single untrusted entry declines for every matching spelling.
   With no ASCII-case match, TAB declines if any untrusted key equals the folder key after
   Unicode lowercasing of both, and reports no match otherwise.
-  A trusted entry requires the exact spelling if any directory from the volume root through
-  the folder's parent is case-sensitive or its flag cannot be read, including on volumes
-  that do not support the query.
+  A trusted entry requires the exact spelling, containing an ASCII upper-case letter, if any
+  directory from the volume root through the folder's parent is case-sensitive or its flag
+  cannot be read, including on volumes that do not support the query: Codex writes keys in
+  ASCII lower case, so a key without such a letter does not show which spelling was approved.
   The launch override lowercases ASCII letters, while the key in recorded evidence retains
   the Unicode lowercase spelling of the judged folder.
 

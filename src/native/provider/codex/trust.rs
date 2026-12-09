@@ -60,11 +60,12 @@ impl Lookup {
     }
 }
 
+// `insensitive` answers whether letter case can name no other folder on the path to `key`.
 #[cfg(any(test, windows))]
 fn windows_entry<'a>(
     projects: &'a toml::Table,
     key: &str,
-    allow_other_spelling: impl FnOnce() -> bool,
+    insensitive: impl FnOnce() -> bool,
 ) -> Result<Option<&'a toml::Value>> {
     let mut matches = projects
         .iter()
@@ -81,9 +82,12 @@ fn windows_entry<'a>(
     if matches.next().is_some() {
         bail!("Codex's store holds several entries for {key} that differ only in letter case");
     }
-    if stored != key
+    // Codex writes keys in ASCII lower case, so a key without an ASCII upper-case letter does
+    // not show which spelling of the folder was approved, even when it equals this one.
+    let names_this_spelling = stored == key && key.bytes().any(|b| b.is_ascii_uppercase());
+    if !names_this_spelling
         && entry.get("trust_level").and_then(toml::Value::as_str) == Some("trusted")
-        && !allow_other_spelling()
+        && !insensitive()
     {
         return Ok(None);
     }
