@@ -169,12 +169,15 @@ The detached example returns the session and request ids without waiting for a r
 the same command, omit `--detach`.
 
 `--workspace` defaults to the current directory and must resolve to an existing directory.
-On every platform, the workspace, state root and TAB executable paths must be Unicode text.
-TAB refuses an unrepresentable path before creating a session and names the field in its error.
+On every platform, the workspace, state root, TAB executable, `--prompt-file` path, selected
+Herdr endpoint and values of `--prompt`, `--title`, `--model` and `--effort` must be Unicode text.
+TAB refuses an unrepresentable value before creating a session and names the field, option or
+endpoint source in its error.
 
 `--title` defaults to `<provider> · <workspace-basename>` (or `workspace` when the basename is unavailable).
-Titles keep at most 80 characters, replace controls with spaces, collapse whitespace, and must
-remain nonempty. They are record labels; a terminal can also use its own ownership title.
+Titles must be Unicode text. TAB keeps at most 80 characters, replaces controls with spaces,
+and collapses whitespace. The result must be nonempty. Titles are record labels. A terminal
+can also use its own ownership title.
 
 `--terminal` defaults to platform detection (Herdr inside an hc terminal on Linux, otherwise tmux on Linux; on Windows, Herdr inside an hc terminal for a provider that runs there, otherwise the managed console). Documented values are `ghostty`, `herdr` (aliases `hc` and `herdr-core`; macOS, Linux, and Windows except Codex), `iterm2`, `terminal`,
 `tmux`, `warp`, `wezterm`, and `windows-console`; only platform-supported values can launch. See [terminal
@@ -220,8 +223,8 @@ in 0.4.49: it keeps a confirmed or ended outcome it reads under the lock, can re
 error, and uses `terminal surface disappeared before provider launch was confirmed` for a
 launch that is still pending and that it can settle.
 
-`--model` and `--effort` default to no TAB override and must be nonempty when provided. Provider
-defaults apply. Effort is forwarded to Codex's reasoning configuration, Claude and Agy's effort
+`--model` and `--effort` default to no TAB override and must be nonempty Unicode text when
+provided. Provider defaults apply. Effort is forwarded to Codex's reasoning configuration, Claude and Agy's effort
 option, or Pi's thinking option; TAB does not enumerate allowed effort values. Model strings are
 forwarded with provider-specific normalization described in
 [providers](providers.md). These options configure the new session only.
@@ -501,6 +504,8 @@ tabcli sessions [--workspace PATH] [--provider PROVIDER] [--state STATE]
     [--sort id|updated] [--json]
 ```
 
+The `sessions --workspace` path must be Unicode text.
+
 ```sh
 tabcli sessions --workspace /path/to/project --state ready --json
 ```
@@ -547,6 +552,8 @@ Use `status` to list session observations without changing records.
 ```text
 tabcli status [--workspace PATH | --all-workspaces] [--provider PROVIDER] [--all] [--json]
 ```
+
+The `status --workspace` path must be Unicode text.
 
 ```sh
 tabcli status --workspace /path/to/project --json
@@ -1231,6 +1238,8 @@ tabcli search QUERY [--workspace PATH | --all-workspaces] [--provider PROVIDER]
     [--limit N] [--json]
 ```
 
+The `search --workspace` path must be Unicode text.
+
 ```sh
 tabcli search "entry point" --workspace /path/to/project --json
 ```
@@ -1622,7 +1631,8 @@ even though the launch failed.
 
 ## consent
 
-Use `consent` to inspect or stop TAB's reuse of workspace trust for a directory.
+Use `consent` to inspect or stop TAB's reuse of workspace trust for a directory. The `PATH`
+operand must be Unicode text. TAB names `consent PATH` in the refusal.
 
 ```text
 tabcli consent inspect|revoke|reset PATH [--json]
@@ -1949,8 +1959,8 @@ Use these options only with commands whose synopsis lists them:
 
 | Option | Default and meaning |
 | --- | --- |
-| `--prompt TEXT` | Required unless `--prompt-file` is used; the two are mutually exclusive. |
-| `--prompt-file PATH` | Read UTF-8 text and normalize CRLF to LF; no stdin special case. |
+| `--prompt TEXT` | The value must be Unicode text. Required unless `--prompt-file` is used; the two are mutually exclusive. |
+| `--prompt-file PATH` | The path must be Unicode text. TAB reads UTF-8 text, normalizes CRLF to LF, and treats `-` as a literal path. |
 | `--timeout-secs N` | Positive whole seconds; defaults below. |
 | `--detach` | Off. Return after launch/delivery acceptance, without waiting for a result. |
 | `--json` | Off. Select structured output, except commands that always print JSON. |

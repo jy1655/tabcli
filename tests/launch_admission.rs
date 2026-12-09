@@ -34,6 +34,10 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str], environment: &[(&str, &Path)]) -> Output {
+        self.command_builder(args, environment).output().unwrap()
+    }
+
+    fn command_builder(&self, args: &[&str], environment: &[(&str, &Path)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tabcli"));
         command
             .args(args)
@@ -48,7 +52,7 @@ impl Fixture {
         for (name, value) in environment {
             command.env(name, value);
         }
-        command.output().unwrap()
+        command
     }
 
     fn ask(&self, provider: &str, workspace: &Path, environment: &[(&str, &Path)]) -> Output {
@@ -212,5 +216,399 @@ fn ask_refuses_non_unicode_paths_before_creating_the_state_root() {
             String::from_utf8(output.stderr).unwrap().trim(),
             "Error: workspace path is not Unicode text"
         );
+    }
+}
+
+fn non_unicode_value(prefix: &str) -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(prefix.bytes().chain([0xff]).collect())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let units: Vec<_> = prefix.encode_utf16().chain([0xd800]).collect();
+        std::ffi::OsString::from_wide(&units)
+    }
+}
+
+fn compare_argument_refusal(
+    errors: &mut Vec<String>,
+    fixture: &Fixture,
+    args: &[&str],
+    value: &std::ffi::OsStr,
+    expected: &str,
+    json: bool,
+) {
+    let bin = fixture.directory("empty-path");
+    let mut command = fixture.command_builder(args, &[("HOME", &fixture.base), ("PATH", &bin)]);
+    command.arg(value);
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    let actual = if output.status.success() {
+        "command succeeded".to_owned()
+    } else {
+        let error = error_of(&output);
+        error
+            .trim()
+            .strip_prefix("Error: ")
+            .unwrap_or(error.trim())
+            .to_owned()
+    };
+    if actual != expected {
+        errors.push(format!("{args:?}: expected {expected:?}, got {actual:?}"));
+    }
+    if fixture.root.exists() {
+        errors.push(format!("{args:?}: created the state root"));
+    }
+}
+
+#[test]
+fn consent_refuses_non_unicode_operands_before_using_a_decoy_directory() {
+    let mut errors = Vec::new();
+    for action in ["inspect", "revoke", "reset"] {
+        let fixture = Fixture::new();
+        fixture.directory("workspace-\u{fffd}");
+        compare_argument_refusal(
+            &mut errors,
+            &fixture,
+            &["consent", action],
+            fixture
+                .base
+                .join(non_unicode_value("workspace-"))
+                .as_os_str(),
+            "consent PATH is not Unicode text",
+            false,
+        );
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn workspace_filters_refuse_non_unicode_paths_before_using_a_decoy_directory() {
+    let mut errors = Vec::new();
+    for args in [
+        &["sessions", "--workspace"][..],
+        &["status", "--workspace"],
+        &["search", "needle", "--workspace"],
+    ] {
+        let fixture = Fixture::new();
+        fixture.directory("workspace-\u{fffd}");
+        compare_argument_refusal(
+            &mut errors,
+            &fixture,
+            args,
+            fixture
+                .base
+                .join(non_unicode_value("workspace-"))
+                .as_os_str(),
+            "--workspace path is not Unicode text",
+            true,
+        );
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn launch_and_follow_up_refuse_non_unicode_text_options_before_using_them() {
+    let mut errors = Vec::new();
+    let value = non_unicode_value("value-");
+    for (command, target) in [
+        ("ask", "codex"),
+        ("reopen", "session-absent"),
+        ("tell", "session-absent"),
+        ("self-test", "codex"),
+    ] {
+        for option in ["--prompt", "--title", "--model", "--effort"] {
+            let mut args = vec![command, target];
+            match (command, option) {
+                ("tell", "--title" | "--model" | "--effort") => continue,
+                ("self-test", "--prompt" | "--title") => continue,
+                ("self-test", _) | (_, "--prompt") => {}
+                _ => args.extend(["--prompt", "fixture"]),
+            }
+            args.push(option);
+            compare_argument_refusal(
+                &mut errors,
+                &Fixture::new(),
+                &args,
+                &value,
+                &format!("{option} is not Unicode text"),
+                false,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn prompt_file_refuses_a_non_unicode_path_even_when_the_replacement_spelling_exists() {
+    let fixture = Fixture::new();
+    let path = fixture.base.join(non_unicode_value("prompt-"));
+    #[cfg(target_os = "linux")]
+    std::fs::write(&path, "the requested file").unwrap();
+    std::fs::write(fixture.base.join("prompt-\u{fffd}"), "").unwrap();
+    for (command, target) in [
+        ("ask", "codex"),
+        ("tell", "session-target"),
+        ("reopen", "session-target"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tabcli"))
+            .args([command, target, "--prompt-file"])
+            .arg(&path)
+            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", &fixture.root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            error_of(&output).trim(),
+            "Error: --prompt-file path is not Unicode text",
+            "{command}"
+        );
+        assert!(!fixture.root.exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod herdr_launch {
+    use super::*;
+    use std::{
+        ffi::{CString, OsStr},
+        fs::{self, File, OpenOptions},
+        io::{BufRead, BufReader, Write},
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{OpenOptionsExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn socket_directory() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("tla")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap()
+    }
+
+    fn installed_codex(fixture: &Fixture) -> PathBuf {
+        let bin = fixture.directory("bin");
+        let codex = bin.join("codex");
+        fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.169.0'\n").unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn ask(fixture: &Fixture, bin: &Path, timeout: &str) -> Command {
+        let mut command = fixture.command_builder(
+            &[
+                "ask",
+                "codex",
+                "--terminal",
+                "herdr",
+                "--prompt",
+                "test",
+                "--timeout-secs",
+                timeout,
+                "--json",
+            ],
+            &[("USERPROFILE", &fixture.base), ("PATH", bin)],
+        );
+        for name in [
+            "HC_SESSION",
+            "HC_SOCKET",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    fn run_core(stream: UnixStream) -> bool {
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        if stream.read_line(&mut line).unwrap() == 0 {
+            return false;
+        }
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(hello["method"], "hello");
+        let reply = serde_json::json!({
+            "jsonrpc": "2.0", "id": hello["id"],
+            "result": {
+                "generation": 1, "version": "0.1.21", "core": {"id": "fixture"},
+                "methods": ["terminal.run", "terminal.get", "terminal.kill", "terminal.rm",
+                            "terminal.send", "terminal.read"]
+            }
+        });
+        writeln!(stream.get_mut(), "{reply}").unwrap();
+        line.clear();
+        stream.read_line(&mut line).unwrap();
+        let run: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(run["method"], "terminal.run");
+        let reply = serde_json::json!({
+            "jsonrpc": "2.0", "id": run["id"],
+            "error": {"code": -32000, "message": "fixture refused", "data": {"kind": "spawn_failed"}}
+        });
+        writeln!(stream.get_mut(), "{reply}").unwrap();
+        true
+    }
+
+    fn scripted_core(socket: &Path) -> std::thread::JoinHandle<bool> {
+        let listener = UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || run_core(listener.accept().unwrap().0))
+    }
+
+    fn join_core(socket: &Path, core: std::thread::JoinHandle<bool>) -> bool {
+        // Release the fixture if TAB never connected.
+        drop(UnixStream::connect(socket));
+        core.join().unwrap()
+    }
+
+    #[test]
+    fn ask_refuses_a_non_unicode_herdr_socket_before_creating_the_state_root() {
+        for with_home in [false, true] {
+            let fixture = Fixture::new();
+            let bin = installed_codex(&fixture);
+            let directory = socket_directory();
+            let socket = directory.path().join(OsStr::from_bytes(b"core-\xff.sock"));
+            let core = scripted_core(&socket);
+            let mut command = ask(&fixture, &bin, "15");
+            command.env("HC_SOCKET", &socket);
+            if with_home {
+                command.env("HOME", &fixture.base);
+            }
+            let output = command.output().unwrap();
+            let reached_core = join_core(&socket, core);
+            let error = error_of(&output);
+            assert!(
+                !fixture.root.exists() && !reached_core,
+                "HOME set: {with_home}, state root exists: {}, reached core: {reached_core}, error: {error}",
+                fixture.root.exists()
+            );
+            assert_eq!(error, "HC_SOCKET path is not Unicode text");
+        }
+    }
+
+    fn make_config_fifo(config: &Path) {
+        let path = CString::new(config.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    fn config_writer(config: &Path) -> File {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(config)
+            {
+                Ok(file) => return file,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("Herdr config reader did not open the FIFO: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_herdr_discovery_can_use_more_than_the_caller_check_budget() {
+        let fixture = Fixture::new();
+        let bin = installed_codex(&fixture);
+        let socket_dir = socket_directory();
+        let socket = socket_dir.path().join("configured.sock");
+        let core = scripted_core(&socket);
+        let config_home = fixture.directory("config");
+        let config = fixture.directory("config/herdr-core").join("config.toml");
+        make_config_fifo(&config);
+        let child = ask(&fixture, &bin, "45")
+            .env("HOME", &fixture.base)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut writer = config_writer(&config);
+        // The reader has opened the FIFO. Release a valid config after the caller-check
+        // limit and within the launch's 30-second budget, which reserves two for cleanup.
+        std::thread::sleep(Duration::from_secs(12));
+        let config_written = writeln!(writer, "socket = {:?}", socket.to_str().unwrap());
+        drop(writer);
+        let output = child.wait_with_output().unwrap();
+        let reached_core = join_core(&socket, core);
+        let error = error_of(&output);
+        assert!(
+            reached_core
+                && error.ends_with("Herdr refused terminal.run (spawn_failed): fixture refused"),
+            "configuration write: {config_written:?}, reached core: {reached_core}, error: {error}"
+        );
+    }
+
+    #[test]
+    fn ask_opens_the_herdr_endpoint_selected_before_the_config_changes() {
+        let fixture = Fixture::new();
+        let bin = installed_codex(&fixture);
+        let socket_dir = socket_directory();
+        let socket = socket_dir.path().join("configured.sock");
+        let core = scripted_core(&socket);
+        let config_home = fixture.directory("config");
+        let config_dir = fixture.directory("config/herdr-core");
+        let config = config_dir.join("config.toml");
+        let new_config = config_dir.join("next.toml");
+        fs::write(&new_config, "# use the runtime directory\n").unwrap();
+        let runtime = socket_dir.path().join(OsStr::from_bytes(b"runtime-\xff"));
+        make_config_fifo(&config);
+        let child = ask(&fixture, &bin, "15")
+            .env("HOME", &fixture.base)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut first_config = config_writer(&config);
+        // TAB already holds the first file open. Any later open sees the replacement.
+        fs::rename(&new_config, &config).unwrap();
+        writeln!(first_config, "socket = {:?}", socket.to_str().unwrap()).unwrap();
+        drop(first_config);
+        let output = child.wait_with_output().unwrap();
+        let reached_core = join_core(&socket, core);
+        let error = error_of(&output);
+        assert!(reached_core && error.contains("fixture refused"), "{error}");
+
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let id = reply["session"].as_str().unwrap();
+        let closed = fixture.command(&["close-session", id, "--explicit", "--json"], &[]);
+        assert!(closed.status.success(), "{closed:?}");
+        let session = fixture.root.join(id);
+        for name in ["closed.json", "status.json"] {
+            let path = session.join(name);
+            let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            record["updated_unix_ms"] = serde_json::json!(1);
+            fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+        let pruned = fixture.command(
+            &[
+                "prune-sessions",
+                "--closed-before-days",
+                "1",
+                "--explicit",
+                "--json",
+            ],
+            &[],
+        );
+        assert!(pruned.status.success(), "{pruned:?}");
+        assert!(!session.exists());
     }
 }

@@ -1,8 +1,10 @@
 //! Argument helpers shared by the native command parsers.
-use super::terminal;
+use super::{session_start::launch_path_text, terminal};
 use agent_bridge::{checked_deadline_from, validate_terminal_input};
 use anyhow::{Context, Result, bail};
 use std::{
+    borrow::Cow,
+    ffi::{OsStr, OsString},
     fs,
     path::PathBuf,
     str::FromStr,
@@ -25,6 +27,44 @@ pub(super) fn option_value<'a>(
     args.get(*index)
         .map(String::as_str)
         .with_context(|| format!("{option} requires a value"))
+}
+
+pub(super) fn os_option_value<'a>(
+    args: &'a [impl AsRef<OsStr>],
+    index: &mut usize,
+    option: &str,
+) -> Result<&'a OsStr> {
+    *index += 1;
+    args.get(*index)
+        .map(AsRef::as_ref)
+        .with_context(|| format!("{option} requires a value"))
+}
+
+pub(super) fn text_option_value<'a>(
+    args: &'a [impl AsRef<OsStr>],
+    index: &mut usize,
+    option: &str,
+) -> Result<Cow<'a, str>> {
+    Ok(os_option_value(args, index, option)?.to_string_lossy())
+}
+
+pub(super) fn unicode_text<'a>(value: &'a OsStr, field: &str) -> Result<&'a str> {
+    value
+        .to_str()
+        .with_context(|| format!("{field} is not Unicode text"))
+}
+
+fn unicode_option_value(args: &[OsString], index: &mut usize, option: &str) -> Result<String> {
+    unicode_text(os_option_value(args, index, option)?, option).map(str::to_owned)
+}
+
+pub(super) fn workspace_option_value(
+    args: &[impl AsRef<OsStr>],
+    index: &mut usize,
+) -> Result<PathBuf> {
+    let path = PathBuf::from(os_option_value(args, index, "--workspace")?);
+    launch_path_text(&path, "--workspace")?;
+    Ok(path)
 }
 
 pub(super) fn set_once<T>(slot: &mut Option<T>, value: T, option: &str) -> Result<()> {
@@ -62,9 +102,12 @@ fn read_prompt_option(
     match (inline, file) {
         (Some(_), Some(_)) => bail!("{command} accepts only one of --prompt or --prompt-file"),
         (Some(prompt), None) => Ok(prompt),
-        (None, Some(path)) => fs::read_to_string(&path)
-            .map(|prompt| prompt.replace("\r\n", "\n"))
-            .with_context(|| format!("failed to read prompt file {}", path.display())),
+        (None, Some(path)) => {
+            let filename = launch_path_text(&path, "--prompt-file")?;
+            fs::read_to_string(&path)
+                .map(|prompt| prompt.replace("\r\n", "\n"))
+                .with_context(|| format!("failed to read prompt file {filename}"))
+        }
         (None, None) => bail!("{command} requires --prompt <text> or --prompt-file <path>"),
     }
 }
@@ -101,46 +144,49 @@ impl OptionSet {
 
 // Consume one common option, leaving unknown tokens untouched for the command.
 pub(super) fn parse_common_start_option(
-    options: &[String],
+    options: &[OsString],
     index: &mut usize,
     parsed: &mut CommonStartOptions,
     set: OptionSet,
 ) -> Result<bool> {
-    match options[*index].as_str() {
+    match options[*index].to_str().unwrap_or_default() {
         "--prompt" => set_once(
             &mut parsed.prompt,
-            option_value(options, index, "--prompt")?.to_owned(),
+            unicode_option_value(options, index, "--prompt")?,
             "--prompt",
         )?,
-        "--prompt-file" => set_once(
-            &mut parsed.prompt_file,
-            PathBuf::from(option_value(options, index, "--prompt-file")?),
-            "--prompt-file",
-        )?,
+        "--prompt-file" => {
+            let path = PathBuf::from(os_option_value(options, index, "--prompt-file")?);
+            set_once(&mut parsed.prompt_file, path, "--prompt-file")?;
+        }
         "--title" if set.shapes_session() => set_once(
             &mut parsed.title,
-            option_value(options, index, "--title")?.to_owned(),
+            unicode_option_value(options, index, "--title")?,
             "--title",
         )?,
         "--model" if set.shapes_session() => set_once(
             &mut parsed.model,
-            option_value(options, index, "--model")?.to_owned(),
+            unicode_option_value(options, index, "--model")?,
             "--model",
         )?,
         "--effort" if set.shapes_session() => set_once(
             &mut parsed.effort,
-            option_value(options, index, "--effort")?.to_owned(),
+            unicode_option_value(options, index, "--effort")?,
             "--effort",
         )?,
         "--terminal" if set.shapes_session() => set_once(
             &mut parsed.terminal,
-            terminal::TerminalKind::from_str(option_value(options, index, "--terminal")?)
+            terminal::TerminalKind::from_str(&text_option_value(options, index, "--terminal")?)
                 .map_err(anyhow::Error::msg)?,
             "--terminal",
         )?,
         "--timeout-secs" => {
-            let value = option_value(options, index, "--timeout-secs")?;
-            set_once(&mut parsed.timeout, parse_timeout(value)?, "--timeout-secs")?;
+            let value = text_option_value(options, index, "--timeout-secs")?;
+            set_once(
+                &mut parsed.timeout,
+                parse_timeout(&value)?,
+                "--timeout-secs",
+            )?;
         }
         "--yolo" if set.shapes_session() => set_flag_once(&mut parsed.yolo, "--yolo")?,
         "--detach" => set_flag_once(&mut parsed.detach, "--detach")?,

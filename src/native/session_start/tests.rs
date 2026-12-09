@@ -1456,6 +1456,12 @@ fn a_fenced_launch_failure_is_left_to_the_launchers_settlement() {
     assert_eq!(result["request_state"], "pending", "{result}");
 }
 
+const RESOLUTION_HERDR_ENDPOINT: &str = if cfg!(windows) {
+    r"\\.\pipe\tabcli-resolution-fixture"
+} else {
+    "/tmp/tabcli-resolution-fixture.sock"
+};
+
 // Surface admission runs before workspace/probe for platform refusals (Windows Herdr) and
 // again right after the version probe so a surface version floor (Codex 0.169.0+ on Herdr)
 // refuses before title, consent, session creation, or terminal creation.
@@ -1485,6 +1491,8 @@ fn resolve_with_refuses_unsupported_herdr_codex_versions_before_session_creation
             .env("HOME", base.path())
             .env("USERPROFILE", base.path())
             .env("CODEX_HOME", &codex_home)
+            .env("HC_SOCKET", RESOLUTION_HERDR_ENDPOINT)
+            .env_remove("HC_SESSION")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("PI_CODING_AGENT_DIR")
             .output()
@@ -1676,7 +1684,7 @@ fn resolve_with_refuses_unsupported_herdr_codex_versions_before_session_creation
             assert_eq!(given, selection);
             checks.set(checks.get() + 1);
             if caller_ok {
-                Ok(())
+                Ok(PathBuf::from("core-fixture"))
             } else {
                 bail!("the caller check refused")
             }
@@ -1747,7 +1755,10 @@ fn resolve_with_refuses_unsupported_herdr_codex_versions_before_session_creation
         );
         // A verified caller: the Surface and its initial Transport.
         let ask = request(provider, &project, None);
-        let caller = check_caller(selection, Some(provider), |_| Ok(())).unwrap();
+        let caller = check_caller(selection, Some(provider), |_| {
+            Ok(PathBuf::from("core-fixture"))
+        })
+        .unwrap();
         let resolved = resolve_with(
             fresh_resolution(&ask, context::resolve(&[]).unwrap(), selection, caller),
             |_| Ok((PathBuf::from("provider-fixture"), version.to_owned())),
@@ -1878,7 +1889,10 @@ fn an_expired_request_refuses_at_the_workspace_and_writes_no_consent() {
         providers.push(FirstPartyCli::Codex);
     }
     for provider in providers {
-        let caller = check_caller(selection, Some(provider), |_| Ok(())).unwrap();
+        let caller = check_caller(selection, Some(provider), |_| {
+            Ok(PathBuf::from("core-fixture"))
+        })
+        .unwrap();
         let request = ask(provider);
         let deadline = Instant::now();
         let error = deadline::during(deadline, || {
@@ -1901,7 +1915,10 @@ fn an_expired_request_refuses_at_the_workspace_and_writes_no_consent() {
     }
     // The same resolution with time left writes the store: the assertion above can fail.
     let request = ask(FirstPartyCli::Claude);
-    let caller = check_caller(selection, Some(FirstPartyCli::Claude), |_| Ok(())).unwrap();
+    let caller = check_caller(selection, Some(FirstPartyCli::Claude), |_| {
+        Ok(PathBuf::from("core-fixture"))
+    })
+    .unwrap();
     resolve(
         fresh_resolution(&request, context::resolve(&[]).unwrap(), selection, caller),
         Instant::now() + Duration::from_secs(30),
@@ -1996,6 +2013,8 @@ fn isolated_resolution_root() -> Option<PathBuf> {
             .env("HOME", base.path())
             .env("USERPROFILE", base.path())
             .env("CODEX_HOME", &codex_home)
+            .env("HC_SOCKET", RESOLUTION_HERDR_ENDPOINT)
+            .env_remove("HC_SESSION")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("PI_CODING_AGENT_DIR")
             .output()

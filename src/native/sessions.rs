@@ -1,11 +1,14 @@
 //! The `sessions` listing over a state root.
-use super::args::{option_value, resolve_explicit_workspace, set_flag_once, set_once};
+use super::args::{
+    resolve_explicit_workspace, set_flag_once, set_once, text_option_value, workspace_option_value,
+};
 use crate::native::clock::SystemClock;
 use crate::native::reopen::read_resumed_from;
 use crate::native::session::{Reader, Store};
 use crate::native::{NativeCommand, session, terminal};
 use agent_bridge::{FirstPartyCli, terminal_safe_text};
 use anyhow::{Result, bail};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -18,7 +21,7 @@ pub(crate) struct SessionsRequest {
     sort_updated: bool,
 }
 
-pub(super) fn parse(args: &[String]) -> Result<NativeCommand> {
+pub(super) fn parse(args: &[impl AsRef<OsStr>]) -> Result<NativeCommand> {
     let mut json = false;
     let mut workspace = None;
     let mut provider = None;
@@ -26,30 +29,30 @@ pub(super) fn parse(args: &[String]) -> Result<NativeCommand> {
     let mut sort = None;
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
+        match args[index].as_ref().to_string_lossy().as_ref() {
             "--json" => set_flag_once(&mut json, "--json")?,
             "--workspace" => set_once(
                 &mut workspace,
-                PathBuf::from(option_value(args, &mut index, "--workspace")?),
+                workspace_option_value(args, &mut index)?,
                 "--workspace",
             )?,
             "--provider" => set_once(
                 &mut provider,
-                FirstPartyCli::from_str(option_value(args, &mut index, "--provider")?)
+                FirstPartyCli::from_str(&text_option_value(args, &mut index, "--provider")?)
                     .map_err(anyhow::Error::msg)?,
                 "--provider",
             )?,
             "--state" => set_once(
                 &mut state,
-                option_value(args, &mut index, "--state")?.to_owned(),
+                text_option_value(args, &mut index, "--state")?.into_owned(),
                 "--state",
             )?,
             "--sort" => {
-                let value = option_value(args, &mut index, "--sort")?;
-                if !matches!(value, "id" | "updated") {
+                let value = text_option_value(args, &mut index, "--sort")?;
+                if !matches!(value.as_ref(), "id" | "updated") {
                     bail!("--sort must be id or updated")
                 }
-                set_once(&mut sort, value.to_owned(), "--sort")?;
+                set_once(&mut sort, value.into_owned(), "--sort")?;
             }
             option => bail!("unknown sessions option: {option}"),
         }

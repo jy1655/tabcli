@@ -8,6 +8,7 @@ use agent_bridge::FirstPartyCli;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -856,15 +857,16 @@ pub(in crate::native) fn observe(directory: &Path) -> SessionConsentObservation 
     SessionConsentObservation { value }
 }
 
-pub(in crate::native) fn run(args: &[String]) -> Result<()> {
+pub(in crate::native) fn run(args: &[OsString]) -> Result<()> {
     let [action, workspace, rest @ ..] = args else {
         bail!("consent requires inspect|revoke|reset PATH [--json]");
     };
-    if !matches!(action.as_str(), "inspect" | "revoke" | "reset")
+    if !matches!(action.to_str(), Some("inspect" | "revoke" | "reset"))
         || !matches!(rest, [] | [_] if rest.first().is_none_or(|s| s == "--json"))
     {
         bail!("consent requires inspect|revoke|reset PATH [--json]");
     }
+    crate::native::args::unicode_text(workspace, "consent PATH")?;
     let workspace = Path::new(workspace);
     let identity = identity(workspace)?;
     let root = Reader::state_root()?;

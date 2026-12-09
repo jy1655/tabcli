@@ -408,7 +408,7 @@ impl<'a> Launch<'a> {
     ) -> TerminalSession {
         TerminalSession::new(TerminalKind::Herdr, observed.address.clone()).with_herdr_core(
             HerdrSurface {
-                socket: linked.socket().to_string_lossy().into_owned(),
+                socket: linked.socket().to_owned(),
                 core_id: linked.core_id().to_owned(),
                 created_ms: observed.created_ms,
                 host_pid: pid,

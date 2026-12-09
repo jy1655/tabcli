@@ -29,7 +29,7 @@ pub(super) fn print(value: &Value) -> Result<()> {
 }
 
 pub(super) fn parse_failure(
-    args: &[String],
+    args: &[std::ffi::OsString],
     error: &anyhow::Error,
     fields: Map<String, Value>,
 ) -> Result<()> {

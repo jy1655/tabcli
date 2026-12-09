@@ -9,16 +9,25 @@ use super::{
     posix::{Adapters, PosixTerminalAdapter},
 };
 use anyhow::Result;
-pub(super) struct Installed;
-pub(super) static INSTALLED: Installed = Installed;
-static HERDR: super::herdr::InstalledAdapter = super::herdr::Adapter::installed();
+use std::path::PathBuf;
+pub(super) struct Installed {
+    herdr: super::herdr::InstalledAdapter,
+}
+
+pub(super) static INSTALLED: Installed = installed_for_launch(None);
+
+pub(super) const fn installed_for_launch(endpoint: Option<PathBuf>) -> Installed {
+    Installed {
+        herdr: super::herdr::Adapter::installed_with_endpoint(endpoint),
+    }
+}
 static TMUX: tmux::Adapter<tmux::Installed> = tmux::Adapter::installed();
 impl Adapters for Installed {
     // A kind Linux does not run gets the refusal every OS gives such a kind.
     fn adapter(&self, kind: TerminalKind) -> Result<&dyn PosixTerminalAdapter> {
         match kind {
             TerminalKind::Tmux => Ok(&TMUX),
-            TerminalKind::Herdr => Ok(&HERDR),
+            TerminalKind::Herdr => Ok(&self.herdr),
             TerminalKind::Iterm2
             | TerminalKind::AppleTerminal
             | TerminalKind::Ghostty

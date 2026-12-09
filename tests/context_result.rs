@@ -603,13 +603,18 @@ fn context_mode_arguments_are_validated_before_any_session_is_read() {
     assert_eq!(fixture.files(), before);
 }
 
-// Exercise real ask preparation and receipt publication without a terminal or model: an
-// explicit Herdr whose core socket (`HC_SOCKET`) is a relative path refuses the launch after
-// preparation, when the adapter resolves the endpoint and before it connects to any core.
+// Exercise real ask preparation and receipt publication without a terminal or model.
+// A valid but absent Herdr socket fails when TAB opens the surface, after Session creation.
 // Herdr requires Codex 0.169.0 or newer.
 #[cfg(target_os = "macos")]
 fn prepare_attachment(fixture: &Fixture, mode: Option<&str>) -> (String, Value, String) {
     use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("tcr")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = socket_dir.path().join("absent.sock");
     let bin = fixture.root.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let provider = bin.join("codex");
@@ -639,7 +644,7 @@ fn prepare_attachment(fixture: &Fixture, mode: Option<&str>) -> (String, Value, 
         .args(args)
         .env("PATH", &bin)
         .env("AGENT_BRIDGE_NATIVE_STATE_DIR", fixture.root.path())
-        .env("HC_SOCKET", "relative-herdr-core.sock")
+        .env("HC_SOCKET", &socket)
         .env_remove("HC_SESSION")
         .env_remove("HC_TERMINAL_ID")
         .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
@@ -648,12 +653,12 @@ fn prepare_attachment(fixture: &Fixture, mode: Option<&str>) -> (String, Value, 
         .unwrap();
     assert!(!output.status.success());
     assert!(
-        stderr(&output)
-            .contains("the Herdr Core socket relative-herdr-core.sock is not an absolute path"),
+        stderr(&output).contains(&format!("no Herdr Core is running at {}", socket.display())),
         "{}",
         stderr(&output)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["session_state"], "failed", "{report}");
     let id = report["session"].as_str().unwrap().to_owned();
     let directory = fixture.directory(&id);
     let prompt = fs::read_to_string(directory.join("initial-prompt.txt")).unwrap();

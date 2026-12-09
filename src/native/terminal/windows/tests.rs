@@ -2200,6 +2200,7 @@ fn unsupported_terminal_gates_keep_their_text_and_carry_the_unsupported_hint() {
     // process, binding or unbinding.
     let refused = terminal::open_bound_tab(
         terminal::TerminalKind::Iterm2,
+        None,
         "command",
         Path::new("unused"),
         Instant::now() + Duration::from_secs(30),
@@ -2261,6 +2262,7 @@ fn another_kinds_handle_is_refused_by_the_installed_lookup() {
         terminal::surface_present(&directory, &handle, Duration::from_secs(5)).unwrap_err(),
         terminal::open_bound_tab(
             terminal::TerminalKind::WezTerm,
+            None,
             "command",
             Path::new("unused"),
             Instant::now(),

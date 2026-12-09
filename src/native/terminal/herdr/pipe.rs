@@ -9,7 +9,7 @@
 //! this user, from its token, as `SO_PEERCRED` and `getpeereid` prove on Unix. Every read
 //! and write is overlapped and waited for no longer than the call's deadline; one that runs
 //! out of time is cancelled and its completion collected before its buffer is released.
-use super::windows_endpoint::{WindowsEndpointInputs, local_pipe_name, resolve_pipe};
+use super::windows_endpoint::{WindowsEndpointInputs, local_pipe_name, select_pipe};
 use super::{Connection, Core, Framed, Stream, not_running};
 use crate::native::terminal::TerminalKind;
 use crate::native::terminal::bound_host::HostAccount;
@@ -52,13 +52,22 @@ use windows_sys::Win32::{
 /// How long one wait for a busy pipe lasts before the deadline is looked at again.
 const BUSY_WAIT: Duration = Duration::from_millis(100);
 
-pub(in crate::native::terminal) struct Installed;
-
-impl Core for Installed {
-    fn endpoint(&self, deadline: Instant) -> Result<PathBuf> {
-        resolve_pipe(&WindowsEndpointInputs::from_env(), &|path| {
+impl super::Installed {
+    pub(super) fn discover_endpoint(deadline: Instant) -> Result<PathBuf> {
+        select_pipe(&WindowsEndpointInputs::from_env(), &|path| {
             super::read_config_socket(path, deadline)
         })
+    }
+}
+
+impl Core for super::Installed {
+    fn endpoint(&self, deadline: Instant) -> Result<PathBuf> {
+        let pipe = self
+            .endpoint
+            .clone()
+            .map_or_else(|| Self::discover_endpoint(deadline), Ok)?;
+        local_pipe_name(&pipe)?;
+        Ok(pipe)
     }
 
     fn connect(&self, socket: &Path, deadline: Instant) -> Result<Box<dyn Connection + '_>> {

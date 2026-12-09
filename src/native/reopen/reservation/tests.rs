@@ -4523,6 +4523,126 @@ fn in_review_case(test: &str, case: impl FnOnce(&Path)) {
     provider::claude::override_session_registry_for_test(None);
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn herdr_ask_and_reopen_open_the_admitted_endpoint() {
+    use crate::native::context;
+    use crate::native::terminal::scripted_herdr_core::ScriptedHerdrCore;
+
+    enum Launch {
+        Ask(session_start::Prepared),
+        Reopen(ReopenAttempt),
+    }
+
+    in_review_case("herdr_ask_and_reopen_open_the_admitted_endpoint", |root| {
+        let admitted = ScriptedHerdrCore::start_in(Path::new("/tmp"));
+        let other = ScriptedHerdrCore::start_in(Path::new("/tmp"));
+        // The test process is the caller terminal's program. The child fixture enables
+        // the existing test-only Claude reopen seam, which is Windows-only in production.
+        admitted.hold_launch(
+            &root.join("session-caller"),
+            "live",
+            serde_json::json!({"pid": std::process::id()}),
+        );
+        for reopen in [false, true] {
+            for explicit in [false, true] {
+                let case = format!("reopen={reopen}, explicit={explicit}");
+                let start = session_start::Start::new(session_start::StartOptions {
+                    timeout: Duration::from_secs(45),
+                    detach: false,
+                    json: false,
+                })
+                .unwrap();
+                let requested = explicit.then_some(terminal::TerminalKind::Herdr);
+                let source = format!("session-source-{explicit}");
+                if reopen {
+                    write_closed_reopen_source(
+                        root,
+                        &source,
+                        "claude",
+                        Some(REOPEN_TEST_CONVERSATION),
+                        true,
+                    );
+                }
+                let launch = admitted.reached_by(|| {
+                    // The serial child fixture owns its environment. reached_by restores
+                    // the marker and socket once admission returns, even on a panic.
+                    unsafe { std::env::set_var("HC_TERMINAL_ID", "t7") };
+                    session_start::deadline::during(start.deadline(), || {
+                        if reopen {
+                            let attempt = ResolvedReopen::resolve(
+                                review_request(&source, requested),
+                                start.deadline(),
+                            )
+                            .and_then(ResolvedReopen::create)
+                            .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                            Launch::Reopen(attempt)
+                        } else {
+                            let NativeCommand::Ask(mut request) = parse_args([
+                                "ask",
+                                "claude",
+                                "--workspace",
+                                root.to_str().unwrap(),
+                                "--prompt",
+                                "endpoint fixture",
+                            ])
+                            .unwrap() else {
+                                unreachable!()
+                            };
+                            request.terminal = requested;
+                            let (surface, caller) = session_start::choose_launch_surface(
+                                request.terminal,
+                                Some(request.provider),
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                matches!(surface, terminal::Selection::Herdr { .. }),
+                                !explicit
+                            );
+                            let resolution = session_start::fresh_resolution(
+                                &request,
+                                context::resolve(&[]).unwrap(),
+                                surface,
+                                caller,
+                            );
+                            let (prepared, ()) =
+                                session_start::resolve(resolution, start.deadline())
+                                    .and_then(|resolved| {
+                                        resolved.create_with(|spec, consent| {
+                                            session_start::create_with_consent(spec, consent)
+                                                .map(|created| (created, ()))
+                                        })
+                                    })
+                                    .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                            Launch::Ask(prepared)
+                        }
+                    })
+                });
+
+                let before = admitted.runs();
+                let mut report = TurnReport::new(false, serde_json::Map::new());
+                let error = other
+                    .reached_by(|| {
+                        unsafe { std::env::set_var("HC_TERMINAL_ID", "t7") };
+                        match launch {
+                            Launch::Ask(prepared) => {
+                                start.run(&prepared, &session_start::FreshSource, &mut report)
+                            }
+                            Launch::Reopen(attempt) => attempt.run(&start, &mut report).0,
+                        }
+                    })
+                    .unwrap_err();
+                assert_eq!(admitted.runs(), before + 1, "{case}: {error:#}");
+                assert_eq!(other.runs(), 0, "{case}: {error:#}");
+                assert!(
+                    format!("{error:#}").contains("spawn_failed by the scripted core"),
+                    "{case}: {error:#}"
+                );
+            }
+        }
+    });
+}
+
 // A closed source whose last reopen's launch failed before that failure was settled: its child
 // still launches under the refused launch's Claim.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]

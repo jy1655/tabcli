@@ -510,7 +510,10 @@ pub(super) fn run_handoff<T>(
         handoff,
         || {
             use super::herdr::{Core, Installed};
-            Installed.process_start(std::process::id()).ok().flatten()
+            Installed::discovery()
+                .process_start(std::process::id())
+                .ok()
+                .flatten()
         },
     )
 }

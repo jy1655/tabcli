@@ -1,4 +1,4 @@
-use super::args::{option_value, set_flag_once};
+use super::args::{os_option_value, set_flag_once};
 use super::session_start::parse_ask;
 use super::sessions::{parse as parse_sessions, sessions_in_read_only};
 use crate::native::failure_kind::{self, FailureKind};
@@ -15,6 +15,7 @@ use agent_bridge::{checked_deadline_from, terminal_safe_text};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,7 +32,7 @@ pub(crate) struct Request {
     isolated: bool,
 }
 
-pub(super) fn parse(args: &[String]) -> Result<NativeCommand> {
+pub(super) fn parse(args: &[OsString]) -> Result<NativeCommand> {
     let mut isolated = args.first().is_some_and(|arg| arg == "--isolated");
     let args = if isolated { &args[1..] } else { args };
     let (provider, options) = args
@@ -41,22 +42,22 @@ pub(super) fn parse(args: &[String]) -> Result<NativeCommand> {
     let mut ask_args = vec![provider.clone()];
     let mut index = 0;
     while index < options.len() {
-        let option = &options[index];
-        match option.as_str() {
+        let option = options[index].to_string_lossy();
+        match option.as_ref() {
             "--workspace" | "--terminal" | "--model" | "--effort" | "--timeout-secs" => {
-                ask_args.push(option.clone());
-                ask_args.push(option_value(options, &mut index, option)?.to_owned());
+                ask_args.push(options[index].clone());
+                ask_args.push(os_option_value(options, &mut index, &option)?.to_owned());
             }
-            "--yolo" | "--json" => ask_args.push(option.clone()),
+            "--yolo" | "--json" => ask_args.push(options[index].clone()),
             "--isolated" => set_flag_once(&mut isolated, "--isolated")?,
             other => bail!("unknown self-test option: {other}"),
         }
         index += 1;
     }
     if !options.iter().any(|option| option == "--timeout-secs") {
-        ask_args.extend(["--timeout-secs".to_owned(), "120".to_owned()]);
+        ask_args.extend([OsString::from("--timeout-secs"), OsString::from("120")]);
     }
-    ask_args.extend(["--prompt".to_owned(), "self-test".to_owned()]);
+    ask_args.extend([OsString::from("--prompt"), OsString::from("self-test")]);
     let NativeCommand::Ask(ask) = parse_ask(&ask_args)? else {
         unreachable!()
     };

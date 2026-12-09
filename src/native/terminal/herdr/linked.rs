@@ -14,10 +14,7 @@ use super::authority::{Kill, Remove};
 use super::{CallError, CloseOutcome, Connection, Core, GENERATION, HostAccount, Observed, get};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{path::Path, time::Instant};
 
 /// The capability to send one request on a raw connection. Its field is private to this
 /// module, so only this module makes one; a `Connection` implementation receives it, and
@@ -42,7 +39,7 @@ pub(super) const REQUIRED_METHODS: [&str; 6] = [
 /// when one is expected, the recorded core id.
 pub(super) struct Linked<'a> {
     connection: Box<dyn Connection + 'a>,
-    socket: PathBuf,
+    socket: String,
     core_id: String,
 }
 
@@ -52,6 +49,8 @@ pub(super) fn link<'a>(
     expected_core: Option<&str>,
     deadline: Instant,
 ) -> Result<Linked<'a>> {
+    let socket_text =
+        crate::native::session_start::launch_path_text(socket, "Herdr Core endpoint")?;
     let mut connection = core.connect(socket, deadline)?;
     let hello = connection
         .call(
@@ -72,13 +71,13 @@ pub(super) fn link<'a>(
     }
     Ok(Linked {
         connection,
-        socket: socket.to_path_buf(),
+        socket: socket_text.to_owned(),
         core_id,
     })
 }
 
 impl Linked<'_> {
-    pub(super) fn socket(&self) -> &Path {
+    pub(super) fn socket(&self) -> &str {
         &self.socket
     }
 

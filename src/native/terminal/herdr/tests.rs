@@ -365,6 +365,55 @@ fn windows_herdr_open_refuses_a_foreign_kind_without_contacting_the_core() {
     assert!(core.methods().is_empty());
 }
 
+#[test]
+fn endpoint_discovery_uses_hc_fallbacks_for_non_unicode_environment() {
+    const CHILD: &str = "TABCLI_TEST_HERDR_NON_UNICODE_ENV_CHILD";
+    const RUNTIME: &str = "/tabcli-test-runtime";
+    if std::env::var_os(CHILD).is_some() {
+        let endpoint =
+            prepare_launch_endpoint(deadline_after(Duration::from_secs(5)).unwrap()).unwrap();
+        assert!(matches!(
+            std::env::var("HC_SESSION"),
+            Err(std::env::VarError::NotUnicode(_))
+        ));
+        #[cfg(unix)]
+        assert_eq!(endpoint, Path::new(RUNTIME).join("herdr-core/default.sock"));
+        #[cfg(windows)]
+        {
+            assert!(matches!(
+                std::env::var("USERNAME"),
+                Err(std::env::VarError::NotUnicode(_))
+            ));
+            assert_eq!(endpoint, Path::new(r"\\.\pipe\herdr-core--default.sock"));
+        }
+        return;
+    }
+
+    #[cfg(unix)]
+    let malformed = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let malformed = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800])
+    };
+    let config = tempfile::tempdir().unwrap();
+    let thread = std::thread::current();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", thread.name().unwrap(), "--test-threads=1"])
+        .env(CHILD, "1")
+        .env_remove("HC_SOCKET")
+        .env("HC_SESSION", &malformed)
+        .env("USERNAME", &malformed)
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_RUNTIME_DIR", RUNTIME)
+        .output()
+        .unwrap();
+    crate::native::tests::assert_child_ran_this_test(&output);
+}
+
 #[cfg(unix)]
 #[test]
 fn endpoint_follows_hc_and_refuses_what_hc_would_refuse() {
@@ -405,11 +454,25 @@ fn endpoint_follows_hc_and_refuses_what_hc_would_refuse() {
         resolve_socket(&base, &config).unwrap(),
         Path::new("/configured/core.sock")
     );
-    let mut inputs = base.clone();
-    inputs.hc_socket = Some("/explicit/core.sock".into());
+    let inputs = EndpointInputs {
+        hc_socket: Some("/explicit/core.sock".into()),
+        ..EndpointInputs::default()
+    };
     assert_eq!(
         resolve_socket(&inputs, &|_| panic!("HC_SOCKET is read first")).unwrap(),
         Path::new("/explicit/core.sock")
+    );
+    let inputs = EndpointInputs {
+        xdg_config_home: Some("/xdg/config".into()),
+        ..EndpointInputs::default()
+    };
+    let config = |path: &Path| -> Result<Option<String>> {
+        assert_eq!(path, Path::new("/xdg/config/herdr-core/config.toml"));
+        Ok(Some("/configured/core.sock".into()))
+    };
+    assert_eq!(
+        resolve_socket(&inputs, &config).unwrap(),
+        Path::new("/configured/core.sock")
     );
     // An empty value is unset, as in hc.
     let mut inputs = base.clone();
@@ -451,6 +514,80 @@ fn endpoint_follows_hc_and_refuses_what_hc_would_refuse() {
     assert!(
         error_text(&resolve_socket(&homeless, &no_config).unwrap_err()).contains("HOME is not set")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_selected_socket_names_its_non_unicode_source() {
+    use super::unix::{EndpointInputs, resolve_socket};
+    use std::os::unix::ffi::OsStringExt;
+
+    let invalid = std::ffi::OsString::from_vec(b"/socket-\xff".to_vec());
+    let base = EndpointInputs {
+        home: Some("/home/test".into()),
+        ..EndpointInputs::default()
+    };
+    let no_config = |_: &Path| Ok(None);
+    for (source, inputs) in [
+        (
+            "HC_SOCKET",
+            EndpointInputs {
+                hc_socket: Some(invalid.clone()),
+                ..base.clone()
+            },
+        ),
+        (
+            "XDG_RUNTIME_DIR",
+            EndpointInputs {
+                xdg_runtime_dir: Some(invalid.clone()),
+                ..base.clone()
+            },
+        ),
+        (
+            "XDG_STATE_HOME",
+            EndpointInputs {
+                xdg_state_home: Some(invalid.clone()),
+                ..base.clone()
+            },
+        ),
+        (
+            "HOME",
+            EndpointInputs {
+                home: Some(invalid.clone()),
+                ..base.clone()
+            },
+        ),
+    ] {
+        assert_eq!(
+            resolve_socket(&inputs, &no_config).unwrap_err().to_string(),
+            format!("{source} path is not Unicode text")
+        );
+    }
+    let inputs = EndpointInputs {
+        xdg_runtime_dir: Some(invalid.clone()),
+        xdg_state_home: Some(invalid),
+        ..base
+    };
+    let configured = |_: &Path| Ok(Some("/configured/core.sock".into()));
+    assert_eq!(
+        resolve_socket(&inputs, &configured).unwrap(),
+        Path::new("/configured/core.sock"),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_non_unicode_pipe_names_hc_socket() {
+    use super::windows_endpoint::{WindowsEndpointInputs, resolve_pipe};
+    use std::os::windows::ffi::OsStringExt;
+
+    let pipe: Vec<u16> = r"\\.\pipe\herdr-".encode_utf16().chain([0xd800]).collect();
+    let inputs = WindowsEndpointInputs {
+        hc_socket: Some(std::ffi::OsString::from_wide(&pipe)),
+        ..WindowsEndpointInputs::default()
+    };
+    let error = resolve_pipe(&inputs, &|_| panic!("HC_SOCKET is read first")).unwrap_err();
+    assert_eq!(error.to_string(), "HC_SOCKET path is not Unicode text");
 }
 
 #[test]
@@ -2417,7 +2554,7 @@ fn the_pipe_connection_bounds_every_reply_and_checks_its_server() {
 #[cfg(windows)]
 #[test]
 fn the_windows_core_reads_births_parents_and_random_tokens() {
-    let core = super::Installed;
+    let core = super::Installed::discovery();
     let pid = std::process::id();
     let created = super::pipe::creation_time(pid).unwrap().unwrap();
     assert_eq!(
