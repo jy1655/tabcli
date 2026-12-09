@@ -598,6 +598,11 @@ Attached clients can keep a separate console window open after its root exits. I
 Terminal form, successful exit of the recorded tab host closes the tab and ends attached clients,
 including any wrapper or provider still attached.
 
+When the root has exited while the session's wrapper still runs, an owned close finds the console
+through the wrapper and ends the processes attached to it, in both forms. If the wrapper's process
+cannot be verified, close ends nothing and keeps the session open: end the console window or tab,
+then repeat `tabcli close-session SESSION --explicit` once the wrapper's process has ended.
+
 ## Focus and keyboard behaviour
 
 A new surface can briefly select a tab or bring an application forward (#58). TAB returns the

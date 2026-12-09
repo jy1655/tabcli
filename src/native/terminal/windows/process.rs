@@ -25,15 +25,81 @@ pub(super) fn verify_control_process_identity(
     Ok(true)
 }
 
-pub(super) fn open_verified_control_process(
+/// The recorded incarnation, held open so that its PID names it until the handle is dropped;
+/// `None` once it has ended: no process has the PID, or the process that has it was created at
+/// another time than a complete recorded identity says (a reused PID). An identity without its
+/// creation time or image, and the recorded creation time with another image, prove neither
+/// and are errors, as in the console root presence probe.
+pub(super) fn open_recorded_incarnation(
     pid: u32,
     identity: &WindowsProcessIdentity,
-) -> Result<OwnedHandle> {
+) -> Result<Option<OwnedHandle>> {
     anyhow::ensure!(pid != 0, "invalid Windows console pid");
-    let (handle, live) =
-        open_observed_process(pid, 0)?.context(crate::native::console_control::MISSING_PROCESS)?;
+    let Some((handle, live)) = open_observed_process(pid, 0)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        identity.creation_time != 0 && !identity.executable_path.is_empty(),
+        "the recorded process identity of PID {pid} is incomplete"
+    );
+    if live.creation_time != identity.creation_time {
+        return Ok(None);
+    }
     verify_identity_values(&live, identity.creation_time, &identity.executable_path)?;
-    Ok(handle)
+    Ok(Some(handle))
+}
+
+/// How long a process whose termination Windows refused may take to exit. Windows refuses
+/// `TerminateProcess` on a member of a job whose last handle has closed until the member has
+/// exited: about a millisecond (measured 2026-12-09, #461). Only a refused termination waits;
+/// a refusal of a process that does not exit within this bound is a failure.
+pub(super) const REFUSED_TERMINATION_EXIT_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(1);
+
+/// Asks Windows to end the process. `Ok(true)`: the request was accepted. `Ok(false)`: it was
+/// refused, and the process exited within `wait`. `Err`: it was refused, and the process has
+/// not exited. The handle needs SYNCHRONIZE.
+pub(super) fn terminate_or_see_exit(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    exit_code: u32,
+    wait: std::time::Duration,
+) -> std::result::Result<bool, std::io::Error> {
+    // A test build can have Windows' refusal stand in for the request
+    // (`tests::termination_refused`), for a caller that opens its own handle.
+    #[cfg(test)]
+    let refused = super::tests::termination_refused();
+    #[cfg(not(test))]
+    let refused = false;
+    if !refused && unsafe { TerminateProcess(handle, exit_code) } != 0 {
+        return Ok(true);
+    }
+    let error = match refused {
+        true => std::io::Error::from_raw_os_error(
+            windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32,
+        ),
+        false => std::io::Error::last_os_error(),
+    };
+    let millis = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    match wait_for_refused_exit(handle, millis) {
+        true => Ok(false),
+        false => Err(error),
+    }
+}
+
+// Whether the process exits within `millis`.
+fn wait_for_refused_exit(handle: windows_sys::Win32::Foundation::HANDLE, millis: u32) -> bool {
+    unsafe { refused_exit_wait(handle, millis) == WAIT_OBJECT_0 }
+}
+
+// The native wait after a refused termination. A test build observes the bound in the call
+// that hands it to Windows (`tests::refused_termination_wait`), before the wait starts.
+#[cfg(not(test))]
+use windows_sys::Win32::System::Threading::WaitForSingleObject as refused_exit_wait;
+
+#[cfg(test)]
+unsafe fn refused_exit_wait(handle: windows_sys::Win32::Foundation::HANDLE, millis: u32) -> u32 {
+    super::tests::refused_termination_wait(millis);
+    unsafe { WaitForSingleObject(handle, millis) }
 }
 
 /// A process held open for limited query, so that every read of its token is of the process
@@ -228,13 +294,11 @@ impl crate::native::terminal::close_authority::windows_herdr::PinnedProcess for 
         if self.exited()? {
             return Ok(false);
         }
-        close_remaining(deadline)?;
-        if unsafe { TerminateProcess(self.as_raw_handle(), 1) } == 0 {
-            let error = std::io::Error::last_os_error();
-            if self.exited()? {
-                return Ok(false);
-            }
-            return Err(error).context("failed to terminate Windows process");
+        let wait = close_remaining(deadline)?.min(REFUSED_TERMINATION_EXIT_WAIT);
+        if !terminate_or_see_exit(self.as_raw_handle(), 1, wait)
+            .context("failed to terminate Windows process")?
+        {
+            return Ok(false);
         }
         let remaining = close_remaining(deadline)?;
         let millis = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
