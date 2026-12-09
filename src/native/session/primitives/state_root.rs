@@ -363,8 +363,13 @@ mod request_deadline_tests {
     #[test]
     fn request_deadline_existing_private_root_reports_no_change() {
         let root = OwnRoot::new();
-        root.walk(|durable| create_state_root(root.path(), durable))
-            .unwrap();
+        // The setup's walk completes, so the call below finds the receipt and does not walk.
+        assert_eq!(
+            root.walk(|durable| create_state_root(root.path(), durable))
+                .unwrap(),
+            None
+        );
+        assert!(state_root_durability_receipt_present(root.path()));
         let error = root
             .walk(|durable| {
                 deadline::expire_at("creating the Session directory", || {

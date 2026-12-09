@@ -3806,7 +3806,9 @@ fn a_failure_before_the_launch_records_a_start_failed_refusal_and_releases_the_s
     const CHILD: &str = "TABCLI_REOPEN_START_FAILED_CHILD";
     const TEST: &str = "native::reopen::reservation::tests::a_failure_before_the_launch_records_a_start_failed_refusal_and_releases_the_source";
     if std::env::var_os(CHILD).is_none() {
-        // The state root is inside the test's own directory, which bounds the walk below.
+        // The state root is inside the test's own directory, which bounds the walk of the
+        // reopened session's creation below. The first creation, through the production
+        // `create`, takes its bounds from `HOME` and `USERPROFILE`.
         let base = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir_in(base.path()).unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
