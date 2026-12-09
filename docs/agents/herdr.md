@@ -34,11 +34,14 @@
   `herdr-app ls` lists it in its caller's `sub_agents` only when the caller has a pane in a tab
   (herdr-app 0.1.21 `window.rs`, `world`). How the app's own agent list shows it when the
   caller has no pane was not checked. hc stores `die_with_parent: false` and `notify: false`
-  in its terminal registry. Read from Herdr's source, not measured: the app's `terminal.kill`
-  of the caller also ends such a terminal unless it has a pane or a `herdr.space` label
-  (herdr-app 0.1.21 `commands.rs`, `scripts/test-terminal-lifetime`). Closing the caller's
-  tab keeps it only from herdr-app 0.1.18 (its changelog); the Windows live run below kept it
-  with 0.1.21. The created terminal
+  in its terminal registry. Read from herdr-app 0.1.18 to 0.1.21 (`window.rs` `kill_tree`,
+  `close_terminals`, `kill_targets`; `hc.rs` `legacy_child_lifetime`), not measured: the app's
+  `terminal.kill` of the caller also ends such a terminal unless it has a pane or a
+  `herdr.space` label, whatever the core's version; `tab.close` of the caller's tab ends it on
+  the same terms only when hc is older than 0.1.13, and keeps it with hc 0.1.13 or newer. An
+  app before 0.1.18 can end it on `tab.close` (the 0.1.18 changelog); apps after 0.1.21 were
+  not checked. The Windows live run below kept it on `tab.close` with herdr-app 0.1.21 and hc
+  0.1.23. The created terminal
   is read back on the same connection (argv, launch label, name, live, not kept) with its
   program's PID and birth: `Terminal.pid` is the program's own PID and stays after
   it finishes (measured 2026-11-18). Linux verifies the socket peer with `SO_PEERCRED` and

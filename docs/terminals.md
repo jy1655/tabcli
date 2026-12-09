@@ -195,11 +195,14 @@ binding even when the caller's `HC_SESSION` or `HC_SOCKET` changes. A replaced o
 core is not evidence that a terminal is gone. Queries connect without starting a service.
 A parented session counts in the caller's `hc wait --children`. The core does not type child
 notifications into the caller. TAB asks the core to let the session outlive the caller
-(`outlive_parent`), but the Herdr app can still end it: closing the caller's tab keeps the
-session only with Herdr app 0.1.18 or newer, and ending the caller with the app's
-`terminal.kill` command (`herdr-app do terminal.kill`) also ends the session unless the session
-has a pane or a `herdr.space` label. Both app limits are read from Herdr's source; only a tab
-close has been run, on Windows (below).
+(`outlive_parent`), but the Herdr app can still end it. With Herdr app 0.1.18 to 0.1.21,
+closing the caller's tab keeps the session when hc is 0.1.13 or newer; with an older hc it
+ends the session unless the session has a pane or a `herdr.space` label. Ending the caller with
+the app's `terminal.kill` command (`herdr-app do terminal.kill`) ends the session too, with any
+hc, unless the session has a pane or a `herdr.space` label. A Herdr app before 0.1.18 can end
+the session when the caller's tab closes (its 0.1.18 changelog), and apps after 0.1.21 were not
+checked. These rules are read from Herdr's source; only a tab close has been run, with Herdr
+app 0.1.21 and hc 0.1.23 on Windows (below).
 
 Codex requires stable 0.169.0 or newer here: `--terminal herdr` refuses an older Codex, and
 inside an hc terminal the automatic choice gives it Ghostty (macOS) or tmux (Linux) instead.
