@@ -186,9 +186,10 @@ the AppleScript diagnostics read it without a parameter; the scope's clock is a 
 scope, set only by tests, and `close_now` reads it or the system clock. Some production code reads
 time differently under `cfg(test)`. For example, `unix_ms()`, the wall clock in
 `src/native/session/primitives.rs`, returns the current thread's test pin when one is set
-(`FIXED_UNIX_MS`, which `FixedWall` in `src/native/session/launch/test_support.rs` sets); a
-spawned thread does not inherit the pin. `before` in `src/native/session_start/deadline.rs` takes
-the request deadline as reached at the step a test names with `expire_at`.
+(`FIXED_UNIX_MS`, which tests set, for example with `FixedWall` in
+`src/native/session/launch/test_support.rs`); a spawned thread does not inherit the pin. `before`
+in `src/native/session_start/deadline.rs` takes the request deadline as reached at the step a
+test names with `expire_at`.
 
 Status shares one clock with its snapshot retries and Origin observations. Its budget tests
 keep real Readers and locks, advance the fake clock through the existing observation hooks,
