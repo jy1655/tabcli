@@ -171,8 +171,8 @@ python3.12 -m unittest discover -s scripts -p 'test_*.py' -v
 
 ## Simulated time and the race hooks
 
-`src/native/clock.rs` is the one clock seam of the native module: `Clock` (`now`, `sleep`),
-the production `SystemClock`, and the test-only `FakeClock`, whose `sleep` advances the
+`src/native/clock.rs` holds the native module's shared monotonic-clock interface: `Clock` (`now`,
+`sleep`), the production `SystemClock`, and the test-only `FakeClock`, whose `sleep` advances the
 simulated instant and whose shared handle lets a hook or a log reader move it from outside.
 Tests inject it into the workspace trust wait, Agy's readiness gate and receipt wait, the Claude
 messenger, the Codex queue's bounded send, legacy Codex submission polling, Windows console
@@ -183,8 +183,13 @@ handoff (with its capture result and binding observation ports), the launcher's 
 confirmed launch (with its surface presence port), the Herdr Unix socket read (with its poll and
 receive steps), and the close scope. The close deadline stays an ambient scope by design, because record primitives and
 the AppleScript diagnostics read it without a parameter; the scope's clock is a field of that
-scope, set only by tests, and `close_now` reads it or the system clock. No production path
-branches on `cfg(test)` for time.
+scope, set only by tests, and `close_now` reads it or the system clock. Some production code reads
+time differently under `cfg(test)`. For example, `unix_ms()`, the wall clock in
+`src/native/session/primitives.rs`, returns the current thread's test pin when one is set
+(`FIXED_UNIX_MS`, which tests set, for example with `FixedWall` in
+`src/native/session/launch/test_support.rs`); a spawned thread does not inherit the pin. `before`
+in `src/native/session_start/deadline.rs` takes the request deadline as reached at the step a
+test names with `expire_at`.
 
 Status shares one clock with its snapshot retries and Origin observations. Its budget tests
 keep real Readers and locks, advance the fake clock through the existing observation hooks,
@@ -234,6 +239,60 @@ Check which test was ignored before interpreting the count:
 
 An ignored live test has not exercised the provider. Use `self-test` for an authenticated round
 trip rather than enabling every ignored test, which also runs the subprocess fixture.
+
+## Tests that depend on the OS
+
+A test can pass on the OS where it was written and fail only on another OS's runner. Follow
+these rules when you write or change a test:
+
+- Do not assert on a message that can contain a path by a short substring. Temporary and state
+  root paths differ by OS and by run (macOS places temporary files under `/var/folders` by
+  default), so a short substring can occur inside the path: a negative check then fails, and a
+  positive check passes without the text it looks for. Compare the whole message built from the
+  same path, or look for a token that a path cannot contain, such as one that ends in a NUL
+  character.
+- Read a test block that only one OS compiles as that OS compiles it. The bindings a `cfg` block
+  shadows and the elements and statements it adds or removes change what the assertions see on
+  that OS. A change to shared rows or fixtures can break such a block while the checks on other
+  OSes pass. The Linux suite neither compiles nor runs a macOS block, and the Windows
+  cross-target Clippy in [Contributing](../CONTRIBUTING.md) compiles a Windows block without
+  running it.
+- For a test hook you use, check the effective `cfg` of both its declaration and the call that
+  raises it, including the functions and modules that enclose each. A hook declared under
+  `cfg(test)` can still sit in a module that one OS compiles, and a call can sit in code that
+  some OSes do not compile. Where the declaration is absent, the test does not compile; where the
+  call is absent, the hook does not fire and the test runs without the event it injects. Gate
+  the test as the declaration and the call are gated, or raise the hook in every build the test
+  runs in.
+- Before you push a change that can affect tests compiled on macOS, run the whole suite on a Mac
+  with `--no-fail-fast`:
+
+  ```sh
+  cargo test --all-targets --all-features --no-fail-fast -- --test-threads=1
+  ```
+
+  This runs every unit test binary and every integration target, not just the module you
+  changed. A test can fail on macOS alone, because only macOS compiles it or because its result
+  depends on the Mac, such as its temporary path, and a change can break such a test in another
+  module or target. Without `--no-fail-fast`, Cargo stops at the first failing test target and
+  leaves the later ones unrun. CI reports the failing targets of each runner too, but only after
+  the push.
+- The Windows CI runner's token is an elevated administrator's (see the
+  [Trust Store Boundary](agents/trust.md)), so a fixture that builds a denial from an access list
+  can fail to deny there. The token has the Administrators group enabled, so the group's entries
+  apply to it (the runner's temporary directories can carry a full-control entry for the group).
+  The group is normally the default owner of what the process creates, and an owner can read and
+  change the access list unless an `OWNER RIGHTS` entry limits it. Administrator privileges such
+  as debug, backup, restore and take ownership can grant access that an access list denies once
+  they are enabled. Disabling a privilege leaves the group's entries and an owner's rights in
+  force. If the fixture changes the token's privileges, run it in a child test process, so that
+  the token change stays out of the other tests in the binary, and disable there the privilege
+  that grants the operation's access. Alternatively, make the point of denial a test seam: let
+  the code take the access check as a parameter and have the test supply the denied result, or
+  raise a `cfg(test)` step there with `fault_point` and apply the denial in the step that
+  `with_step_at` runs, for example right after TAB changes the owner. A fixture that needs both
+  can use both. Where the test applies a real denial, check that the intended access is denied at
+  the point the test exercises before relying on it.
 
 ## What CI runs
 
