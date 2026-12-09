@@ -635,6 +635,15 @@ pub(in crate::native) fn powershell_executable() -> Result<String> {
     crate::native::provider_process::windows_command_path(&executable, "PowerShell 7 executable")
 }
 
+// The process a control request attaches by: the console root, or, for a close once the root
+// has ended, the session's verified live owner, which is attached to the same console.
+struct ConsoleAnchor {
+    pid: u32,
+    identity: WindowsProcessIdentity,
+    process: OwnedHandle,
+    owner: bool,
+}
+
 pub(in crate::native) fn console_control(
     action: ResolvedAction,
     session: &TerminalSession,
@@ -654,16 +663,46 @@ pub(in crate::native) fn console_control(
         true => tab::recorded_host(records.directory)?,
         false => None,
     };
-    let retained_owner = match open_verified_control_process(pid, identity) {
-        Ok(owner) => owner,
-        Err(error) => {
-            // The root is gone, and with it the session. The host of its tab has nothing
-            // left to wait for.
-            if close_requested && console_control::helper_reports_missing(&error.to_string()) {
-                end_tab_host(recorded_host.as_ref())?;
-            }
-            return Err(error);
+    // Nothing of the session is left. The host of its tab has nothing left to wait for.
+    let session_ended = || -> Result<ConsoleAnchor> {
+        if close_requested {
+            end_tab_host(recorded_host.as_ref())?;
         }
+        bail!("{}", console_control::MISSING_PROCESS)
+    };
+    // The root is gone. A close reaches the console through the owner while the owner runs;
+    // an owner that may run but cannot be verified ends nothing and settles nothing.
+    let root_ended = || -> Result<ConsoleAnchor> {
+        if !close_requested {
+            return session_ended();
+        }
+        match ownership::owner_at_close(records.directory) {
+            ownership::OwnerAtClose::Ended => session_ended(),
+            ownership::OwnerAtClose::Unverified { pid, reason } => bail!(
+                "The recorded Windows Console root has ended, and the recorded owner cannot be verified: {reason}. End the console, then run `tabcli close-session {} --explicit` again once process {pid} has ended.",
+                session.managed_session_id.as_deref().unwrap_or_default()
+            ),
+            ownership::OwnerAtClose::Live {
+                pid,
+                identity,
+                process,
+            } => Ok(ConsoleAnchor {
+                pid,
+                identity,
+                process,
+                owner: true,
+            }),
+        }
+    };
+    let mut anchor = match open_verified_control_process(pid, identity) {
+        Ok(process) => ConsoleAnchor {
+            pid,
+            identity: identity.clone(),
+            process,
+            owner: false,
+        },
+        Err(error) if console_control::helper_reports_missing(&error.to_string()) => root_ended()?,
+        Err(error) => return Err(error),
     };
     let window_deadline = match action {
         ResolvedAction::Window { timeout } => Some(
@@ -681,17 +720,24 @@ pub(in crate::native) fn console_control(
     // This runs only in the short-lived helper process so detaching its inherited
     // console cannot disturb the user's invoking PowerShell or cmd session.
     unsafe { FreeConsole() };
-    while unsafe { AttachConsole(pid) } == 0 {
+    while unsafe { AttachConsole(anchor.pid) } == 0 {
         let error = std::io::Error::last_os_error();
-        if unsafe { WaitForSingleObject(retained_owner.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
-            // The root ended while the close was coming. The host of its tab has
-            // nothing left to wait for either.
-            if close_requested {
-                end_tab_host(recorded_host.as_ref())?;
-            }
-            bail!("{}", console_control::MISSING_PROCESS);
+        if unsafe { WaitForSingleObject(anchor.process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+            // The process ended while the close was coming: the root, after which the close
+            // goes on as above, or the owner after it.
+            anchor = match anchor.owner {
+                false => root_ended()?,
+                true => session_ended()?,
+            };
+            continue;
         }
         if attach_deadline.is_none_or(|deadline| Instant::now() >= deadline) {
+            if anchor.owner {
+                bail!(
+                    "failed to attach to the console of the managed session's owner {}: {error}",
+                    anchor.pid
+                );
+            }
             if close_requested && records.root_never_ran {
                 // The root has reached no console, and the wrapper it would start never
                 // recorded itself: it is as it was created, suspended, with nothing
@@ -782,10 +828,19 @@ pub(in crate::native) fn console_control(
     result?;
     if close_requested {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        if verify_control_process_identity(pid, identity)? {
-            terminate_console_processes(&console_processes, pid, tab_host)?;
+        if verify_control_process_identity(anchor.pid, &anchor.identity)? {
+            // The owner orders the termination only: every process ended is one the
+            // console listed, held since then.
+            let owner = match anchor.owner {
+                true => Some(anchor.pid),
+                false => match ownership::owner_at_close(records.directory) {
+                    ownership::OwnerAtClose::Live { pid, .. } => Some(pid),
+                    _ => None,
+                },
+            };
+            terminate_console_processes(&console_processes, pid, owner, tab_host)?;
         }
-        wait_for_console_process_exit(pid, identity)?;
+        wait_for_console_process_exit(anchor.pid, &anchor.identity)?;
         end_tab_host(recorded_host.as_ref())
     } else {
         Ok(())
@@ -1205,17 +1260,20 @@ fn terminate_by_identity(
     terminate_process_until(handle.as_raw_handle(), deadline)
 }
 
-// The root goes after the processes it started, and the tab host last and without a
-// failure code, so that the tab closes.
+// The owner goes after the processes of the session, the root after the owner it started,
+// and the tab host last and without a failure code, so that the tab closes.
 fn terminate_console_processes(
     processes: &[ConsoleProcess],
     root_pid: u32,
+    owner_pid: Option<u32>,
     tab_host: Option<u32>,
 ) -> Result<()> {
     let rank = |process: &ConsoleProcess| {
         if Some(process.pid) == tab_host {
-            2
+            3
         } else if process.pid == root_pid {
+            2
+        } else if Some(process.pid) == owner_pid {
             1
         } else {
             0

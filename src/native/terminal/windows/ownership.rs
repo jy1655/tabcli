@@ -27,6 +27,70 @@ pub(in crate::native) fn verified_windows_native_owner(
     Ok(owner)
 }
 
+/// The session's owner as a close of its managed console finds it. The wrapper is attached to
+/// the console that the root created and can outlive the root there, so a close whose root has
+/// ended reaches the console through the owner while the owner runs (#460). Only a record
+/// bound to the session counts, as in the close decision.
+pub(in crate::native) enum OwnerAtClose {
+    /// No owner of the session is recorded, or its recorded incarnation has ended.
+    Ended,
+    /// The process with the owner's PID may be the owner, but its recorded incarnation cannot
+    /// be verified.
+    Unverified { pid: u32, reason: String },
+    /// The owner's verified live incarnation, held open so that its PID names it until the
+    /// handle is dropped.
+    Live {
+        pid: u32,
+        identity: super::WindowsProcessIdentity,
+        process: std::os::windows::io::OwnedHandle,
+    },
+}
+
+pub(in crate::native) fn owner_at_close(directory: &Path) -> OwnerAtClose {
+    use crate::native::process_identity::{Attested, ProcessObservation};
+    let session::owner::OwnerRecord::Recorded(recorded) =
+        session::owner::observe(&Reader::open_unchecked(directory))
+    else {
+        return OwnerAtClose::Ended;
+    };
+    if recorded.binding != OwnerBinding::Bound {
+        return OwnerAtClose::Ended;
+    }
+    let owner = recorded.owner;
+    let pid = owner.pid;
+    let unverified = |reason: String| OwnerAtClose::Unverified { pid, reason };
+    match session::owner::attest_owner(&owner).process {
+        ProcessObservation::Gone(_) => OwnerAtClose::Ended,
+        ProcessObservation::Unknown(reason) => unverified(reason),
+        ProcessObservation::Live(Attested::PidOnly) => unverified(format!(
+            "The recorded owner PID {pid} is live, but its process identity was not recorded"
+        )),
+        ProcessObservation::Live(_) if session::owner::record_conflicts(&owner) => {
+            unverified("The recorded owner has conflicting platform identities".into())
+        }
+        ProcessObservation::Live(_) => {
+            let Some(identity) = owner.windows_process_identity else {
+                return unverified("The recorded owner has no Windows process identity".into());
+            };
+            match super::open_verified_control_process(pid, &identity) {
+                Ok(process) => OwnerAtClose::Live {
+                    pid,
+                    identity,
+                    process,
+                },
+                Err(error)
+                    if crate::native::console_control::helper_reports_missing(
+                        &error.to_string(),
+                    ) =>
+                {
+                    OwnerAtClose::Ended
+                }
+                Err(error) => unverified(format!("{error:#}")),
+            }
+        }
+    }
+}
+
 // The console root runs the wrapper, and the wrapper records itself as the owner before
 // it asks to spawn the provider. Without that record and without a spawn attempt in the
 // launch receipt, the root has not run its command. Only a missing owner record is absent:
@@ -99,6 +163,104 @@ mod tests {
         assert!(!windows_console_root_never_ran(&directory), "linked");
         fs::remove_dir(&target).unwrap();
         assert!(!windows_console_root_never_ran(&directory), "dangling");
+    }
+
+    // A close whose console root has ended counts only an owner record bound to the session,
+    // and reaches the console only through an owner whose live incarnation is verified.
+    #[test]
+    fn an_owner_at_close_is_live_only_when_bound_and_verified() {
+        use crate::native::session::Store;
+        use crate::native::terminal::windows::query_process_identity;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("session-a");
+        fs::create_dir(&directory).unwrap();
+        let store = Store::open_unchecked(&directory);
+        let ended = |case: &str| {
+            assert!(
+                matches!(owner_at_close(&directory), OwnerAtClose::Ended),
+                "{case}"
+            )
+        };
+        ended("no record");
+
+        let pid = std::process::id();
+        let identity = query_process_identity(pid).unwrap();
+        let bound = NativeSessionOwner {
+            windows_process_identity: Some(identity.clone()),
+            ..owner()
+        };
+        for session in [None, Some("session-b")] {
+            store
+                .write_owner(&NativeSessionOwner {
+                    managed_session_id: session.map(str::to_owned),
+                    ..bound.clone()
+                })
+                .unwrap();
+            ended(&format!("bound to {session:?}"));
+        }
+        store.write_owner(&bound).unwrap();
+        let OwnerAtClose::Live {
+            pid: live,
+            identity: verified,
+            ..
+        } = owner_at_close(&directory)
+        else {
+            panic!("the verified live owner was not found");
+        };
+        assert_eq!((live, verified), (pid, identity.clone()));
+
+        let mut reused = identity.clone();
+        reused.creation_time += 1;
+        store
+            .write_owner(&NativeSessionOwner {
+                windows_process_identity: Some(reused),
+                ..bound.clone()
+            })
+            .unwrap();
+        ended("reused PID");
+        // Held by `child`, so that its PID names no other process after it has ended.
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .unwrap();
+        let exited = NativeSessionOwner {
+            pid: child.id(),
+            windows_process_identity: Some(query_process_identity(child.id()).unwrap()),
+            ..owner()
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        store.write_owner(&exited).unwrap();
+        ended("exited");
+
+        for (record, expected) in [
+            (
+                NativeSessionOwner {
+                    windows_process_identity: None,
+                    ..bound.clone()
+                },
+                format!(
+                    "The recorded owner PID {pid} is live, but its process identity was not recorded"
+                ),
+            ),
+            (
+                NativeSessionOwner {
+                    terminal_tty: Some("/dev/ttys001".into()),
+                    ..bound.clone()
+                },
+                "The recorded owner has conflicting platform identities".to_owned(),
+            ),
+        ] {
+            store.write_owner(&record).unwrap();
+            let OwnerAtClose::Unverified {
+                pid: unverified,
+                reason,
+            } = owner_at_close(&directory)
+            else {
+                panic!("{expected}: the owner was not left unverified");
+            };
+            assert_eq!((unverified, reason), (pid, expected));
+        }
     }
 
     // The surface-ownership probe and the close authority's presence check read the owner

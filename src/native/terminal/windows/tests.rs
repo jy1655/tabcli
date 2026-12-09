@@ -176,7 +176,7 @@ fn a_close_ends_the_tab_host_last_and_without_a_failure_code() {
     // In the order a console lists them: the host of a tab comes first.
     let processes = [host_process, root_process, other_process];
 
-    super::terminate_console_processes(&processes, root_pid, Some(host_pid)).unwrap();
+    super::terminate_console_processes(&processes, root_pid, None, Some(host_pid)).unwrap();
 
     // Windows Terminal closes a tab whose own process ended without a failure code.
     assert_eq!(host.wait().unwrap().code(), Some(0));
@@ -187,7 +187,8 @@ fn a_close_ends_the_tab_host_last_and_without_a_failure_code() {
     let (mut root, root_process) = console_process();
     let (mut other, other_process) = console_process();
     let root_pid = root.id();
-    super::terminate_console_processes(&[root_process, other_process], root_pid, None).unwrap();
+    super::terminate_console_processes(&[root_process, other_process], root_pid, None, None)
+        .unwrap();
     assert_eq!(root.wait().unwrap().code(), Some(1));
     assert_eq!(other.wait().unwrap().code(), Some(1));
 }
@@ -641,7 +642,8 @@ fn close_deadline_partial_helper_keeps_descendants_before_root_and_host_last_zer
         let limit = if root_already_gone { 3 } else { 1 };
         TERMINATIONS.with(|slot| *slot.borrow_mut() = Some((limit, Vec::new())));
         let failure =
-            super::terminate_console_processes(&processes, root_pid, Some(host_pid)).unwrap_err();
+            super::terminate_console_processes(&processes, root_pid, None, Some(host_pid))
+                .unwrap_err();
         assert!(failure.to_string().contains("helper interrupted"));
         other.wait().unwrap();
         if root_already_gone {
@@ -653,12 +655,56 @@ fn close_deadline_partial_helper_keeps_descendants_before_root_and_host_last_zer
         assert!(host.try_wait().unwrap().is_none());
         // Settle terminated handles before retry, exactly the partial state a new
         // helper observes. The production sort and termination loop run both times.
-        super::terminate_console_processes(&processes, root_pid, Some(host_pid)).unwrap();
+        super::terminate_console_processes(&processes, root_pid, None, Some(host_pid)).unwrap();
         assert_eq!(other.wait().unwrap().code(), Some(1));
         assert_eq!(remaining.wait().unwrap().code(), Some(1));
         assert_eq!(root.wait().unwrap().code(), Some(1));
         assert_eq!(host.wait().unwrap().code(), Some(0));
         TERMINATIONS.with(|slot| assert_eq!(slot.borrow().as_ref().unwrap().1, expected));
+    }
+}
+
+// The owner ends after the provider it started, whatever the order the console lists them
+// in, and before the root that started it; a root that has ended leaves the owner before
+// the tab host.
+#[test]
+fn a_close_ends_the_owner_after_the_provider_and_before_the_root() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TERMINATIONS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    for root_gone in [false, true] {
+        let (mut provider, provider_process) = private_console_process();
+        let (mut owner, owner_process) = private_console_process();
+        let (mut root, root_process) = private_console_process();
+        let (mut host, host_process) = private_console_process();
+        let (root_pid, owner_pid, host_pid) = (root.id(), owner.id(), host.id());
+        let mut processes = vec![host_process, owner_process, provider_process];
+        let mut expected = vec![
+            (provider.id(), 1),
+            (owner_pid, 1),
+            (root_pid, 1),
+            (host_pid, 0),
+        ];
+        if root_gone {
+            root.kill().unwrap();
+            root.wait().unwrap();
+            expected.retain(|(pid, _)| *pid != root_pid);
+        } else {
+            processes.insert(1, root_process);
+        }
+        TERMINATIONS.with(|slot| *slot.borrow_mut() = Some((usize::MAX, Vec::new())));
+
+        super::terminate_console_processes(&processes, root_pid, Some(owner_pid), Some(host_pid))
+            .unwrap();
+
+        TERMINATIONS.with(|slot| assert_eq!(slot.borrow().as_ref().unwrap().1, expected));
+        assert_eq!(provider.wait().unwrap().code(), Some(1));
+        assert_eq!(owner.wait().unwrap().code(), Some(1));
+        assert_eq!(host.wait().unwrap().code(), Some(0));
     }
 }
 
@@ -673,7 +719,7 @@ fn close_deadline_new_helper_observes_gone_root_and_ends_recorded_live_host() {
     let session =
         super::TerminalSession::new(super::TerminalKind::WindowsConsole, root.id().to_string())
             .with_windows_identity(Some(identity));
-    super::terminate_console_processes(&[root_process], root.id(), Some(host.id())).unwrap();
+    super::terminate_console_processes(&[root_process], root.id(), None, Some(host.id())).unwrap();
     root.wait().unwrap();
     assert!(host.try_wait().unwrap().is_none());
     // This returns before FreeConsole/AttachConsole: it cannot touch the test runner's console.
@@ -691,6 +737,54 @@ fn close_deadline_new_helper_observes_gone_root_and_ends_recorded_live_host() {
         "{error:#}"
     );
     assert_eq!(host.wait().unwrap().code(), Some(0));
+}
+
+// A root that has ended leaves the console to the session's owner. An owner that may still
+// run but cannot be verified stops the close: nothing is ended, the host of the tab included,
+// and the helper does not report the session gone.
+#[test]
+fn a_gone_root_with_an_unverified_live_owner_ends_nothing() {
+    use crate::native::{session::Store, terminal::ownership::NativeSessionOwner};
+    let root_directory = tempfile::tempdir().unwrap();
+    let directory = root_directory.path().join("session-a");
+    fs::create_dir(&directory).unwrap();
+    let (mut root, _root_process) = private_console_process();
+    let (mut host, _host_process) = private_console_process();
+    crate::native::session::RecordStore::at(&directory.join("console-host-process.json"))
+        .write_json(&serde_json::json!({ "schema": 1, "pid": host.id(), "identity": query_process_identity(host.id()).unwrap() })).unwrap();
+    let session =
+        super::TerminalSession::new(super::TerminalKind::WindowsConsole, root.id().to_string())
+            .with_binding(Some("session-a".into()))
+            .with_windows_identity(Some(query_process_identity(root.id()).unwrap()));
+    root.kill().unwrap();
+    root.wait().unwrap();
+    // The current process stands in for a live owner recorded with just a PID.
+    let pid = std::process::id();
+    Store::open_unchecked(&directory)
+        .write_owner(&NativeSessionOwner {
+            pid,
+            managed_session_id: Some("session-a".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    // This returns before FreeConsole/AttachConsole: it cannot touch the test runner's console.
+    let error = super::console_control(
+        super::ResolvedAction::Close,
+        &session,
+        &super::super::WindowsSessionRecords {
+            directory: &directory,
+            root_never_ran: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "The recorded Windows Console root has ended, and the recorded owner cannot be verified: The recorded owner PID {pid} is live, but its process identity was not recorded. End the console, then run `tabcli close-session session-a --explicit` again once process {pid} has ended."
+        )
+    );
+    assert!(!console_control::helper_reports_missing(&error.to_string()));
+    assert!(host.try_wait().unwrap().is_none(), "the tab host was ended");
 }
 
 #[test]

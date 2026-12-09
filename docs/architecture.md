@@ -789,8 +789,9 @@ their exits. If a validly recorded provider could still be live and its identity
 retains the handle and ends neither process. Windows has no foreground process group, and TAB
 places the interactive provider in no job object, so descendants can survive
 ([#461](https://github.com/jy1655/tabcli/issues/461)).
-An owned Windows console close can settle after root exit while the wrapper survives
-([#460](https://github.com/jy1655/tabcli/issues/460)).
+An owned Windows console close whose root has ended reaches the console through the live
+attested wrapper and ends the processes attached to it; a wrapper that may be live but cannot
+be verified keeps the handle ([#460](https://github.com/jy1655/tabcli/issues/460)).
 
 ## Where to add things
 
