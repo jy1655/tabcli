@@ -43,9 +43,10 @@
   reused before the close holds it) or no bound record settles with the root, and a record that
   has become unreadable since the decision, or an owner that may be live but cannot be
   verified, prevents both tab-host cleanup and settlement
-  ([#460](https://github.com/jy1655/tabcli/issues/460)). A recorded Windows identity without its
-  creation time or image proves no reuse: absence of the PID still proves the end. A record
-  with just a PID names an ended owner only when the process observer confirms its absence.
+  ([#460](https://github.com/jy1655/tabcli/issues/460)). For this close, a recorded Windows
+  identity without its creation time or image proves no reuse: absence of the PID still proves
+  the end. A record with just a PID names an ended owner only when the process observer confirms
+  its absence.
   While the root runs, the owner only orders the close's termination requests.
 - While a launch is pending, the registered owner is visible to startup repair before the provider version check.
   The spawn fence binds the owner record to the spawning wrapper under the lifecycle lock.
