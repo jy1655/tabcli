@@ -260,7 +260,11 @@ launch is still its own and pending, and its error names the launch log. `close-
 tabcli ask pi --terminal herdr --workspace C:\path\to\project --prompt "Explain this project."
 ```
 
-Windows creates a parentless Herdr terminal even when launched from inside Herdr.
+Launched from a verified Herdr terminal, TAB names the caller as the new terminal's parent, so
+the session is listed as a sub-agent under the caller's tab, as on
+[macOS and Linux](#herdr-core-on-macos-and-linux). From outside Herdr, or when TAB cannot verify
+that the command runs inside the caller's terminal, an explicit launch creates a parentless
+terminal.
 The terminal runs TAB's launch host, which waits for its binding and then starts the same
 PowerShell 7 root that a managed console runs, so PowerShell 7 must be on the core's `PATH`.
 Pi and Agy keep their Windows input rules (a one-line prompt, their startup checks and
@@ -269,7 +273,8 @@ its Windows initial prompt is pasted and then submitted against the exact consol
 Herdr cannot do, so use `--terminal windows-console` for it; inside an hc terminal the automatic
 choice already gives it the managed console. The returned `attach_command` is a
 PowerShell line that sets `HC_SOCKET` for `hc attach` only and then restores it. For close, see
-[Closing a Herdr session](#closing-a-herdr-session). Only Pi has been run live on Windows Herdr.
+[Closing a Herdr session](#closing-a-herdr-session). Only Pi has been run live on Windows Herdr,
+and no launch that names a parent has been run live there.
 
 ## Linux / tmux
 

@@ -11,8 +11,8 @@
 //! TAB's launch host, which waits for a binding that names its own address and PID
 //! before the provider can start. A terminal whose reply was lost therefore starts nothing.
 //!
-//! On macOS and Linux creation names a verified caller as parent with `outlive_parent`.
-//! Without one, and on Windows, it passes `no_parent`.
+//! Creation names a verified caller as parent with `outlive_parent`; without one it passes
+//! `no_parent`.
 //! Every launch uses `no_notify`, `keep: false` and `rm: false`. Prompts go through
 //! `terminal.send` without `force`, which refuses a blocked program. Screen reads ask for
 //! no history, which could scroll a full-screen program.
@@ -563,22 +563,17 @@ fn create(
     });
     // Establish ancestry on the connection that will receive terminal.run. An inherited
     // marker or an earlier admission on a different core cannot name a parent here.
-    let parent = if cfg!(windows) {
-        // The Windows surface launches an independent, parentless core terminal.
-        None
-    } else {
-        match caller_on(core, &mut linked, startup_deadline) {
-            Ok(Caller::Verified(parent)) => Some(parent),
-            Ok(Caller::Outside(_) | Caller::Unverified(_)) => None,
-            Err(_) => {
-                // A failed read can leave a partial reply on this connection. No run has
-                // been sent. An explicit launch can still proceed without a parent if the
-                // same core answers on a fresh connection.
-                let core_id = linked.core_id().to_owned();
-                linked = link(core, &socket, Some(&core_id), startup_deadline)
-                    .context("the Herdr terminal was not created")?;
-                None
-            }
+    let parent = match caller_on(core, &mut linked, startup_deadline) {
+        Ok(Caller::Verified(parent)) => Some(parent),
+        Ok(Caller::Outside(_) | Caller::Unverified(_)) => None,
+        Err(_) => {
+            // A failed read can leave a partial reply on this connection. No run has
+            // been sent. An explicit launch can still proceed without a parent if the
+            // same core answers on a fresh connection.
+            let core_id = linked.core_id().to_owned();
+            linked = link(core, &socket, Some(&core_id), startup_deadline)
+                .context("the Herdr terminal was not created")?;
+            None
         }
     };
     if let Some(parent) = parent {
