@@ -112,13 +112,14 @@
   (#460). A root (or owner) has ended when no process has its PID, or when the process that
   has it was created at another time than a complete recorded identity says. A recorded
   identity without its creation time or image, or the recorded creation time with another
-  image, proves neither, and the close refuses. The console window and the tab take the same
-  path. An owner that has ended, or no bound owner record (none, or one bound to no or another
-  session), leaves the session ended with its root. An owner record that has become unreadable
-  or undecodable since the close decision, or a bound owner that may run but cannot be
-  verified, ends nothing, the tab host included, and settles nothing. The close decision reads
-  the record first: it refuses an owner it cannot verify, and treats a record it cannot read
-  or decode as no verified owner.
+  image, proves neither: for the root the close refuses, and an owner recorded so is one that
+  cannot be verified. The console window and the tab take the same path. An owner that has
+  ended, or no bound owner record (none, or one bound to no or another session), leaves the
+  session ended with its root. An owner record that has become unreadable or undecodable since
+  the close decision, or a bound owner that may run but cannot be verified, ends nothing, the
+  tab host included, and settles nothing. An explicit close's decision reads the record first:
+  it refuses a bound owner it cannot verify, and treats a record it cannot read or decode as no
+  verified owner.
 - The close posts the window close message as a best effort, when the console has a window; a
   delivered close event can make clients exit before the termination requests, and the
   wrapper handles no console control event, so a wrapper can end before its provider. The
