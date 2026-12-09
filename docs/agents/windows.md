@@ -109,8 +109,8 @@
   console the root created (#460). The console window and the tab take the same path. An
   owner that has ended, or no bound owner record, leaves the session ended with its root; a
   bound owner that may run but cannot be verified ends nothing, the tab host included, and
-  settles nothing. The owner ends after the console's other processes and before the root,
-  so that no process is ended after the wrapper that started it.
+  settles nothing. A verified live owner ends after the console's other processes and before
+  the root, so that no process is ended after the wrapper that started it.
 - Windows refuses to replace a file while any other handle to it is open, and a launcher
   polls the records that a wrapper replaces. Replace such a record only through
   `persist_record`, which repeats the rename for a bounded time.
