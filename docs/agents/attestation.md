@@ -51,8 +51,8 @@
   and close call it under their own lock. Callers (prune, repair, wait, close resume, the
   terminal adapters, reopen, the Claude registry) map the four answers in their own vocabulary
   and keep their messages and authority.
-- Windows: the creation time names the incarnation, and the executable path, compared
-  case-insensitively, must agree with it; record and surface handle equality stay exact.
+- Windows: the creation time names the incarnation, and the executable path, compared with
+  ASCII case ignored, must agree with it; record and surface handle equality stay exact.
   Attestation and the console root presence probe share the observer and the comparison
   (`WindowsIncarnation`): another creation time is reuse (absence for the probe), and the
   recorded creation time with another image is Unknown (unverified presence), never Gone.

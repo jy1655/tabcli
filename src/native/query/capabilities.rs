@@ -233,7 +233,7 @@ fn owner_gate(owner: &OwnerJudgment) -> std::result::Result<(), Stop> {
 /// the probe that verifies it runs after `tell` reads that handle. The probe requires an
 /// owner bound to this session, so any other record is unattested. What the probe requires
 /// of a bound owner is stated beside it (`SurfaceProbe::owner_requirement`); this gate only
-/// maps that answer. An owner whose identity could not be inspected is unverified; a live
+/// maps that answer. An owner whose identity could not be judged is unverified; a live
 /// owner without the identity the probe compares is unknown. None of these is a death, so
 /// none is refused; a death and an unreadable record are the liveness gate's verdicts.
 fn owner_control_gate(

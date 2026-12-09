@@ -251,7 +251,9 @@ The proof that a recorded owner is the live process it names: its PID, birth, co
 TTY and process groups (on Windows its process identity) match what the system reports now.
 It answers in one of four ways: live, gone because the process exited, gone because its PID
 now belongs to another incarnation, or unknown. An Unknown verdict means the live process
-could not be inspected or the record carries another platform's identity. A reused PID proves
+could not be inspected, its live identity contradicts the record (on Windows, the recorded
+creation time with another executable path), or the record carries another platform's
+identity. A reused PID proves
 the recorded process gone and grants no authority over its surface. A record that names only a
 PID can be observed alive or gone, but never attested.
 Attestation has two parts: the incarnation (PID and birth) decides whether the recorded process

@@ -161,12 +161,13 @@ enum ProviderProcessObservation {
     Gone(ProviderProcessGone),
     // The pid is alive and, where an identity was recorded, still carries it.
     Alive,
-    // Its identity could not be inspected; PID-only liveness cannot establish whether
-    // the recorded incarnation survived, exited, or was reused.
+    // Its identity could not be inspected or contradicts the record; PID-only liveness
+    // cannot establish whether the recorded incarnation survived, exited, or was reused.
     Unknown(String),
 }
 
-// A verified PID reuse releases the marker; an inspection failure retains it.
+// A verified PID reuse releases the marker; an inspection failure or an identity that
+// contradicts the record retains it.
 fn observe_provider_process(record: &ProviderProcessRecord) -> ProviderProcessObservation {
     #[cfg(windows)]
     // B2: an exited provider whose object is still retained is Gone(Exited), as the former
@@ -228,7 +229,7 @@ enum RefusedLaunchCleanup {
     // failure before the launch) and none was recorded: the launch wrapper started none.
     NoProcessSpawned,
     // The provider process the launch wrapper recorded is verified gone: its pid is dead
-    // or the pid is alive under a different identity. `surface_closed` adds that the
+    // or the pid is alive with another creation time. `surface_closed` adds that the
     // refused session's surface was consumed by a close; it is reported, never relied on.
     ProviderProcessGone {
         pid: u32,

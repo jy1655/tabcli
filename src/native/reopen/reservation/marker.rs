@@ -145,7 +145,7 @@ pub(in crate::native) fn check(reader: &Reader, source: &str, checks: &mut Vec<C
         }
         Ok(judgment) => judgment,
     };
-    let next_action = "reopen releases a marker only when the session it names recorded a launch refusal and either no provider process was spawned or the provider process recorded in its provider-process.json is verified gone (pid dead, or alive under another identity); doctor never releases or repairs it.";
+    let next_action = "reopen releases a marker only when the session it names recorded a launch refusal and either no provider process was spawned or the provider process recorded in its provider-process.json is verified gone (pid dead, or alive with another creation time); doctor never releases or repairs it.";
     let (id, judgment) = match judgment {
         Judgment::InProgress { claim } => {
             checks.push(Check::new(CheckId::REOPEN_MARKER, Unavailable, Reason::REOPEN_IN_PROGRESS, format!("A reopen of {source} holds the marker and has not recorded its new session yet; a new reopen is refused with gate already-reopened."), next_action).evidence(json!({"claim": claim})));

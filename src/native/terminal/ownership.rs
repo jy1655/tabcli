@@ -384,7 +384,7 @@ pub(in crate::native) enum OwnerRequirement {
     /// The recorded incarnation is gone: the probe refuses it, and that is a death, not a
     /// changed identity.
     Gone,
-    /// Cannot be told: the incarnation or its control identity could not be inspected.
+    /// Cannot be told: the incarnation or its control identity could not be judged.
     Uninspected,
 }
 

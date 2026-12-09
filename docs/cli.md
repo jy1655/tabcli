@@ -2305,6 +2305,8 @@ owner record, `owner.identity_matches: true` means every recorded identity field
 applies to intermediate macOS records containing birth and TTY but no process groups; it
 does not assert that unrecorded fields were verified. PID-only or otherwise unattested
 records keep the match null; an unreadable identity also keeps it null and reports an error.
+So does a Windows owner whose live process has the recorded creation time and another
+executable path: that contradiction is not a verified mismatch.
 For a native session, launch repair can fail an unconfirmed launch on verified PID reuse, and status and doctor report
 `owner_identity_mismatch`; a pending public wait ends as unresolved only when the process id was
 reused. A verified intermediate
