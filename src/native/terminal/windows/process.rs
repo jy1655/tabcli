@@ -68,13 +68,19 @@ pub(super) fn terminate_or_see_exit(
         return Ok(true);
     }
     let error = std::io::Error::last_os_error();
-    #[cfg(test)]
-    super::tests::after_refused_termination();
     let millis = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
-    match unsafe { WaitForSingleObject(handle, millis) } {
-        WAIT_OBJECT_0 => Ok(false),
-        _ => Err(error),
+    match wait_for_refused_exit(handle, millis) {
+        true => Ok(false),
+        false => Err(error),
     }
+}
+
+// Whether the process exits within `millis`. Test builds observe each wait and its bound
+// (`tests::refused_termination_wait`) before it starts.
+fn wait_for_refused_exit(handle: windows_sys::Win32::Foundation::HANDLE, millis: u32) -> bool {
+    #[cfg(test)]
+    super::tests::refused_termination_wait(millis);
+    unsafe { WaitForSingleObject(handle, millis) == WAIT_OBJECT_0 }
 }
 
 /// A process held open for limited query, so that every read of its token is of the process

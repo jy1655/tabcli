@@ -50,7 +50,16 @@ pub(in crate::native) enum OwnerAtClose {
 }
 
 pub(in crate::native) fn owner_at_close(directory: &Path) -> OwnerAtClose {
-    use crate::native::process_identity::{Attested, ProcessObservation};
+    owner_at_close_with(directory, super::observe_process_identity)
+}
+
+// `observe` is the Windows process observer: `None` only for a PID that no process has, an
+// error for one it could not inspect.
+fn owner_at_close_with(
+    directory: &Path,
+    observe: impl FnOnce(u32) -> Result<Option<super::WindowsProcessIdentity>>,
+) -> OwnerAtClose {
+    use crate::native::process_identity::ProcessObservation;
     use session::owner::OwnerRecord;
     let recorded = match session::owner::observe(&Reader::open_unchecked(directory)) {
         OwnerRecord::Absent => return OwnerAtClose::Ended,
@@ -66,32 +75,33 @@ pub(in crate::native) fn owner_at_close(directory: &Path) -> OwnerAtClose {
     let owner = recorded.owner;
     let pid = owner.pid;
     let unverified = |reason: String| OwnerAtClose::Unverified { pid, reason };
-    match session::owner::attest_owner(&owner).process {
-        // Attestation answers Unknown for a record with another platform's identity.
-        ProcessObservation::Unknown(reason) => unverified(reason),
-        ProcessObservation::Live(Attested::PidOnly) => unverified(format!(
-            "The recorded owner PID {pid} is live, but its process identity was not recorded"
-        )),
-        ProcessObservation::Gone(_) if owner.windows_process_identity.is_none() => {
-            OwnerAtClose::Ended
-        }
-        // A recorded Windows identity is judged on the process held open: attestation reads
-        // an identity without its creation time or image as another creation, and the owner
-        // can end, and its PID be reused, after the attestation.
-        ProcessObservation::Gone(_) | ProcessObservation::Live(_) => {
-            let Some(identity) = owner.windows_process_identity else {
-                return unverified("The recorded owner has no Windows process identity".into());
-            };
-            match super::open_recorded_incarnation(pid, &identity) {
-                Ok(Some(process)) => OwnerAtClose::Live {
-                    pid,
-                    identity,
-                    process,
-                },
-                Ok(None) => OwnerAtClose::Ended,
-                Err(error) => unverified(format!("{error:#}")),
-            }
-        }
+    // Attestation answers Unknown for a record with another platform's identity.
+    if let ProcessObservation::Unknown(reason) = session::owner::attest_owner(&owner).process {
+        return unverified(reason);
+    }
+    // A record with just a PID: only the observer's confirmed absence ends the owner. The
+    // liveness check that attestation uses for such a record reads a process it could not
+    // inspect as one that has exited.
+    let Some(identity) = owner.windows_process_identity else {
+        return match observe(pid) {
+            Ok(None) => OwnerAtClose::Ended,
+            Ok(Some(_)) => unverified(format!(
+                "The recorded owner PID {pid} is live, but its process identity was not recorded"
+            )),
+            Err(error) => unverified(format!("{error:#}")),
+        };
+    };
+    // A recorded Windows identity is judged on the process held open: attestation reads an
+    // identity without its creation time or image as another creation, and the owner can
+    // end, and its PID be reused, after the attestation.
+    match super::open_recorded_incarnation(pid, &identity) {
+        Ok(Some(process)) => OwnerAtClose::Live {
+            pid,
+            identity,
+            process,
+        },
+        Ok(None) => OwnerAtClose::Ended,
+        Err(error) => unverified(format!("{error:#}")),
     }
 }
 
@@ -303,6 +313,55 @@ mod tests {
             reason.starts_with(&format!("invalid JSON in {}: ", path.display())),
             "{reason}"
         );
+    }
+
+    // A record with just a PID names an owner that has ended only when the Windows process
+    // observer confirms that no process has the PID. One it could not inspect is unverified,
+    // although the liveness check reads it as exited.
+    #[test]
+    fn a_pid_only_owner_has_ended_only_on_confirmed_absence() {
+        use crate::native::session::Store;
+        use crate::native::terminal::windows::query_process_identity;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("session-a");
+        fs::create_dir(&directory).unwrap();
+        // Held by `child`, so that its PID names no other process after it has ended.
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        Store::open_unchecked(&directory)
+            .write_owner(&NativeSessionOwner { pid, ..owner() })
+            .unwrap();
+        let observed = |observation: Result<Option<super::super::WindowsProcessIdentity>>| {
+            owner_at_close_with(&directory, move |seen| {
+                assert_eq!(seen, pid);
+                observation
+            })
+        };
+
+        assert!(matches!(observed(Ok(None)), OwnerAtClose::Ended));
+        let OwnerAtClose::Unverified { reason, .. } =
+            observed(Err(anyhow::anyhow!("the process could not be inspected")))
+        else {
+            panic!("an owner that could not be inspected was not left unverified");
+        };
+        assert_eq!(reason, "the process could not be inspected");
+        let live = query_process_identity(std::process::id()).unwrap();
+        let OwnerAtClose::Unverified { reason, .. } = observed(Ok(Some(live))) else {
+            panic!("a live owner without its identity was not left unverified");
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "The recorded owner PID {pid} is live, but its process identity was not recorded"
+            )
+        );
+        // The installed observer confirms that the ended process is gone.
+        assert!(matches!(owner_at_close(&directory), OwnerAtClose::Ended));
     }
 
     // The surface-ownership probe and the close authority's presence check read the owner

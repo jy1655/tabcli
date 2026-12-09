@@ -868,11 +868,13 @@ pub(in crate::native) fn console_control(
     }
 }
 
-// Ends every process the console listed that still runs, whether or not the process the close
-// attached by still runs, then waits for that process to exit. Each handle was held since the
-// listing, so each process ended is one the console listed. The recorded root ranks only while
-// the close attaches by it: once the root has ended, a listed process with its PID is another
-// process. The owner orders the termination only.
+// Ends every listed process that still runs, through the handle opened by its listed PID,
+// whether or not the process the close attached by still runs, then waits for that process to
+// exit. The recorded root ranks only while the close attaches by it: once the root has ended,
+// a listed process with its PID is another process. While the close attaches by the live root,
+// the owner lookup only orders the termination requests: an owner record that cannot be read,
+// or an owner that cannot be verified, only loses its place in that order. The refusals of an
+// unread record or an unverified owner belong to the close whose root has ended.
 fn end_console_processes(
     anchor: &ConsoleAnchor,
     recorded_root: u32,

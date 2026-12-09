@@ -793,94 +793,90 @@ fn refused_termination_handle(pid: u32) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(handle) }
 }
 
-// Ends the process with exit code 7 after `delay`, from another thread.
-fn end_later(pid: u32, delay: Duration) -> std::thread::JoinHandle<()> {
+// Ends the process with exit code 7 through a handle of its own, and returns once it has
+// exited.
+fn end_now(pid: u32) {
     use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
     assert!(!handle.is_null());
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    std::thread::spawn(move || {
-        std::thread::sleep(delay);
-        assert_ne!(unsafe { TerminateProcess(handle.as_raw_handle(), 7) }, 0);
-    })
+    assert_ne!(unsafe { TerminateProcess(handle.as_raw_handle(), 7) }, 0);
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle.as_raw_handle(), 10_000) },
+        WAIT_OBJECT_0
+    );
 }
 
-type RefusalHook = Box<dyn FnMut()>;
+type RefusedWaitHook = Box<dyn FnMut(u32)>;
 thread_local! {
-    static AFTER_REFUSAL: std::cell::RefCell<Option<RefusalHook>> = const { std::cell::RefCell::new(None) };
+    static REFUSED_WAIT: std::cell::RefCell<Option<RefusedWaitHook>> = const { std::cell::RefCell::new(None) };
 }
 
-// Raised by `terminate_or_see_exit` once Windows has refused a termination, before the bounded
-// wait for the exit.
-pub(super) fn after_refused_termination() {
-    AFTER_REFUSAL.with(|slot| {
+// Raised by the wait that follows a refused termination, with its bound in milliseconds,
+// before the wait starts.
+pub(super) fn refused_termination_wait(millis: u32) {
+    REFUSED_WAIT.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_mut() {
-            hook();
+            hook(millis);
         }
     });
 }
 
-// Counts the refused terminations of this thread while it is held, and runs `then` after
-// each, before the wait.
-struct RefusalsSeen(std::rc::Rc<std::cell::Cell<usize>>);
+// Records the bound of every wait after a refused termination on this thread while it is
+// held, and runs `then` before each wait starts.
+struct RefusedWaits(std::rc::Rc<std::cell::RefCell<Vec<u32>>>);
 
-impl RefusalsSeen {
+impl RefusedWaits {
     fn new(mut then: impl FnMut() + 'static) -> Self {
-        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
-        let count = seen.clone();
-        AFTER_REFUSAL.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                count.set(count.get() + 1);
+        let bounds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = bounds.clone();
+        REFUSED_WAIT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |millis| {
+                seen.borrow_mut().push(millis);
                 then();
             }))
         });
-        Self(seen)
+        Self(bounds)
     }
 
-    fn count(&self) -> usize {
-        self.0.get()
+    fn bounds(&self) -> Vec<u32> {
+        self.0.borrow().clone()
     }
 }
 
-impl Drop for RefusalsSeen {
+impl Drop for RefusedWaits {
     fn drop(&mut self) {
-        AFTER_REFUSAL.with(|slot| *slot.borrow_mut() = None);
+        REFUSED_WAIT.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
 // Windows refuses `TerminateProcess` on a member of a job whose last handle has closed until
-// the member has exited (#461). The close lets a process that Windows refused to end exit
-// within the bound; one that keeps running after a refusal fails the close once the bound has
-// passed. The process is ended only after the refusal, so the wait is what sees it exit.
+// the member has exited (#461). After a refusal the close waits for the exit with the full
+// bound, and a process that exits is no failure; one that keeps running fails the close. The
+// process is ended only once that wait is about to start, so only the wait can see it exit.
 #[test]
 fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
+    let bound = super::REFUSED_TERMINATION_EXIT_WAIT.as_millis() as u32;
     let (mut exiting, _pin) = private_console_process();
     let process = super::ConsoleProcess {
         pid: exiting.id(),
         handle: refused_termination_handle(exiting.id()),
     };
     let pid = exiting.id();
-    let mut ender = None;
-    let refusals = RefusalsSeen::new(move || {
-        ender.get_or_insert_with(|| end_later(pid, Duration::from_millis(50)));
-    });
-    let started = Instant::now();
+    let waits = RefusedWaits::new(move || end_now(pid));
     super::terminate_console_processes(&[process], None, None, None).unwrap();
-    assert!(started.elapsed() >= Duration::from_millis(50));
-    assert_eq!(refusals.count(), 1);
+    assert_eq!(waits.bounds(), [bound]);
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
-    drop(refusals);
+    drop(waits);
 
     let (mut running, _pin) = private_console_process();
     let process = super::ConsoleProcess {
         pid: running.id(),
         handle: refused_termination_handle(running.id()),
     };
-    let refusals = RefusalsSeen::new(|| {});
-    let started = Instant::now();
+    let waits = RefusedWaits::new(|| {});
     let error = super::terminate_console_processes(&[process], None, None, None).unwrap_err();
-    assert!(started.elapsed() >= super::REFUSED_TERMINATION_EXIT_WAIT);
-    assert_eq!(refusals.count(), 1);
+    assert_eq!(waits.bounds(), [bound]);
     assert_eq!(
         error.to_string(),
         format!("failed to terminate console process {}", running.id())
@@ -894,29 +890,29 @@ fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
     assert!(running.try_wait().unwrap().is_none());
 }
 
-// The Herdr teardown's stop of a pinned process holds the same rule: a refused termination of
-// a process that then exits is an independent exit, not a failure.
+// The Herdr teardown's stop of a pinned process holds the same rule: after a refused
+// termination it waits with the bound, capped by the close deadline, and a process that exits
+// then has stopped on its own.
 #[test]
 fn a_pinned_process_that_exits_after_a_refused_termination_stopped_on_its_own() {
     use crate::native::terminal::close_authority::windows_herdr::PinnedProcess;
     let (mut exiting, _pin) = private_console_process();
     let pinned = refused_termination_handle(exiting.id());
     let pid = exiting.id();
-    let mut ender = None;
-    let refusals = RefusalsSeen::new(move || {
-        ender.get_or_insert_with(|| end_later(pid, Duration::from_millis(50)));
-    });
+    let waits = RefusedWaits::new(move || end_now(pid));
     assert!(
         !pinned
             .stop(Instant::now() + Duration::from_secs(30))
             .unwrap()
     );
-    assert_eq!(refusals.count(), 1);
+    assert_eq!(
+        waits.bounds(),
+        [super::REFUSED_TERMINATION_EXIT_WAIT.as_millis() as u32]
+    );
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
 }
 
-// A console process ended by the close holds a handle that the close took when it listed the
-// console's processes.
+// A console process as the close holds it: a handle opened by a PID the console listed.
 fn listed(pid: u32) -> super::ConsoleProcess {
     use windows_sys::Win32::System::Threading::{
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,

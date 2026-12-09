@@ -790,8 +790,8 @@ retains the handle and ends neither process. Windows has no foreground process g
 places the interactive provider in no job object, so descendants can survive
 ([#461](https://github.com/jy1655/tabcli/issues/461)).
 An owned Windows console close whose root has ended reaches the console through the live
-attested wrapper and ends the processes attached to it; a wrapper whose record cannot be read,
-or that may be live but cannot be verified, keeps the handle
+attested wrapper and ends the processes attached to it; a wrapper that may be live but cannot
+be verified, or whose record becomes unreadable after the close decision, keeps the handle
 ([#460](https://github.com/jy1655/tabcli/issues/460)).
 
 ## Where to add things
