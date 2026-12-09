@@ -850,13 +850,43 @@ impl Drop for RefusedWaits {
     }
 }
 
+// The bound the wait after a refused termination must have: one second, written here and not
+// read from the production constant, so that a changed constant fails these tests.
+const REQUIRED_REFUSED_WAIT_MS: u32 = 1_000;
+
+thread_local! {
+    static REFUSE_TERMINATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Asked by `terminate_or_see_exit` before it requests a termination: whether Windows' refusal
+// stands in for the request on this thread.
+pub(super) fn termination_refused() -> bool {
+    REFUSE_TERMINATIONS.with(std::cell::Cell::get)
+}
+
+// While it is held, every termination requested on this thread is refused as Windows refuses
+// one of a process that is already ending, for a caller that opens its own handle.
+struct TerminationsRefused;
+
+impl TerminationsRefused {
+    fn new() -> Self {
+        REFUSE_TERMINATIONS.with(|refused| refused.set(true));
+        Self
+    }
+}
+
+impl Drop for TerminationsRefused {
+    fn drop(&mut self) {
+        REFUSE_TERMINATIONS.with(|refused| refused.set(false));
+    }
+}
+
 // Windows refuses `TerminateProcess` on a member of a job whose last handle has closed until
-// the member has exited (#461). After a refusal the close waits for the exit with the full
-// bound, and a process that exits is no failure; one that keeps running fails the close. The
-// process is ended only once that wait is about to start, so only the wait can see it exit.
+// the member has exited (#461). After a refusal the close waits for the exit for one second,
+// and a process that exits is no failure; one that keeps running fails the close. The process
+// is ended only once that wait is about to start, so only the wait can see it exit.
 #[test]
 fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
-    let bound = super::REFUSED_TERMINATION_EXIT_WAIT.as_millis() as u32;
     let (mut exiting, _pin) = private_console_process();
     let process = super::ConsoleProcess {
         pid: exiting.id(),
@@ -865,7 +895,7 @@ fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
     let pid = exiting.id();
     let waits = RefusedWaits::new(move || end_now(pid));
     super::terminate_console_processes(&[process], None, None, None).unwrap();
-    assert_eq!(waits.bounds(), [bound]);
+    assert_eq!(waits.bounds(), [REQUIRED_REFUSED_WAIT_MS]);
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
     drop(waits);
 
@@ -876,7 +906,7 @@ fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
     };
     let waits = RefusedWaits::new(|| {});
     let error = super::terminate_console_processes(&[process], None, None, None).unwrap_err();
-    assert_eq!(waits.bounds(), [bound]);
+    assert_eq!(waits.bounds(), [REQUIRED_REFUSED_WAIT_MS]);
     assert_eq!(
         error.to_string(),
         format!("failed to terminate console process {}", running.id())
@@ -891,7 +921,7 @@ fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
 }
 
 // The Herdr teardown's stop of a pinned process holds the same rule: after a refused
-// termination it waits with the bound, capped by the close deadline, and a process that exits
+// termination it waits one second, the close deadline being later, and a process that exits
 // then has stopped on its own.
 #[test]
 fn a_pinned_process_that_exits_after_a_refused_termination_stopped_on_its_own() {
@@ -905,11 +935,22 @@ fn a_pinned_process_that_exits_after_a_refused_termination_stopped_on_its_own() 
             .stop(Instant::now() + Duration::from_secs(30))
             .unwrap()
     );
-    assert_eq!(
-        waits.bounds(),
-        [super::REFUSED_TERMINATION_EXIT_WAIT.as_millis() as u32]
-    );
+    assert_eq!(waits.bounds(), [REQUIRED_REFUSED_WAIT_MS]);
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
+}
+
+// The close ends a stalled tab host with the same rule: after a refused termination it waits
+// one second, without a close deadline, and a host that exits then is no failure.
+#[test]
+fn a_stalled_tab_host_that_exits_after_a_refused_termination_is_no_failure() {
+    let (mut host, _pin) = private_console_process();
+    let recorded = (host.id(), query_process_identity(host.id()).unwrap());
+    let pid = host.id();
+    let _refused = TerminationsRefused::new();
+    let waits = RefusedWaits::new(move || end_now(pid));
+    super::end_tab_host(Some(&recorded)).unwrap();
+    assert_eq!(waits.bounds(), [REQUIRED_REFUSED_WAIT_MS]);
+    assert_eq!(host.wait().unwrap().code(), Some(7));
 }
 
 // A console process as the close holds it: a handle opened by a PID the console listed.

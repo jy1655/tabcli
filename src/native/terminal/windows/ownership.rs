@@ -232,9 +232,12 @@ mod tests {
             })
             .unwrap();
         ended("reused PID");
-        // Held by `child`, so that its PID names no other process after it has ended.
+        // Held by `child`, so that its PID names no other process after it has ended. Created
+        // suspended, so that it starts nothing before it is ended.
+        use std::os::windows::process::CommandExt;
         let mut child = std::process::Command::new("cmd.exe")
-            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .args(["/d", "/c", "exit 0"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
             .spawn()
             .unwrap();
         let exited = NativeSessionOwner {
@@ -325,13 +328,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("session-a");
         fs::create_dir(&directory).unwrap();
-        // Held by `child`, so that its PID names no other process after it has ended.
+        // Held by `child`, so that its PID names no other process after it has exited.
         let mut child = std::process::Command::new("cmd.exe")
-            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .args(["/d", "/c", "exit 0"])
             .spawn()
             .unwrap();
         let pid = child.id();
-        child.kill().unwrap();
         child.wait().unwrap();
         Store::open_unchecked(&directory)
             .write_owner(&NativeSessionOwner { pid, ..owner() })

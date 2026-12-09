@@ -64,10 +64,21 @@ pub(super) fn terminate_or_see_exit(
     exit_code: u32,
     wait: std::time::Duration,
 ) -> std::result::Result<bool, std::io::Error> {
-    if unsafe { TerminateProcess(handle, exit_code) } != 0 {
+    // A test build can have Windows' refusal stand in for the request
+    // (`tests::refuse_terminations`), for a caller that opens its own handle.
+    #[cfg(test)]
+    let refused = super::tests::termination_refused();
+    #[cfg(not(test))]
+    let refused = false;
+    if !refused && unsafe { TerminateProcess(handle, exit_code) } != 0 {
         return Ok(true);
     }
-    let error = std::io::Error::last_os_error();
+    let error = match refused {
+        true => std::io::Error::from_raw_os_error(
+            windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32,
+        ),
+        false => std::io::Error::last_os_error(),
+    };
     let millis = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
     match wait_for_refused_exit(handle, millis) {
         true => Ok(false),
