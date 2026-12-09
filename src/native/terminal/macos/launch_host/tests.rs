@@ -2,7 +2,6 @@ use super::*;
 use crate::native::clock::FakeClock;
 use crate::native::session::CoreRecord;
 use crate::native::session::primitives::unix_ms;
-use crate::native::session::tests::FIXED_UNIX_MS;
 use crate::native::terminal::macos::{iterm2, wezterm};
 use std::{
     cell::{Cell, RefCell},
@@ -343,10 +342,10 @@ struct ScriptedBinding {
 }
 
 impl BindingObservation for ScriptedBinding {
-    fn observe(&mut self) -> Binding {
+    fn observe(&mut self, _elapsed: Duration) -> Result<Binding> {
         self.trace.push(Observe);
         // An exhausted script keeps the binding absent.
-        self.answers.pop_front().unwrap_or(Binding::Absent)
+        Ok(self.answers.pop_front().unwrap_or(Binding::Absent))
     }
 }
 
@@ -357,9 +356,9 @@ struct TracedBinding<'a> {
 }
 
 impl BindingObservation for TracedBinding<'_> {
-    fn observe(&mut self) -> Binding {
+    fn observe(&mut self, elapsed: Duration) -> Result<Binding> {
         self.trace.push(Observe);
-        self.binding.observe()
+        self.binding.observe(elapsed)
     }
 }
 
@@ -757,6 +756,15 @@ fn host_record(store: &Store) -> host::HostRecord {
 /// binding observation and record acts, until it refuses; the deadline comes from the
 /// receipt as the host computes it. Returns the host's error and the trace.
 fn refuse(store: &Store, token: &str, captures: Vec<CapturePoll>) -> (String, Vec<Event>) {
+    refuse_after(store, token, captures, || {})
+}
+
+fn refuse_after(
+    store: &Store,
+    token: &str,
+    captures: Vec<CapturePoll>,
+    after_deadline_is_set: impl FnOnce(),
+) -> (String, Vec<Event>) {
     let clock = FakeClock::new(Instant::now());
     let trace = Trace::new(&clock);
     let start = trace.origin;
@@ -766,6 +774,8 @@ fn refuse(store: &Store, token: &str, captures: Vec<CapturePoll>) -> (String, Ve
     };
     let receipt = launch::read(store).unwrap().unwrap();
     let deadline = launch::saturating_deadline(start, receipt.remaining(Duration::ZERO));
+    assert!(start < deadline);
+    after_deadline_is_set();
     let recorder = Recorder {
         store,
         token,
@@ -774,7 +784,7 @@ fn refuse(store: &Store, token: &str, captures: Vec<CapturePoll>) -> (String, Ve
         start,
     };
     let ready_trace = trace.clone();
-    let refusal = await_handoff(
+    let outcome = await_handoff(
         &mut clock,
         start,
         deadline,
@@ -796,15 +806,177 @@ fn refuse(store: &Store, token: &str, captures: Vec<CapturePoll>) -> (String, Ve
             ready_trace.push(Ready);
             recorder.ready(IDENTITY, captured, now)
         },
-    )
-    .unwrap()
-    .expect_err("the host refuses");
-    let error = recorder.refuse(refusal, clock.now());
+    );
+    let error = match outcome {
+        Ok(Err(refusal)) => recorder.refuse(refusal, clock.now()),
+        Err(error) => recorder.report_expiry(error),
+        Ok(Ok(_)) => panic!("the host must refuse"),
+    };
     (format!("{error:#}"), trace.events.take())
 }
 
 fn launch_log(store: &Store) -> String {
     fs::read_to_string(store.directory().join(launch::LOG)).unwrap()
+}
+
+#[test]
+fn admission_refusal_logs_receipt_expiry_without_publishing_a_failure() {
+    for (expired, reason) in [(true, "binding_timeout"), (false, "binding_mismatch")] {
+        let (wall, _directory, store, token) = fixed_pending_launch();
+        host::initialize(&store, &token, TerminalKind::Iterm2).unwrap();
+        if expired {
+            wall.advance(10_000);
+        } else {
+            host::admit(&store, &token, IDENTITY).unwrap();
+        }
+        let record = store.record(CoreRecord::LaunchHost);
+        let before = record.bytes().unwrap();
+        let error = admit_host(&store, &token, TerminalKind::Iterm2, IDENTITY).unwrap_err();
+        assert_eq!(error.to_string(), "iTerm2 launch host admission refused");
+        let log = launch_log(&store);
+        assert!(
+            log.ends_with(&format!(" iterm2_host_refused reason={reason}\n")),
+            "{log}"
+        );
+        assert_eq!(record.bytes().unwrap(), before);
+        assert_eq!(
+            store.status().unwrap().state,
+            crate::native::session::SessionState::Launching
+        );
+    }
+}
+
+#[test]
+fn receipt_expiry_while_capture_returns_a_result_retains_one_deadline_reason() {
+    for result in [
+        Ok(captured()),
+        Err(capture_failure(
+            host::FailureReason::CaptureTimeout,
+            None,
+            None,
+        )),
+    ] {
+        let (wall, _directory, store, token) = admitted(TerminalKind::Iterm2);
+        let (error, _) = refuse_after(&store, &token, vec![CapturePoll::Finished(result)], || {
+            wall.advance(10_000);
+        });
+        assert_eq!(error, "iTerm2 launch host refused: binding_timeout");
+        let record = host_record(&store);
+        assert_eq!(record.stage, host::Stage::EnvironmentPreparing);
+        assert_eq!(record.elapsed_ms, 0);
+        assert_eq!(
+            record.failure.unwrap().reason,
+            host::FailureReason::BindingTimeout
+        );
+        let log = launch_log(&store);
+        assert!(
+            log.ends_with(" iterm2_host_refused reason=binding_timeout\n"),
+            "{log}"
+        );
+        assert!(!log.contains("reason=capture_timeout"), "{log}");
+        assert!(launch::repair(&store).unwrap());
+        assert_eq!(
+            store.status().unwrap().error.as_deref(),
+            Some(
+                "terminal launch host failed (binding_timeout); last recorded launch stage: environment_preparing"
+            )
+        );
+    }
+}
+
+#[test]
+fn expired_receipt_preserves_capture_cleanup_failure_in_the_log() {
+    let (wall, _directory, store, token) = admitted(TerminalKind::Iterm2);
+    let (error, trace) = refuse_after(
+        &store,
+        &token,
+        vec![CapturePoll::Finished(Err(capture_failure(
+            host::FailureReason::CleanupFailed,
+            None,
+            Some(9),
+        )))],
+        || wall.advance(10_000),
+    );
+    assert_eq!(trace, [Poll(0)]);
+    assert_eq!(error, "iTerm2 launch host refused: binding_timeout");
+    assert_eq!(
+        host_record(&store).failure.unwrap(),
+        host::Failure {
+            reason: host::FailureReason::BindingTimeout,
+            exit_code: None,
+            signal: None,
+        }
+    );
+    let log = launch_log(&store);
+    assert!(
+        log.contains(" shell_environment_failed reason=cleanup_failed elapsed_ms=1500 budget_ms=9996 signal=9\n"),
+        "{log}"
+    );
+    assert!(
+        log.ends_with(" iterm2_host_refused reason=binding_timeout\n"),
+        "{log}"
+    );
+}
+
+fn assert_expiry_write_fault_keeps_deadline(fault: &str, captures: Vec<CapturePoll>) {
+    use crate::native::session::primitives::with_fault_at;
+
+    let (wall, _directory, store, token) = admitted(TerminalKind::Iterm2);
+    let (error, _) = with_fault_at(fault, || {
+        refuse_after(&store, &token, captures, || wall.advance(10_000))
+    });
+    assert!(
+        error.starts_with("iTerm2 launch host refused: binding_timeout:"),
+        "{error}"
+    );
+    assert!(error.contains(fault), "{error}");
+    assert_eq!(
+        host_record(&store).failure.unwrap().reason,
+        host::FailureReason::BindingTimeout
+    );
+    let log = launch_log(&store);
+    assert!(log.contains(fault), "{log}");
+    assert!(
+        log.ends_with(" iterm2_host_refused reason=binding_timeout\n"),
+        "{log}"
+    );
+    assert!(launch::repair(&store).unwrap());
+    assert_eq!(
+        store.status().unwrap().error.as_deref(),
+        Some(
+            "terminal launch host failed (binding_timeout); last recorded launch stage: environment_preparing"
+        )
+    );
+}
+
+#[test]
+fn binding_expiry_survives_a_temporary_record_creation_error() {
+    assert_expiry_write_fault_keeps_deadline("creating a temporary record file", vec![]);
+}
+
+#[test]
+fn binding_expiry_survives_a_renamed_record_sync_error() {
+    assert_expiry_write_fault_keeps_deadline("syncing a renamed record", vec![]);
+}
+
+#[test]
+fn capture_timeout_after_expiry_survives_a_renamed_record_sync_error() {
+    assert_expiry_write_fault_keeps_deadline(
+        "syncing a renamed record",
+        vec![CapturePoll::Finished(Err(capture_failure(
+            host::FailureReason::CaptureTimeout,
+            None,
+            None,
+        )))],
+    );
+}
+
+#[test]
+fn ready_handoff_expiry_survives_a_temporary_record_creation_error() {
+    assert_expiry_write_fault_keeps_deadline(
+        "creating a temporary record file",
+        vec![CapturePoll::Finished(Ok(captured()))],
+    );
 }
 
 #[test]
@@ -838,7 +1010,7 @@ fn capture_failure_is_recorded_while_binding_is_absent() {
     assert_eq!(record.capture_elapsed_ms, Some(1500));
     let log = launch_log(&store);
     assert!(
-        log.contains(" shell_environment_failed reason=capture_exit_nonzero elapsed_ms=1500\n"),
+        log.contains(" shell_environment_failed reason=capture_exit_nonzero elapsed_ms=1500 budget_ms=9996 exit_code=3\n"),
         "{log}"
     );
     assert!(
@@ -966,7 +1138,7 @@ fn binding_timeout_is_retained_after_receipt_expiry() {
 
 #[test]
 fn receipt_expiry_during_capture_reports_a_deadline_with_uptime_left() {
-    let (_wall, _directory, store, token) = admitted(TerminalKind::Herdr);
+    let (wall, _directory, store, token) = admitted(TerminalKind::Iterm2);
     let mut clock = FakeClock::new(Instant::now());
     let start = clock.now();
     let receipt = launch::read(&store).unwrap().unwrap();
@@ -977,25 +1149,36 @@ fn receipt_expiry_during_capture_reports_a_deadline_with_uptime_left() {
         token: &token,
         identity: IDENTITY,
         session_id: session_id(&store),
-        kind: TerminalKind::Herdr,
+        kind: TerminalKind::Iterm2,
     };
-    assert_eq!(binding.observe(), Binding::Absent);
+    assert_eq!(binding.observe(Duration::ZERO).unwrap(), Binding::Absent);
 
     // Resume the same host and Session while capture still has no answer.
-    FIXED_UNIX_MS.set(Some(WALL + 598_000));
-    let Step::Refuse(refusal) = decide(clock.now(), deadline, false, || binding.observe()) else {
-        panic!("the expired receipt must refuse handoff");
-    };
+    wall.advance(10_000);
+    let error = decide(clock.now(), deadline, false, || {
+        binding.observe(Duration::ZERO)
+    })
+    .unwrap_err();
+    assert!(error.is::<host::ReceiptExpired>(), "{error:#}");
     let recorder = Recorder {
         store: &store,
         token: &token,
-        kind: TerminalKind::Herdr,
+        kind: TerminalKind::Iterm2,
         identity: Some(IDENTITY),
         start,
     };
-    let _error = recorder.refuse(refusal, clock.now());
-    assert_eq!(host_record(&store).elapsed_ms, 0);
+    let record = host_record(&store);
+    assert_eq!(record.elapsed_ms, 0);
+    assert_eq!(
+        record.failure.unwrap().reason,
+        host::FailureReason::BindingTimeout
+    );
     assert!(launch::repair(&store).unwrap());
+    let error = recorder.report_expiry(error);
+    assert_eq!(
+        error.to_string(),
+        "iTerm2 launch host refused: binding_timeout"
+    );
     assert_eq!(
         store.status().unwrap().error.as_deref(),
         Some(
@@ -1009,7 +1192,6 @@ fn receipt_expiry_during_capture_reports_a_deadline_with_uptime_left() {
 // tests and the surface identity tests cover it.
 #[test]
 fn the_locked_binding_observation_needs_an_eligible_host_and_a_readable_handle() {
-    use launch::test_support::{Change, apply};
     let other = host::HostIdentity {
         pid: 124,
         ..IDENTITY
@@ -1019,7 +1201,6 @@ fn the_locked_binding_observation_needs_an_eligible_host_and_a_readable_handle()
         ("absent", IDENTITY, Binding::Absent),
         ("another terminal", IDENTITY, Binding::Other),
         ("damaged handle", IDENTITY, Binding::Unavailable),
-        ("expired receipt", IDENTITY, Binding::Expired),
         ("failed host", IDENTITY, Binding::Unavailable),
         ("another incarnation", other, Binding::Unavailable),
     ] {
@@ -1027,21 +1208,22 @@ fn the_locked_binding_observation_needs_an_eligible_host_and_a_readable_handle()
         match case {
             "another terminal" => bind(&store, TerminalKind::WezTerm),
             "damaged handle" => fs::write(store.record(CoreRecord::Terminal).path(), b"{").unwrap(),
-            "expired receipt" => apply(&store, &[Change::ReceiptExpired]),
-            "failed host" => host::fail(
-                &store,
-                &token,
-                Some(IDENTITY),
-                host::Failure {
-                    reason: host::FailureReason::CaptureTimeout,
-                    exit_code: None,
-                    signal: None,
-                },
-                1,
-                None,
-                None,
-            )
-            .unwrap(),
+            "failed host" => {
+                host::fail(
+                    &store,
+                    &token,
+                    Some(IDENTITY),
+                    host::Failure {
+                        reason: host::FailureReason::CaptureTimeout,
+                        exit_code: None,
+                        signal: None,
+                    },
+                    1,
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
             _ => {}
         }
         let observed = LockedBinding {
@@ -1051,7 +1233,8 @@ fn the_locked_binding_observation_needs_an_eligible_host_and_a_readable_handle()
             session_id: session_id(&store),
             kind: TerminalKind::Iterm2,
         }
-        .observe();
+        .observe(Duration::ZERO)
+        .unwrap();
         if observed != expected {
             failures.push(format!("{case}: {observed:?} != {expected:?}"));
         }
@@ -1150,7 +1333,7 @@ fn eligibility_reports_the_first_failing_fact_then_the_host_record() {
         host::admit(&store, &token, identity).unwrap();
         apply(&store, &changes);
         let expected = expect.error(&store);
-        let actual = host::eligible_incarnation(&store, &token, caller)
+        let actual = while_capture_eligible(&store, &token, caller, Duration::ZERO, || Ok(()))
             .err()
             .map(|error| format!("{error:#}"));
         if actual != expected {
@@ -1183,7 +1366,7 @@ fn eligibility_reports_the_first_failing_fact_then_the_host_record() {
             "damaged" => fs::write(store.record(CoreRecord::LaunchHost).path(), b"{").unwrap(),
             _ => unreachable!(),
         }
-        let actual = host::eligible_incarnation(&store, &token, identity)
+        let actual = while_capture_eligible(&store, &token, identity, Duration::ZERO, || Ok(()))
             .err()
             .map(|error| format!("{error:#}"));
         if actual.as_deref() != Some("launch host is no longer eligible") {

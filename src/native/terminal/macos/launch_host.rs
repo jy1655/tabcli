@@ -72,12 +72,7 @@ pub(in crate::native::terminal) fn run(
                 ));
             }
         }
-        if host::admit(&store, token, identity).is_err() {
-            // A refused duplicate must not publish failure for the admitted incarnation.
-            log_refusal(&store, kind, &" reason=binding_mismatch");
-            bail!("{name} launch host admission refused");
-        }
-        launch::log(&store, &format!("{prefix}_host_started"));
+        admit_host(&store, token, kind, identity)?;
         // The host's estimate, which the preparing record and the launch log carry. The capture
         // decides the budget it enforces when it starts, a little later, and the next record
         // carries that one.
@@ -92,7 +87,8 @@ pub(in crate::native::terminal) fn run(
                 capture_budget_ms: budget_ms,
                 ..Default::default()
             },
-        )?;
+        )
+        .map_err(|error| recorder.report_expiry(error))?;
         launch::log(
             &store,
             &format!("shell_environment_started budget_ms={budget_ms}"),
@@ -131,10 +127,17 @@ pub(in crate::native::terminal) fn run(
                 kind,
             },
             &mut |captured, now| recorder.ready(identity, captured, now),
-        )?
+        )
+        .map_err(|error| recorder.report_expiry(error))?
         .map_err(|refusal| recorder.refuse(refusal, clock.now()))?;
-        let flushed =
-            while_capture_eligible(&store, token, identity, || Ok(flush_startup_input(name)))?;
+        let flushed = while_capture_eligible(
+            &store,
+            token,
+            identity,
+            recorder.elapsed(clock.now()),
+            || Ok(flush_startup_input(name)),
+        )
+        .map_err(|error| recorder.report_expiry(error))?;
         if flushed.is_err() {
             return Err(recorder.refuse(
                 Refusal::host(host::FailureReason::InputFlushFailed),
@@ -147,40 +150,68 @@ pub(in crate::native::terminal) fn run(
             identity,
             host::Stage::LaunchShellStarting,
             progress(recorder.elapsed(clock.now()), &captured),
-        )?;
+        )
+        .map_err(|error| recorder.report_expiry(error))?;
         launch::log(&store, &format!("{prefix}_host_launch_shell"));
-        let error = while_capture_eligible(&store, token, identity, || {
-            let mut shell = crate::native::process_env::helper_command("/bin/zsh");
-            shell
-                .args(["-f", "-i", "-c", command])
-                .env_clear()
-                .envs(captured.variables);
-            for variable in crate::native::process_env::non_provider_removals() {
-                shell.env_remove(variable);
-            }
-            // All nonstandard descriptors close on successful exec, including the
-            // lifecycle lock. If exec fails, Rust still owns valid descriptors.
-            unsafe {
-                shell.pre_exec(|| {
-                    for fd in 3..libc::getdtablesize() {
-                        let flags = libc::fcntl(fd, libc::F_GETFD);
-                        if flags >= 0
-                            && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
-                        {
-                            return Err(std::io::Error::last_os_error());
+        let error = while_capture_eligible(
+            &store,
+            token,
+            identity,
+            recorder.elapsed(clock.now()),
+            || {
+                let mut shell = crate::native::process_env::helper_command("/bin/zsh");
+                shell
+                    .args(["-f", "-i", "-c", command])
+                    .env_clear()
+                    .envs(captured.variables);
+                for variable in crate::native::process_env::non_provider_removals() {
+                    shell.env_remove(variable);
+                }
+                // All nonstandard descriptors close on successful exec, including the
+                // lifecycle lock. If exec fails, Rust still owns valid descriptors.
+                unsafe {
+                    shell.pre_exec(|| {
+                        for fd in 3..libc::getdtablesize() {
+                            let flags = libc::fcntl(fd, libc::F_GETFD);
+                            if flags >= 0
+                                && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
+                            {
+                                return Err(std::io::Error::last_os_error());
+                            }
                         }
-                    }
-                    Ok(())
-                });
-            }
-            Ok(shell.exec())
-        })?;
+                        Ok(())
+                    });
+                }
+                Ok(shell.exec())
+            },
+        )
+        .map_err(|error| recorder.report_expiry(error))?;
         let _ = error; // Never log free-form child/startup errors.
         Err(recorder.refuse(
             Refusal::host(host::FailureReason::LaunchShellExecFailed),
             clock.now(),
         ))
     })
+}
+
+fn admit_host(
+    store: &Store,
+    token: &str,
+    kind: TerminalKind,
+    identity: host::HostIdentity,
+) -> Result<()> {
+    if let Err(error) = host::admit(store, token, identity) {
+        // A refused duplicate must not publish failure for the admitted incarnation.
+        let reason = if error.is::<host::ReceiptExpired>() {
+            host::FailureReason::BindingTimeout
+        } else {
+            host::FailureReason::BindingMismatch
+        };
+        log_refusal(store, kind, &format_args!(" reason={}", reason.word()));
+        bail!("{} launch host admission refused", kind.display_name());
+    }
+    launch::log(store, &format!("{}_host_started", kind.as_str()));
+    Ok(())
 }
 
 fn progress(elapsed: Duration, capture: &Captured) -> host::Progress {
@@ -234,6 +265,34 @@ impl Recorder<'_> {
         now.saturating_duration_since(self.start)
     }
 
+    fn report_expiry(&self, error: anyhow::Error) -> anyhow::Error {
+        if !error.is::<host::ReceiptExpired>() {
+            return error;
+        }
+        let refusal = self.log_refusal(host::FailureReason::BindingTimeout);
+        if error.is::<host::FailureWrite>() {
+            error.context(refusal.to_string())
+        } else {
+            refusal
+        }
+    }
+
+    fn record_failure(&self, refusal: &Refusal, now: Instant) -> Result<host::FailureReason> {
+        host::fail(
+            self.store,
+            self.token,
+            self.identity,
+            host::Failure {
+                reason: refusal.reason,
+                exit_code: refusal.exit_code,
+                signal: refusal.signal,
+            },
+            self.elapsed(now).as_millis() as u64,
+            refusal.capture_elapsed.map(|d| d.as_millis() as u64),
+            refusal.capture_budget.map(|d| d.as_millis() as u64),
+        )
+    }
+
     /// Records `refusal` as the host's failure, best effort, and returns the error the host
     /// exits with.
     fn refuse(&self, refusal: Refusal, now: Instant) -> anyhow::Error {
@@ -244,30 +303,43 @@ impl Recorder<'_> {
             capture_elapsed,
             capture_budget,
         } = refusal;
-        let elapsed = self.elapsed(now).as_millis() as u64;
-        let _ = host::fail(
-            self.store,
-            self.token,
-            self.identity,
-            host::Failure {
-                reason,
-                exit_code,
-                signal,
+        let (settlement_reason, write_error) = match self.record_failure(&refusal, now) {
+            Ok(recorded) => (recorded, None),
+            Err(error) => match error.downcast_ref::<host::FailureWrite>() {
+                Some(diagnosed) => (diagnosed.reason, Some(error)),
+                None => (reason, None),
             },
-            elapsed,
-            capture_elapsed.map(|d| d.as_millis() as u64),
-            capture_budget.map(|d| d.as_millis() as u64),
-        );
+        };
         if let Some(elapsed) = capture_elapsed {
-            launch::log(
-                self.store,
-                &format!(
-                    "shell_environment_failed reason={} elapsed_ms={}",
-                    reason.word(),
-                    elapsed.as_millis()
-                ),
+            let capture_reason = if reason == host::FailureReason::CaptureTimeout {
+                settlement_reason
+            } else {
+                reason
+            };
+            let mut message = format!(
+                "shell_environment_failed reason={} elapsed_ms={}",
+                capture_reason.word(),
+                elapsed.as_millis()
             );
+            if let Some(budget) = capture_budget {
+                message.push_str(&format!(" budget_ms={}", budget.as_millis()));
+            }
+            if let Some(code) = exit_code {
+                message.push_str(&format!(" exit_code={code}"));
+            }
+            if let Some(signal) = signal {
+                message.push_str(&format!(" signal={signal}"));
+            }
+            launch::log(self.store, &message);
         }
+        let refusal = self.log_refusal(settlement_reason);
+        match write_error {
+            Some(error) => error.context(refusal.to_string()),
+            None => refusal,
+        }
+    }
+
+    fn log_refusal(&self, reason: host::FailureReason) -> anyhow::Error {
         log_refusal(
             self.store,
             self.kind,
@@ -280,8 +352,10 @@ impl Recorder<'_> {
         )
     }
 
-    /// Records the prepared environment, with the budget the capture enforced: the next stage,
-    /// then the launch log line. A failed record write ends the host without a failure record.
+    /// Records the prepared environment and its enforced budget before logging readiness.
+    /// The stage writer records receipt expiry and handles any retry under the lifecycle lock.
+    /// The handoff caller reports the refusal. Other stage-write errors end the host without a
+    /// failure record.
     fn ready(&self, identity: host::HostIdentity, captured: &Captured, now: Instant) -> Result<()> {
         host::advance(
             self.store,
@@ -338,15 +412,13 @@ enum Binding {
     Host,
     /// The bound surface names another surface.
     Other,
-    /// The pending launch reached its receipt's wall-clock deadline.
-    Expired,
     /// This incarnation may no longer act for the launch, or the binding cannot be read.
     Unavailable,
 }
 
 /// The surface observation port.
 trait BindingObservation {
-    fn observe(&mut self) -> Binding;
+    fn observe(&mut self, elapsed: Duration) -> Result<Binding>;
 }
 
 /// Production: under the lifecycle lock, whether this incarnation may still act, then the
@@ -360,22 +432,23 @@ struct LockedBinding<'a> {
 }
 
 impl BindingObservation for LockedBinding<'_> {
-    fn observe(&mut self) -> Binding {
-        let binding = while_capture_eligible(self.store, self.token, self.identity, || {
-            Ok(launch::pending::bound_surface(
-                self.store,
-                self.session_id,
-                || "invalid host surface binding",
-            )?
-            .map(|surface| matches_surface(&surface, self.kind)))
-        });
-        match binding {
+    fn observe(&mut self, elapsed: Duration) -> Result<Binding> {
+        let binding =
+            while_capture_eligible(self.store, self.token, self.identity, elapsed, || {
+                Ok(launch::pending::bound_surface(
+                    self.store,
+                    self.session_id,
+                    || "invalid host surface binding",
+                )?
+                .map(|surface| matches_surface(&surface, self.kind)))
+            });
+        Ok(match binding {
             Ok(None) => Binding::Absent,
             Ok(Some(true)) => Binding::Host,
             Ok(Some(false)) => Binding::Other,
-            Err(error) if error.is::<host::ReceiptExpired>() => Binding::Expired,
+            Err(error) if error.is::<host::ReceiptExpired>() => return Err(error),
             Err(_) => Binding::Unavailable,
-        }
+        })
     }
 }
 
@@ -391,28 +464,32 @@ enum Step {
 /// which is observed only before the deadline. A present binding that does not name this
 /// host is final, absence is still waiting, and the handoff needs both the binding and the
 /// environment.
-fn decide(now: Instant, deadline: Instant, ready: bool, binding: impl FnOnce() -> Binding) -> Step {
+fn decide(
+    now: Instant,
+    deadline: Instant,
+    ready: bool,
+    binding: impl FnOnce() -> Result<Binding>,
+) -> Result<Step> {
     if now >= deadline {
-        return Step::Refuse(Refusal::host(host::FailureReason::BindingTimeout));
+        return Ok(Step::Refuse(Refusal::host(
+            host::FailureReason::BindingTimeout,
+        )));
     }
-    match binding() {
-        // Only macOS runs this capture host. Its uptime deadline can still be ahead
-        // when the locked check finds the wall-clock receipt expired after sleep.
-        Binding::Expired => Step::Refuse(Refusal::host(host::FailureReason::BindingTimeout)),
+    Ok(match binding()? {
         Binding::Other | Binding::Unavailable => {
             Step::Refuse(Refusal::host(host::FailureReason::BindingMismatch))
         }
         Binding::Host if ready => Step::HandOff,
         Binding::Host | Binding::Absent => Step::Continue,
-    }
+    })
 }
 
 /// The host's wait from the capture's start to the handoff. Every 10 ms it polls the capture
 /// until it answers, then decides on the time and the binding: the capture keeps running
 /// while the binding is observed, and a capture failure, the deadline or a binding that does
 /// not name this host refuses at once, without waiting for the capture. `ready` records the
-/// prepared environment as soon as the capture returns it; its error ends the wait without
-/// a refusal.
+/// prepared environment as soon as the capture returns it. Errors from that write or the
+/// binding observer are returned to the caller.
 fn await_handoff(
     clock: &mut dyn Clock,
     start: Instant,
@@ -450,9 +527,10 @@ fn await_handoff(
                 }
             }
         }
-        match decide(clock.now(), deadline, captured.is_some(), || {
-            binding.observe()
-        }) {
+        let now = clock.now();
+        match decide(now, deadline, captured.is_some(), || {
+            binding.observe(now.saturating_duration_since(start))
+        })? {
             Step::Continue => clock.sleep(POLL),
             Step::Refuse(refusal) => return Ok(Err(refusal)),
             Step::HandOff => {

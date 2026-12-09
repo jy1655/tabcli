@@ -18,6 +18,15 @@
   the same locked decision; a confirmed spawn or ended status wins. Missing records are not
   evidence that a host never started. Sessions without the record keep the exact legacy
   deadline text.
+- The capture host diagnoses observed receipt expiry as `binding_timeout`. At admission
+  the reason goes only to the launch log. During handoff a matching admitted incarnation
+  records expiry under the lock that checks the receipt. That lock also covers the reread
+  and single retry of a failed expiry write when the failure record is still absent.
+  An expired receipt takes precedence
+  over a failure from shell capture when settling the launch. The launch log retains a non-timeout
+  capture failure's reason, elapsed time, and any available budget, exit status or signal.
+  When writing a diagnosed host failure returns an error, the host retains the diagnosed
+  reason and attempts to log the write error.
 - Terminal.app and Warp type the launch into the terminal's own shell, and Ghostty starts a
   clean shell with the launcher's `PATH`; this boundary does not change them.
 
