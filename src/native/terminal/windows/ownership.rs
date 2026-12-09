@@ -65,9 +65,7 @@ pub(in crate::native) fn owner_at_close(directory: &Path) -> OwnerAtClose {
         ProcessObservation::Live(Attested::PidOnly) => unverified(format!(
             "The recorded owner PID {pid} is live, but its process identity was not recorded"
         )),
-        ProcessObservation::Live(_) if session::owner::record_conflicts(&owner) => {
-            unverified("The recorded owner has conflicting platform identities".into())
-        }
+        // Attestation answers Unknown for a record with another platform's identity.
         ProcessObservation::Live(_) => {
             let Some(identity) = owner.windows_process_identity else {
                 return unverified("The recorded owner has no Windows process identity".into());
@@ -248,7 +246,7 @@ mod tests {
                     terminal_tty: Some("/dev/ttys001".into()),
                     ..bound.clone()
                 },
-                "The recorded owner has conflicting platform identities".to_owned(),
+                "owner record contains fields for another platform".to_owned(),
             ),
         ] {
             store.write_owner(&record).unwrap();
