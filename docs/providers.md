@@ -119,7 +119,11 @@ hint-like draft line (such as `enter confirm · esc skip` quoted in a prompt) or
 action word on its own draft line (such as `quit`, `back` or `confirm`) is refused
 as unresolved UI: rephrase the line or press Enter yourself after checking the surface.
 TAB then requests one guarded Return: the helper compares the entire accepted screen and
-writes no Return if it changed. Injected text and Return helpers also check the addressed claim,
+writes no Return if it changed. TAB requests it no sooner than one second after it first read
+the complete draft, because Codex 0.175.0 takes a Return read within 120 ms of the last pasted
+character as a new line even after it has drawn the paste. After a changed screen TAB reads
+the screen again and guards the next complete draft, for at most ten seconds after that first
+read. Injected text and Return helpers also check the addressed claim,
 session status and original expiry under the lifecycle lock immediately at dispatch. This assumes no
 concurrent human input; screen comparison is not atomic with a TUI transition. A clipped or
 wrapped marker with no recognized footer remains unconfirmed.

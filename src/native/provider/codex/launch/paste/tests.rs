@@ -176,6 +176,15 @@ struct Fake {
     root: tempfile::TempDir,
     token: String,
     ended: bool,
+    // What the guard helper's own read sees at each submission; once empty, TAB's last read.
+    guard_sees: std::collections::VecDeque<String>,
+    // Codex 0.175.0 model: a Return written within this long of the first read that showed
+    // the marker is taken as an LF, Codex then shows `absorbed` and no turn is bound.
+    paste_window: Option<Duration>,
+    absorbed: String,
+    marker_seen: Option<Instant>,
+    returns: Vec<Instant>,
+    absorbed_returns: usize,
 }
 impl Fake {
     fn new() -> (Self, turn::Claim, String) {
@@ -207,6 +216,12 @@ impl Fake {
                 root,
                 token,
                 ended: false,
+                guard_sees: Default::default(),
+                paste_window: None,
+                absorbed: String::new(),
+                marker_seen: None,
+                returns: vec![],
+                absorbed_returns: 0,
             },
             claim,
             prompt,
@@ -259,6 +274,13 @@ impl Input for Fake {
             .screens
             .pop_front()
             .unwrap_or_else(|| self.fallback.clone());
+        if self.marker_seen.is_none()
+            && self
+                .last_screen
+                .contains(&format!("<!-- agent-bridge-codex-turn:{} -->", self.token))
+        {
+            self.marker_seen = Some(self.now);
+        }
         Ok(self.last_screen.clone())
     }
     fn text(&mut self, text: &str) -> std::result::Result<usize, Failure> {
@@ -290,7 +312,23 @@ impl Input for Fake {
             bail!("submit helper could not start");
         }
         assert_eq!(screen, self.last_screen);
-        Ok(!self.changed)
+        let seen = self
+            .guard_sees
+            .pop_front()
+            .unwrap_or_else(|| self.last_screen.clone());
+        if self.changed || seen != screen {
+            return Ok(false);
+        }
+        self.returns.push(self.now);
+        if let (Some(window), Some(shown)) = (self.paste_window, self.marker_seen)
+            && self.now <= shown + window
+        {
+            self.absorbed_returns += 1;
+            self.bound = false;
+            self.screens.clear();
+            self.fallback = self.absorbed.clone();
+        }
+        Ok(true)
     }
     fn bound(&mut self) -> Result<bool> {
         self.calls.push("binding");
@@ -1320,4 +1358,230 @@ fn addressed_span_keeps_footer_shaped_content_and_exposes_menu_suffixes() {
         ),
         "populated"
     );
+}
+
+// The #484 screens (codex-cli 0.175.0, 120 columns) with the caller's prompt, the workspace
+// and the claim replaced by neutral content; every other row is as Codex drew it. Each shows
+// a draft after a Return that Codex took as an LF: two blank rows between the marker and the
+// status line where Codex draws one padding row under a draft, and the warning notice alone
+// on the row below the status line. Two of the four saved screens are identical in this form.
+const UNSENT: [&str; 3] = [
+    include_str!("fixtures/codex-0.175.0/unsent-1.txt"),
+    include_str!("fixtures/codex-0.175.0/unsent-2.txt"),
+    include_str!("fixtures/codex-0.175.0/unsent-3.txt"),
+];
+const UNSENT_WORKSPACE: &str = r"C:\work\project";
+const NOTICE: &str = "⚠ 1 warning · f2 to view";
+fn console_row(text: &str) -> String {
+    format!("{text:<120}")
+}
+fn replace_row(screen: &str, from: &str, to: &str) -> String {
+    screen
+        .split('\n')
+        .map(|row| {
+            if row.trim() == from {
+                console_row(to)
+            } else {
+                row.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+struct Unsent {
+    // As saved: after the Return was taken as an LF.
+    absorbed: String,
+    // The same draft before that Return: one blank row fewer after the marker.
+    before: String,
+}
+fn unsent(json: &str, token: &str) -> Unsent {
+    let marker = format!("<!-- agent-bridge-codex-turn:{token} -->");
+    let rows: Vec<_> = capture(json)
+        .split('\n')
+        .map(|row| {
+            if row.contains("turn:CLAIM") {
+                console_row(&row.trim_end().replace("CLAIM", token))
+            } else {
+                row.to_owned()
+            }
+        })
+        .collect();
+    let at = rows.iter().position(|row| row.trim() == marker).unwrap();
+    assert!(rows[at + 1].trim().is_empty() && rows[at + 2].trim().is_empty());
+    assert!(rows[at + 3].trim().ends_with(UNSENT_WORKSPACE));
+    assert_eq!(rows[at + 4].trim(), NOTICE);
+    let mut before = rows.clone();
+    before.remove(at + 1);
+    before.insert(0, console_row(""));
+    Unsent {
+        absorbed: rows.join("\n"),
+        before: before.join("\n"),
+    }
+}
+fn run_unsent(io: &mut Fake, prompt: &str) -> TerminalSendResult {
+    let token = io.token.clone();
+    let deadline = io.now + Duration::from_secs(21);
+    super::run(io, prompt, &token, deadline, Path::new(UNSENT_WORKSPACE))
+}
+
+#[test]
+fn saved_unsent_drafts_are_complete_with_the_notice_alone_below_the_status_line() {
+    let workspace = Path::new(UNSENT_WORKSPACE);
+    assert!(footer(NOTICE, workspace));
+    for json in UNSENT {
+        let (io, claim, _) = Fake::new();
+        let marker = format!("<!-- agent-bridge-codex-turn:{} -->", io.token);
+        let screens = unsent(json, &io.token);
+        for screen in [
+            &screens.absorbed,
+            &screens.before,
+            &replace_row(&screens.before, NOTICE, ""),
+        ] {
+            let segments = super::composer_segments(screen, &marker, workspace).unwrap();
+            assert_eq!(segments.last(), Some(&Segment::Inline(marker.clone())));
+            assert!(!format!("{segments:?}").contains("warning"));
+            assert_eq!(
+                super::classification(Ok(screen.clone()), &marker, workspace),
+                "populated"
+            );
+        }
+        claim.retain();
+    }
+}
+
+#[test]
+fn guarded_return_waits_out_codex_paste_newline_window() {
+    for json in UNSENT {
+        let (mut io, claim, prompt) = Fake::new();
+        let screens = unsent(json, &io.token);
+        io.screens = [screens.before.clone()].into();
+        io.fallback = screens.before.clone();
+        // Codex 0.175.0 draws the paste at its 60 ms idle flush at the earliest and takes
+        // Enter as an LF until 120 ms after the last character: 60 ms after the first read
+        // that can show the marker. A Return in that time leaves the saved screen.
+        io.paste_window = Some(Duration::from_millis(60));
+        io.absorbed = screens.absorbed.clone();
+        let result = run_unsent(&mut io, &prompt);
+        assert!(result.is_ok(), "{}", result.as_ref().unwrap_err().error());
+        assert_eq!(io.absorbed_returns, 0);
+        assert_eq!(io.returns.len(), 1);
+        assert!(io.returns[0] - io.marker_seen.unwrap() >= SUBMIT_SETTLE);
+        settle(claim, result);
+    }
+}
+
+#[test]
+fn notice_drawn_before_the_guarded_return_is_read_again_and_submitted() {
+    for json in UNSENT {
+        let (mut io, claim, prompt) = Fake::new();
+        let screens = unsent(json, &io.token);
+        io.screens = [replace_row(&screens.before, NOTICE, "")].into();
+        io.fallback = screens.before.clone();
+        io.guard_sees = [screens.before.clone()].into();
+        let result = run_unsent(&mut io, &prompt);
+        assert!(result.is_ok(), "{}", result.as_ref().unwrap_err().error());
+        assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 2);
+        assert_eq!(io.returns.len(), 1);
+        assert_eq!(io.last_screen, screens.before);
+        settle(claim, result);
+    }
+}
+
+#[test]
+fn notice_at_the_end_of_the_hint_line_is_a_footer_of_empty_and_draft_composers() {
+    let workspace = Path::new(UNSENT_WORKSPACE);
+    let hint = format!("{:<95}{NOTICE} ", "  ← for agents · ? for shortcuts");
+    assert!(footer(&hint, workspace));
+    let delivered = [
+        "  >_ OpenAI Codex (v0.175.0)".to_owned(),
+        String::new(),
+        "› Ask Codex to do anything".into(),
+        String::new(),
+        format!("  GPT-6.2-Astra high · {UNSENT_WORKSPACE}"),
+        hint.clone(),
+    ]
+    .map(|row| console_row(&row))
+    .join("\n");
+    assert!(super::super::composer_is_ready(&delivered));
+    assert_eq!(
+        super::classification(Ok(delivered), "", workspace),
+        "positively empty"
+    );
+    for json in UNSENT {
+        let (mut io, claim, prompt) = Fake::new();
+        let screen = replace_row(&unsent(json, &io.token).before, NOTICE, &hint);
+        io.screens = [screen.clone()].into();
+        io.fallback = screen;
+        let result = run_unsent(&mut io, &prompt);
+        assert!(result.is_ok());
+        assert_eq!(io.returns.len(), 1);
+        settle(claim, result);
+    }
+}
+
+#[test]
+fn ui_drawn_before_the_guarded_return_still_withholds_it() {
+    let workspace = Path::new(UNSENT_WORKSPACE);
+    let real_picker: String = serde_json::from_str(include_str!("picker-screen.json")).unwrap();
+    for json in UNSENT {
+        let token = Fake::new().0.token;
+        let before = unsent(json, &token).before;
+        let marker = format!("<!-- agent-bridge-codex-turn:{token} -->");
+        for (near_miss, class) in [
+            (format!("{before}\n{real_picker}"), "blocked"),
+            (format!("{before}\n{PICKER}"), "blocked"),
+            (
+                replace_row(&before, NOTICE, "⚠ 1 warning · enter confirm · esc skip"),
+                "ambiguous (unresolved overlay)",
+            ),
+            (
+                replace_row(&before, NOTICE, "enter continue · esc quit"),
+                "ambiguous (unresolved overlay)",
+            ),
+            (
+                format!("{before}\n› 1. Review hooks"),
+                "ambiguous (unresolved overlay)",
+            ),
+            (
+                format!("{before}\n  2. Quit"),
+                "ambiguous (unresolved overlay)",
+            ),
+            (
+                format!("{before}\n› unknown"),
+                "ambiguous (unresolved overlay)",
+            ),
+        ] {
+            assert_eq!(
+                super::classification(Ok(near_miss.clone()), &marker, workspace),
+                class
+            );
+            let (mut io, claim, prompt) = Fake::new();
+            let before = unsent(json, &io.token).before;
+            let near_miss = near_miss.replace(&token, &io.token);
+            io.screens = [before].into();
+            io.fallback = near_miss.clone();
+            io.guard_sees = [near_miss].into();
+            let error = run_unsent(&mut io, &prompt).unwrap_err();
+            assert!(error.delivery_may_have_occurred());
+            assert!(io.returns.is_empty(), "{class}");
+            assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
+            settle(claim, Err(error));
+        }
+    }
+}
+
+#[test]
+fn guards_that_keep_finding_a_changed_screen_end_within_the_submit_window() {
+    let (mut io, claim, prompt) = Fake::new();
+    let before = unsent(UNSENT[0], &io.token).before;
+    io.screens = [before.clone()].into();
+    io.fallback = before;
+    io.changed = true;
+    let error = run_unsent(&mut io, &prompt).unwrap_err();
+    assert!(error.delivery_may_have_occurred());
+    assert!(error.error().to_string().contains("within 10 s"));
+    assert!(io.returns.is_empty());
+    assert!(io.calls.iter().filter(|c| **c == "submit").count() > 1);
+    assert!(io.now - io.marker_seen.unwrap() <= SUBMIT_WINDOW + POLL);
+    settle(claim, Err(error));
 }
