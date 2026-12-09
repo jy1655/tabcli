@@ -2493,11 +2493,25 @@ fn windows_creation_names_the_caller_its_process_ancestry_verifies() {
     let Parent::Process(ancestor) = super::pipe::parent_of(std::process::id()).unwrap() else {
         panic!("the test process has no parent that Windows shows");
     };
-    let mut outsider = std::process::Command::new("cmd.exe")
-        .args(["/C", "ping -n 10 127.0.0.1 >NUL"])
-        .spawn()
-        .unwrap();
-    for (program, verified) in [(ancestor, true), (outsider.id(), false)] {
+    // A live process outside this process's ancestry: `cmd.exe` waiting on its piped input,
+    // which starts nothing else and ends with the guard, also when an assertion fails.
+    struct Outsider(std::process::Child);
+    impl Drop for Outsider {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut outsider = Outsider(
+        std::process::Command::new("cmd.exe")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    for (program, verified) in [(ancestor, true), (outsider.0.id(), false)] {
         let core = FakeCore::new();
         core.0.borrow_mut().caller = Some("t3".into());
         core.0.borrow_mut().terminals.insert(
@@ -2518,8 +2532,8 @@ fn windows_creation_names_the_caller_its_process_ancestry_verifies() {
         }
         assert_eq!(run["no_notify"], true);
     }
-    outsider.kill().unwrap();
-    outsider.wait().unwrap();
+    let running = outsider.0.try_wait().unwrap().is_none();
+    assert!(running, "the outsider ended before the assertions finished");
 }
 
 // The PowerShell attach line, run by PowerShell 7 with a stand-in `hc`: hc sees the recorded

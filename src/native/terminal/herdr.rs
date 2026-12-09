@@ -973,7 +973,8 @@ fn caller_on(core: &dyn Core, linked: &mut Linked<'_>, deadline: Instant) -> Res
     // This process and up to MAX_ANCESTRY parent links above it are compared, the last one
     // obtained included. Only a chain that ends at a root (no parent, or init) proves the
     // command is outside the program; reaching the bound or a parent that could not be
-    // established proves nothing. All three refuse.
+    // established proves nothing. None of the three verifies the caller: the automatic choice
+    // refuses, and creation names no parent.
     let unverified = |why: String| {
         Caller::Unverified(format!(
             "HC_TERMINAL_ID names Herdr terminal {address}, but TAB could not verify that this command runs inside its program: {why}"
