@@ -119,29 +119,154 @@ fn r1_c6_reused_projects_mismatch_without_inspection_error() {
     );
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_refuses_a_linux_owner_birth_as_pid_only_evidence() {
-    let owner: NativeSessionOwner = serde_json::from_value(serde_json::json!({
-        "pid": 4242,
-        "linux_birth": {
-            "boot_id": "01234567-89ab-cdef-0123-456789abcdef",
-            "starttime_ticks": 7
+fn owner_attestation_and_close_agree_on_foreign_platform_fields() {
+    use serde_json::json;
+
+    let linux = cfg!(target_os = "linux");
+    let macos = cfg!(target_os = "macos");
+    let windows = cfg!(windows);
+    let linux_birth = json!({
+        "boot_id": "01234567-89ab-cdef-0123-456789abcdef", "starttime_ticks": 7
+    });
+    let windows_identity = json!({"creation_time": 7, "executable_path": "provider.exe"});
+    let rows = [
+        ("PID alone", json!({}), false, false),
+        (
+            "Linux shell",
+            json!({"terminal_shell": {
+                "pid": 42, "process_group": 42, "terminal_tty_device": 9, "linux_birth": linux_birth
+            }}),
+            !linux,
+            false,
+        ),
+        (
+            "macOS shell",
+            json!({"terminal_shell": {
+                "pid": 42, "process_group": 42, "terminal_tty_device": 9,
+                "process_start_seconds": 10, "process_start_microseconds": 20
+            }}),
+            !macos,
+            false,
+        ),
+        (
+            "Terminal.app incarnation",
+            json!({"terminal_app": {"pid": 41, "start_seconds": 10, "start_microseconds": 20}}),
+            !macos,
+            false,
+        ),
+        ("Linux", json!({"linux_birth": linux_birth}), !linux, true),
+        (
+            "macOS",
+            json!({"process_start_seconds": 10, "process_start_microseconds": 20}),
+            !macos,
+            true,
+        ),
+        (
+            "Windows",
+            json!({"windows_process_identity": windows_identity}),
+            !windows,
+            true,
+        ),
+        (
+            "Linux and macOS",
+            json!({"linux_birth": linux_birth, "process_start_seconds": 10}),
+            true,
+            false,
+        ),
+        (
+            "Linux and Windows",
+            json!({"linux_birth": linux_birth, "windows_process_identity": windows_identity}),
+            true,
+            false,
+        ),
+        (
+            "macOS and Windows",
+            json!({"process_start_microseconds": 20, "windows_process_identity": windows_identity}),
+            true,
+            false,
+        ),
+        (
+            "partial macOS birth",
+            json!({"process_start_seconds": 10}),
+            !macos,
+            false,
+        ),
+        (
+            "TTY only",
+            json!({"terminal_tty": "/dev/tty"}),
+            !(linux || macos),
+            false,
+        ),
+        (
+            "TTY device only",
+            json!({"terminal_tty_device": 9}),
+            !(linux || macos),
+            false,
+        ),
+        (
+            "process group only",
+            json!({"process_group": 42}),
+            !(linux || macos),
+            false,
+        ),
+        (
+            "foreground group only",
+            json!({"terminal_process_group": 42}),
+            !(linux || macos),
+            false,
+        ),
+    ];
+
+    for (name, fields, foreign, has_birth) in rows {
+        for alive in [false, true] {
+            let mut wire = fields.clone();
+            wire["pid"] = 4242.into();
+            let owner = decode(wire.to_string().as_bytes(), "session-test")
+                .unwrap()
+                .owner;
+            let attestation = attest_owner_with(
+                &owner,
+                OwnerObservers {
+                    pid_alive: &|_| {
+                        assert!(!foreign, "{name}: foreign owner must not query a local PID");
+                        alive
+                    },
+                    #[cfg(target_os = "linux")]
+                    birth: &|_| {
+                        assert!(!foreign && has_birth, "{name}");
+                        Ok(alive.then(|| ProcessBirth::Linux(owner.linux_birth.unwrap())))
+                    },
+                    #[cfg(target_os = "macos")]
+                    birth: &|_| {
+                        assert!(!foreign && has_birth, "{name}");
+                        Ok(alive.then_some((10, 20)))
+                    },
+                    #[cfg(windows)]
+                    identity: &|_| {
+                        assert!(!foreign && has_birth, "{name}");
+                        Ok(alive.then(|| owner.windows_process_identity.clone().unwrap()))
+                    },
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    control: &|_| panic!("{name}: no live control identity to compare"),
+                },
+            );
+            if foreign {
+                assert!(
+                    matches!(attestation.process, ProcessObservation::Unknown(_)),
+                    "{name}: {attestation:?}"
+                );
+                assert_eq!(attestation.pid_alive, None, "{name}");
+            } else {
+                let expected = match (alive, has_birth) {
+                    (false, _) => ProcessObservation::Gone(Gone::Exited),
+                    (true, true) => ProcessObservation::Live(Attested::Incarnation),
+                    (true, false) => ProcessObservation::Live(Attested::PidOnly),
+                };
+                assert_eq!(attestation.process, expected, "{name}");
+            }
+            assert_eq!(record_conflicts(&owner), foreign, "{name}");
         }
-    }))
-    .unwrap();
-    for alive in [false, true] {
-        let a = attest_owner_with(
-            &owner,
-            OwnerObservers {
-                pid_alive: &|_| alive,
-                identity: &|_| panic!("a foreign birth must not be compared"),
-            },
-        );
-        assert_eq!(
-            a.process,
-            ProcessObservation::Unknown("foreign Linux owner birth on Windows".into())
-        );
     }
 }
 
@@ -544,11 +669,15 @@ fn independent_review_control_birth_reuse_must_end_running_wait() {
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn correction_a1_recorded_identity_absence_allows_prune_and_repair() {
+    #[cfg(windows)]
     let root = tempfile::tempdir().unwrap();
     let owner = NativeSessionOwner {
         pid: 4242,
+        #[cfg(target_os = "macos")]
         process_start_seconds: Some(10),
+        #[cfg(target_os = "macos")]
         process_start_microseconds: Some(20),
+        #[cfg(windows)]
         windows_process_identity: Some(crate::native::terminal::WindowsProcessIdentity {
             creation_time: 123,
             executable_path: root.path().join("provider.exe").display().to_string(),

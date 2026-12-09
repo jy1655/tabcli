@@ -193,15 +193,13 @@ pub(in crate::native) struct OwnerObservers<'a> {
         &'a dyn Fn(u32) -> Result<Option<crate::native::terminal::WindowsProcessIdentity>>,
 }
 
-/// Whether the decoded record carries another platform's fields anywhere in it, nested ones
-/// included, beside this platform's own or instead of them. Such a record contradicts itself,
-/// whatever this platform's attestation answers about the fields it reads. Three types are
+/// Whether the decoded record carries another platform's identity fields, nested ones included.
+/// Attestation and close authority use the same rule. Three types are
 /// destructured below without `..`: `NativeSessionOwner`, `TerminalShellIdentity` and
 /// `MacTerminalAppIdentity`, so a field added to any of them must be placed here before the
 /// crate builds again. `LinuxBirth` and `WindowsProcessIdentity` are checked by presence only
 /// (each belongs to one platform whatever it holds); a field added to either needs no change
 /// here, and the compiler does not ask for one.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(in crate::native) fn record_conflicts(owner: &NativeSessionOwner) -> bool {
     use crate::native::terminal::ownership::{MacTerminalAppIdentity, TerminalShellIdentity};
     let NativeSessionOwner {
@@ -253,41 +251,18 @@ pub(in crate::native) fn record_conflicts(owner: &NativeSessionOwner) -> bool {
         || terminal_process_group.is_some()
         || terminal_shell.is_some();
     let windows = windows_process_identity.is_some();
-    #[cfg(target_os = "macos")]
-    let foreign = linux || windows;
-    #[cfg(target_os = "linux")]
-    let foreign = macos || windows;
-    #[cfg(windows)]
-    let foreign = macos || linux || posix;
-    let _ = (macos, linux, posix, windows);
-    foreign
+    match std::env::consts::OS {
+        "macos" => linux || windows,
+        "linux" => macos || windows,
+        // Windows has no controlling TTY or foreground process group.
+        "windows" => macos || linux || posix,
+        // Other targets have no native owner identity observer.
+        _ => macos || linux || posix || windows,
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(in crate::native) use crate::native::terminal::ownership::ProcessBirth;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn recorded_birth(owner: &NativeSessionOwner) -> std::result::Result<Option<ProcessBirth>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        if owner.process_start_seconds.is_some()
-            || owner.process_start_microseconds.is_some()
-            || owner.windows_process_identity.is_some()
-        {
-            return Err("foreign or mixed platform owner birth on Linux".into());
-        }
-        Ok(owner.linux_birth.map(ProcessBirth::Linux))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if owner.linux_birth.is_some() {
-            return Err("foreign Linux owner birth on macOS".into());
-        }
-        Ok(owner
-            .process_start_seconds
-            .zip(owner.process_start_microseconds)
-            .map(|(s, us)| ProcessBirth::Macos(s, us)))
-    }
-}
 #[cfg(target_os = "linux")]
 fn process_birth(pid: u32) -> Result<Option<ProcessBirth>> {
     crate::native::terminal::linux::process::process_birth(pid)
@@ -323,34 +298,39 @@ pub(in crate::native) fn attest_owner_with(
     owner: &NativeSessionOwner,
     observers: OwnerObservers<'_>,
 ) -> OwnerAttestation {
+    if record_conflicts(owner) {
+        return OwnerAttestation {
+            process: ProcessObservation::Unknown(
+                "owner record contains fields for another platform".into(),
+            ),
+            control: ControlAttestation::NotRecorded,
+            pid_alive: None,
+        };
+    }
     // One actual PID observation, including for projection of failed identity inspection.
     let pid_alive = (observers.pid_alive)(owner.pid);
+    #[cfg(target_os = "linux")]
+    let recorded_birth = owner.linux_birth.map(ProcessBirth::Linux);
+    #[cfg(target_os = "macos")]
+    let recorded_birth = owner
+        .process_start_seconds
+        .zip(owner.process_start_microseconds)
+        .map(|(s, us)| ProcessBirth::Macos(s, us));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let recorded_birth = recorded_birth(owner);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let process = match recorded_birth {
-        Err(ref error) => ProcessObservation::Unknown(error.clone()),
-        Ok(recorded_birth) => classify(
-            owner.pid,
-            recorded_birth.as_ref(),
-            || pid_alive,
-            || {
-                #[cfg(target_os = "macos")]
-                return (observers.birth)(owner.pid)
-                    .map(|b| b.map(|(s, us)| ProcessBirth::Macos(s, us)));
-                #[cfg(target_os = "linux")]
-                return (observers.birth)(owner.pid);
-            },
-        ),
-    };
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let recorded_birth = recorded_birth.ok().flatten();
-    // A Linux birth names an incarnation this platform cannot observe; it is never
-    // compared as PID-only evidence.
+    let process = classify(
+        owner.pid,
+        recorded_birth.as_ref(),
+        || pid_alive,
+        || {
+            #[cfg(target_os = "macos")]
+            return (observers.birth)(owner.pid)
+                .map(|b| b.map(|(s, us)| ProcessBirth::Macos(s, us)));
+            #[cfg(target_os = "linux")]
+            return (observers.birth)(owner.pid);
+        },
+    );
     #[cfg(windows)]
-    let process = if owner.linux_birth.is_some() {
-        ProcessObservation::Unknown("foreign Linux owner birth on Windows".into())
-    } else {
+    let process = {
         use crate::native::terminal::WindowsIncarnation;
         classify(
             owner.pid,

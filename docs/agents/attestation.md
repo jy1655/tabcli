@@ -16,6 +16,9 @@
   before its control fields are compared; a later snapshot with another birth is reuse (#190).
 - For a native session Repair treats Gone from exit or reuse the same, whatever the owner record's binding.
   All consumers use a copy's records without consulting local processes or probing a local surface.
+- Regardless of session binding, attestation returns Unknown before any local PID lookup when
+  a decoded owner record carries another platform's identity fields, including nested fields.
+  On Windows, a controlling TTY and process groups count as foreign fields.
 - For a Herdr close, only a session-bound, platform-consistent
   owner record with an attested live incarnation selects the close with a live owner (see [Herdr close](herdr.md#close-by-creation-record)).
 - Ordinary explicit close of a macOS application surface without a verified owner requires
