@@ -154,7 +154,8 @@
 - Codex groups plain input at 8 ms intervals, flushes on Windows after 60 ms, and collapses
   individual pastes over 1000 Unicode scalars. Active-burst Enter and Shift+Enter insert LF.
   Codex 0.163.0 ends the 120 ms Enter-as-LF window when it applies a complete paste; Codex
-  0.175.0 keeps it after the idle flush has drawn the paste (rust-v0.175.0
+  0.175.0, when its paste-burst detection is active, keeps it after the idle flush has drawn
+  the paste (rust-v0.175.0
   `chat_composer/paste_input.rs` `handle_paste_burst_flush`, read, not run), so a Return it
   reads within 120 ms of the last pasted character is not taken as a submit: the main
   composer inserts an LF, and the startup composer holds it and drops it unless more text
@@ -189,10 +190,12 @@
   check and each write; screen reads and drain waits remain outside that lock.
   Submit one guarded Return against the exact accepted full screen; a changed screen gets
   none and ends the delivery uncertain. After the first complete read returned, wait one
-  second (`SUBMIT_SETTLE`), then read the screen again and accept it by the same parse,
-  completeness check and UI veto; that fresh screen is the one guarded. Codex read the last
-  pasted character before it drew the first complete draft, so the Return is outside the
-  120 ms window. A diagnostic that describes a parsed screen names its class (for a draft
+  second (`SUBMIT_SETTLE`), then observe the screen again as before, until a complete draft
+  or the request deadline (a hook-review picker or trust dialog ends it at once), and guard
+  the screen that observation accepts. When the draft was accepted by its exact marker,
+  Codex read the last pasted character before it drew that marker, so the Return is outside
+  the 120 ms window; a draft accepted by its placeholder count rests on the count heuristic.
+  A diagnostic that describes a parsed screen names its class (for a draft
   that parsed while TAB waits for the complete draft, also its segment counts, placeholder
   sizes and whether it ends with the marker), never its text. Remove the wait
   when every admitted Codex version ends the Enter-as-LF window when it applies a paste, or

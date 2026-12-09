@@ -99,7 +99,7 @@ marker and verifies that count. There is no screen observation between these wri
 The final inline marker line is completion evidence under ordered console/reader/composer
 processing: earlier input was processed before the marker. The marker does not show that
 Codex's Enter-as-LF window has ended: Codex 0.163.0 ends it when it applies the paste, 0.175.0
-does not. Wrapped or scrolled inline body text does not need positional matching.
+does not while its paste-burst detection is active. Wrapped or scrolled inline body text does not need positional matching.
 If the tail merged into a final placeholder, TAB instead requires the sum of placeholder
 counts and visible inline scalars (physical rows joined with LF) to equal the framed prompt's
 Codex-normalized scalar count. This fallback is cardinality only, not a content receipt; wrapping, clipping,
@@ -120,10 +120,13 @@ hint-like draft line (such as `enter confirm · esc skip` quoted in a prompt) or
 action word on its own draft line (such as `quit`, `back` or `confirm`) is refused
 as unresolved UI: rephrase the line or press Enter yourself after checking the surface.
 TAB then requests one guarded Return: the helper compares the entire accepted screen and
-writes no Return if it changed, which ends the delivery. Because Codex 0.175.0 does not submit on
-a Return it reads within 120 ms of the last pasted character, even after it has drawn the
-paste, TAB waits one second after the first complete read returned, reads the screen again,
-accepts that fresh read by the same checks and guards it. Injected text and Return helpers
+writes no Return if it changed, which ends the delivery. Because Codex 0.175.0, while its
+paste-burst detection is active, does not submit on a Return it reads within 120 ms of the last
+pasted character, even after it has drawn the paste, TAB waits one second after the first
+complete read returned. It then observes the screen again as before, until a complete draft or
+the request deadline (a hook-review picker or trust dialog ends it at once), and guards the
+screen that observation accepts. The wait covers the window for a draft accepted by its exact
+marker; a draft accepted by its placeholder count rests on the count heuristic above. Injected text and Return helpers
 also check the addressed claim, session status and original expiry under the lifecycle lock
 immediately at dispatch. A diagnostic that describes a parsed screen names its class (for a
 draft that parsed while TAB waits for the complete draft, also its segment counts, placeholder

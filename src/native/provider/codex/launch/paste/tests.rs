@@ -192,6 +192,10 @@ struct Fake {
     // The settle wait takes this much longer than it asked for.
     settle_overrun: Option<Duration>,
     settled: bool,
+    // When the last screen read returned, and, for each guard, when the screen it was handed
+    // was read.
+    last_read_at: Option<Instant>,
+    guarded_reads: Vec<Instant>,
 }
 impl Fake {
     fn new() -> (Self, turn::Claim, String) {
@@ -233,6 +237,8 @@ impl Fake {
                 invalidate_in_settle: false,
                 settle_overrun: None,
                 settled: false,
+                last_read_at: None,
+                guarded_reads: vec![],
             },
             claim,
             prompt,
@@ -304,6 +310,7 @@ impl Input for Fake {
         if self.invalidate_after_read {
             self.invalidate_at = Some(self.checks + 1);
         }
+        self.last_read_at = Some(self.now);
         Ok(self.last_screen.clone())
     }
     fn text(&mut self, text: &str) -> std::result::Result<usize, Failure> {
@@ -335,6 +342,7 @@ impl Input for Fake {
             bail!("submit helper could not start");
         }
         assert_eq!(screen, self.last_screen);
+        self.guarded_reads.push(self.last_read_at.unwrap());
         let seen = self
             .guard_sees
             .pop_front()
@@ -1469,6 +1477,7 @@ fn saved_unsent_drafts_are_complete_with_the_notice_alone_below_the_status_line(
         let screens = unsent(json, &io.token);
         for screen in [
             &screens.absorbed,
+            &replace_row(&screens.absorbed, NOTICE, ""),
             &screens.before,
             &replace_row(&screens.before, NOTICE, ""),
         ] {
@@ -1500,7 +1509,10 @@ fn guarded_return_waits_out_codex_paste_newline_window() {
         assert!(result.is_ok(), "{}", result.as_ref().unwrap_err().error());
         assert_eq!(io.absorbed_returns, 0);
         assert_eq!(io.returns.len(), 1);
-        assert!(io.returns[0] - io.marker_seen.unwrap() >= SUBMIT_SETTLE);
+        // The screen handed to the guard was read at least one second (the documented wait,
+        // written out so that a shorter SUBMIT_SETTLE fails here) after the first complete
+        // read returned.
+        assert!(io.guarded_reads[0] - io.marker_seen.unwrap() >= Duration::from_secs(1));
         settle(claim, result);
     }
 }
@@ -1520,6 +1532,8 @@ fn notice_drawn_during_the_settle_second_is_submitted_with_one_return() {
         assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
         assert_eq!(io.returns.len(), 1);
         assert_eq!(io.last_screen, screens.before);
+        // The guarded screen, the one with the notice, was read a second after the first.
+        assert!(io.guarded_reads[0] - io.marker_seen.unwrap() >= Duration::from_secs(1));
         settle(claim, result);
     }
 }

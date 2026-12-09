@@ -23,12 +23,12 @@ use std::{
 const POST_TEXT_RESERVE: Duration = Duration::from_secs(20);
 const PASTE_SPLIT_GAP: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(250);
-// Codex rust-v0.175.0 keeps its 120 ms paste-newline window (paste_burst.rs
-// PASTE_ENTER_SUPPRESS_WINDOW) after the idle flush has shown the paste
-// (chat_composer/paste_input.rs handle_paste_burst_flush), so a Return read inside it is
-// not a submit. Codex read the last pasted character before it drew the complete draft,
-// so a Return written this long after the read that first showed that draft returned is
-// outside the window. The Return goes against a fresh read taken after this wait.
+// Codex rust-v0.175.0, while paste-burst detection is active, keeps its 120 ms paste-newline
+// window (paste_burst.rs PASTE_ENTER_SUPPRESS_WINDOW) after the idle flush has shown the paste
+// (chat_composer/paste_input.rs handle_paste_burst_flush): a Return read inside it is not a
+// submit. A draft accepted by its exact marker shows Codex read the last pasted character, so
+// a Return written this long after that read returned is outside the window; a draft accepted
+// by its placeholder count rests on the count heuristic. The second observation follows.
 // Remove this wait when every admitted Codex version ends the window when it applies a
 // paste, or when Codex offers an addressed way to submit the initial prompt.
 const SUBMIT_SETTLE: Duration = Duration::from_secs(1);
@@ -453,8 +453,8 @@ fn run(
         if count != tail.chars().count() + 1 {
             bail!("tail scalar count mismatch");
         }
-        // Wait out SUBMIT_SETTLE after the first complete read, then guard a fresh read that
-        // the same acceptance passed: a screen drawn during the wait is simply part of it.
+        // Wait out SUBMIT_SETTLE after the first complete read, then observe again as before
+        // and guard the screen that observation accepts; one drawn during the wait is part of it.
         let first = applied(io, deadline, prompt, tail, workspace)?;
         settle(io, deadline, &first)?;
         let fresh = applied(io, deadline, prompt, tail, workspace)?;
