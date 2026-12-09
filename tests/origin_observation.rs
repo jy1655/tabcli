@@ -184,6 +184,59 @@ fn every_query_renders_the_same_origin_and_only_status_flags_an_ended_one() {
     );
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn every_query_has_the_same_origin_allowance_with_maximum_reference_records() {
+    let root = Root::new();
+    let origin_id = "session-origin";
+    let child_id = "session-child";
+    let origin = root.session(origin_id, "ready", None);
+    let child = root.session(child_id, "ready", Some(origin_id));
+    owner(&origin, origin_id, std::process::id());
+    let foreign_surface = if cfg!(windows) {
+        "tmux"
+    } else {
+        "windows-console"
+    };
+    write(
+        &origin.join("terminal.json"),
+        &json!({"terminal": foreign_surface, "session_id": "surface",
+            "managed_session_id": origin_id}),
+    );
+    write(
+        &origin.join("terminal.closed.json"),
+        &json!({"consumed": true, "terminal": foreign_surface}),
+    );
+
+    // The child's two reads use 128 KiB. The copied origin uses 704 KiB including
+    // both surface rechecks. The combined 832 KiB exceeds the 768 KiB per-origin
+    // allowance, while the origin's reads alone fit within it.
+    for (path, kib) in [
+        (child.join("launch.json"), 64),
+        (child.join("requests/100-1.json"), 64),
+        (origin.join("manifest.json"), 64),
+        (origin.join("status.json"), 64),
+        (origin.join("native-session.json"), 128),
+        (origin.join("terminal.json"), 64),
+        (origin.join("terminal.closed.json"), 64),
+    ] {
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.resize(kib * 1024, b' ');
+        fs::write(path, bytes).unwrap();
+    }
+
+    let expected = fields(&root.status_of(child_id));
+    assert_eq!(expected["origin"], origin_id);
+    assert_eq!(expected["origin_observation"]["reason"], "owner_unverified");
+    assert!(expected["origin_observation"]["ended"].is_null());
+    let inspect = success(root.run(&["inspect", child_id, "--json"]));
+    assert_eq!(fields(&inspect), expected);
+    let (doctor, check) = root.doctor_check(child_id);
+    assert_eq!(fields(&doctor["observations"]), expected);
+    assert_eq!(check["evidence"], expected);
+    assert_eq!(fields(&root.sessions_of(child_id)), expected);
+}
+
 #[test]
 fn a_live_origin_is_live_and_a_closed_session_needs_no_action() {
     let root = Root::new();
