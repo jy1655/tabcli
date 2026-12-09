@@ -780,6 +780,48 @@ mod tests {
         }
     }
 
+    // A live Windows owner with its recorded creation time and another image cannot be
+    // judged, so the classifier's answer keeps the pending wait going.
+    #[test]
+    fn a_windows_image_conflict_at_the_recorded_creation_time_keeps_a_pending_wait() {
+        use crate::native::terminal::{WindowsIncarnation, WindowsProcessIdentity};
+        let incarnation = |executable_path: &str| {
+            WindowsIncarnation(WindowsProcessIdentity {
+                creation_time: 1,
+                executable_path: executable_path.into(),
+            })
+        };
+        let (value, ended) = pending_with_owner(
+            json!({"pid": 4242, "managed_session_id": "session-fault"}),
+            &judgment::Observers {
+                attest: &|owner| {
+                    attestation(
+                        crate::native::process_identity::classify(
+                            owner.pid,
+                            Some(&incarnation(r"C:\wrapper.exe")),
+                            || panic!("a recorded identity never uses PID-only liveness"),
+                            || Ok(Some(incarnation(r"C:\another.exe"))),
+                        ),
+                        ControlAttestation::NotRecorded,
+                        Some(true),
+                    )
+                },
+            },
+        );
+        assert!(!ended);
+        assert_eq!(value["request_state"], "pending");
+        assert_eq!(value["owner"]["process_alive"], true);
+        assert_eq!(value["owner"]["identity_matches"], Value::Null);
+        assert_eq!(
+            value["owner"]["error"],
+            format!(
+                "process 4242 cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+                incarnation(r"C:\wrapper.exe"),
+                incarnation(r"C:\another.exe")
+            )
+        );
+    }
+
     // Records no writer produces are unreadable to every poll: nothing is attested, and the
     // wait goes on.
     #[test]

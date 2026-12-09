@@ -572,8 +572,8 @@ that the recorded surface is absent. End a still-present surface and repeat
 
 Windows Repair retains an active managed console whose owner has gone and settles an exited
 or failed session from its records. Without a verified owner, explicit close of a retained console requires proof that
-its root process has ended. A live or uninspectable owner bound to the session without verified
-ownership prevents tab-host cleanup and settlement. TAB cannot close an active console with an
+its root process has ended. A bound owner whose process may still be live and whose ownership
+cannot be verified prevents tab-host cleanup and settlement. TAB cannot close an active console with an
 invalid root PID or unusable root identity. The session stays open even after you end the console manually.
 Missing or unreadable evidence can stop repair. Run
 `sessions` to attempt repair. Use `inspect`, timeline, `result`, `search`, or `doctor` when you want

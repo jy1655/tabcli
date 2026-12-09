@@ -749,9 +749,9 @@ happens when a close is already pending, or when the terminal can outlive its ow
 Ghostty, Warp, WezTerm). Windows retains an active managed console for explicit close and settles an exited or failed session from its records, preserving eligibility for `reopen`. For Herdr on every platform, see [Herdr close](terminals.md#closing-a-herdr-session).
 On any platform it happens for a launch that was never confirmed, which
 launch repair settles instead. `recovery_required` means a completion journal is pending, and
-recovery can change every later gate. `owner_unverified` means the native session's recorded owner process could
-not be inspected (whatever session the record names), which dead-owner repair also cannot judge,
-or, past the terminal handle, that a bound owner's control identity could not be read. The other two owner reasons are judged only past the
+recovery can change every later gate. `owner_unverified` means that dead-owner repair cannot judge the native session's recorded
+owner process, whatever session the record names, or, past the terminal handle, that a bound
+owner's control identity could not be read. The other two owner reasons are judged only past the
 terminal handle, as part of the surface ownership check: a missing or unusable handle refuses
 first. `owner_control_unverified` means the owner is live, but the identity `tell`'s surface probe
 requires is missing or changed: on macOS its recorded birth, TTY or process groups, and on native
@@ -1811,7 +1811,7 @@ For an ordinary macOS application surface without a verified owner, explicit clo
 On Windows, ordinary explicit close of a retained managed console without a verified owner
 settles once the recorded console root has ended and cleanup of any recorded tab host succeeds.
 While the root runs, close the console window or tab and repeat `tabcli close-session SESSION --explicit`.
-A live or uninspectable owner bound to the session whose ownership cannot be verified prevents settlement.
+A bound owner whose process may still be live and whose ownership cannot be verified prevents settlement.
 
 On macOS, a terminal application can end while the session's processes survive, as observed
 after iTerm2 was killed. If the ownership proof fails, TAB checks whether the recorded
@@ -2299,12 +2299,14 @@ and `provider_version_at_launch`. `capabilities` contains `schema_version`, `obs
 `source`, `event_id`, `context_sources`, `active`, and the two elapsed-time fields described under
 `result`.
 
-Owner inspection separates a known identity mismatch from an inspection failure. For any
+Owner inspection separates a known identity mismatch from an attestation that cannot decide. For any
 owner record, `owner.identity_matches: true` means every recorded identity field matched;
 `false` means a verified mismatch of a recorded field, with `owner.error: null`. This also
 applies to intermediate macOS records containing birth and TTY but no process groups; it
 does not assert that unrecorded fields were verified. PID-only or otherwise unattested
 records keep the match null; an unreadable identity also keeps it null and reports an error.
+So does a Windows owner whose live process has the recorded creation time and another
+executable path: that contradiction is not a verified mismatch.
 For a native session, launch repair can fail an unconfirmed launch on verified PID reuse, and status and doctor report
 `owner_identity_mismatch`; a pending public wait ends as unresolved only when the process id was
 reused. A verified intermediate

@@ -55,7 +55,7 @@ pub(in crate::native) enum BoundOwner {
     Exited,
     /// The PID now belongs to another incarnation: the recorded one is gone.
     Reused,
-    /// The incarnation or its control identity could not be inspected.
+    /// The incarnation or its control identity could not be judged.
     Unknown,
 }
 

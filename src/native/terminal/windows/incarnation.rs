@@ -1,22 +1,33 @@
 use super::{TerminalSession, WindowsProcessIdentity};
-use anyhow::{Context, Result, ensure};
+use crate::native::process_identity::{Comparison, Incarnation};
+use anyhow::{Context, Result, bail, ensure};
 
-/// A comparison used by process attestation and the console root presence probe;
+/// The comparison used by process attestation and the console root presence probe;
 /// record and surface handle equality stay exact.
 #[derive(Debug)]
 pub(in crate::native) struct WindowsIncarnation(pub WindowsProcessIdentity);
 
-impl PartialEq for WindowsIncarnation {
-    fn eq(&self, other: &Self) -> bool {
-        same_incarnation(&self.0, &other.0)
+impl Incarnation for WindowsIncarnation {
+    fn compare(&self, live: &Self) -> Comparison {
+        compare(&self.0, &live.0)
     }
 }
 
-fn same_incarnation(recorded: &WindowsProcessIdentity, live: &WindowsProcessIdentity) -> bool {
-    recorded.creation_time == live.creation_time
-        && recorded
-            .executable_path
-            .eq_ignore_ascii_case(&live.executable_path)
+/// The creation time names the incarnation, and the image path (ASCII case ignored) must
+/// agree with it: another image at the recorded creation time contradicts the record.
+fn compare(recorded: &WindowsProcessIdentity, live: &WindowsProcessIdentity) -> Comparison {
+    if recorded.creation_time != live.creation_time {
+        Comparison::Another
+    } else if recorded
+        .executable_path
+        .eq_ignore_ascii_case(&live.executable_path)
+    {
+        Comparison::Same
+    } else {
+        Comparison::Contradictory(
+            "the live process has the recorded creation time and another image",
+        )
+    }
 }
 
 /// Presence of the recorded console root. Other clients can outlive that process.
@@ -36,14 +47,13 @@ pub(super) fn console_root_present(
     let Some(live) = observe(pid)? else {
         return Ok(false);
     };
-    if same_incarnation(recorded, &live) {
-        return Ok(true);
+    match compare(recorded, &live) {
+        Comparison::Same => Ok(true),
+        Comparison::Another => Ok(false),
+        Comparison::Contradictory(_) => {
+            bail!("Windows console process executable identity changed")
+        }
     }
-    ensure!(
-        live.creation_time != recorded.creation_time,
-        "Windows console process executable identity changed"
-    );
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -96,6 +106,50 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "open denied"
+        );
+    }
+
+    // Attestation answers the same input as the presence probe above: another creation time
+    // is reuse, and another image at the recorded creation time cannot be judged.
+    #[test]
+    fn attestation_classifies_an_image_conflict_at_the_recorded_creation_time_as_unknown() {
+        use crate::native::process_identity::{Attested, Gone, ProcessObservation, classify};
+        let observe = |live: WindowsProcessIdentity| {
+            classify(
+                42,
+                Some(&WindowsIncarnation(identity())),
+                || panic!("a recorded identity never uses PID-only liveness"),
+                || Ok(Some(WindowsIncarnation(live))),
+            )
+        };
+        let mut same = identity();
+        same.executable_path.make_ascii_uppercase();
+        assert_eq!(
+            observe(same),
+            ProcessObservation::Live(Attested::Incarnation)
+        );
+        let mut reused = identity();
+        reused.creation_time += 1;
+        assert!(matches!(
+            observe(reused),
+            ProcessObservation::Gone(Gone::Reused(_))
+        ));
+        let mut reused_elsewhere = identity();
+        reused_elsewhere.creation_time += 1;
+        reused_elsewhere.executable_path = r"C:\another.exe".into();
+        assert!(matches!(
+            observe(reused_elsewhere),
+            ProcessObservation::Gone(Gone::Reused(_))
+        ));
+        let mut conflicting = identity();
+        conflicting.executable_path = r"C:\another.exe".into();
+        assert_eq!(
+            observe(conflicting.clone()),
+            ProcessObservation::Unknown(format!(
+                "process 42 cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+                WindowsIncarnation(identity()),
+                WindowsIncarnation(conflicting)
+            ))
         );
     }
 

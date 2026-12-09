@@ -139,11 +139,12 @@ Session policy:
   creation time and executable path) before the session leaves its launch state. The
   marker is released when the pre-spawn recheck refused and no provider
   process was recorded, or the recorded provider process is verified gone, meaning its
-  pid is dead or the pid is alive under a different identity (a reused pid). Neither
+  pid is dead or the pid is alive with another creation time (a reused pid). Neither
   the exit of the launch wrapper nor a closed surface is evidence on its own: Windows
   does not end a child with its parent, and a provider can outlive the console it was
   started in. A post-spawn refusal with no provider-process.json, a provider process
-  that is still running, and one whose identity cannot be inspected all keep the
+  that is still running, one whose identity cannot be inspected, and one alive with
+  its recorded creation time and another executable path all keep the
   marker consumed, and the new session's reopen.refusal.json records cleanup:
   \"pending\" with the reason. The next reopen of the same source reconciles the
   marker under the source lock: a marker naming a session with a recorded launch

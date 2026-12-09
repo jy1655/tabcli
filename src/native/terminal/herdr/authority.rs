@@ -94,7 +94,8 @@ pub(super) struct Remove {
 
 impl Admitted {
     /// A refusal on the creation record keeps why a live owner could not be verified, when the
-    /// owner record or its process could not be read, beside its own recovery instructions.
+    /// owner record could not be read or its process could not be judged, beside its own
+    /// recovery instructions.
     /// The close attaches it once, around the whole admitted operation; the refusal of a running
     /// terminal already says why.
     pub(super) fn explain(&self, error: anyhow::Error) -> anyhow::Error {

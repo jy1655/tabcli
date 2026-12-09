@@ -119,6 +119,56 @@ fn r1_c6_reused_projects_mismatch_without_inspection_error() {
     );
 }
 
+// A live Windows owner with its recorded creation time and another image cannot be judged:
+// dead-owner Repair fails, prune blocks and the owner check of an attached `ask` or `tell`
+// wait accepts it. That wait runs Repair first and so returns Repair's error
+// (`turn/tests.rs`); the `wait` command's pending poll keeps the request pending
+// (`query/wait.rs`).
+#[test]
+fn windows_image_conflict_at_the_recorded_creation_time_settles_no_consumer() {
+    use crate::native::terminal::{WindowsIncarnation, WindowsProcessIdentity};
+    let recorded = WindowsProcessIdentity {
+        creation_time: 1,
+        executable_path: r"C:\wrapper.exe".into(),
+    };
+    let owner = NativeSessionOwner {
+        pid: 4242,
+        windows_process_identity: Some(recorded.clone()),
+        ..Default::default()
+    };
+    let attest = || OwnerAttestation {
+        process: crate::native::process_identity::classify(
+            owner.pid,
+            Some(&WindowsIncarnation(recorded.clone())),
+            || panic!("a recorded identity never uses PID-only liveness"),
+            || {
+                Ok(Some(WindowsIncarnation(WindowsProcessIdentity {
+                    executable_path: r"C:\another.exe".into(),
+                    ..recorded.clone()
+                })))
+            },
+        ),
+        control: ControlAttestation::NotRecorded,
+        pid_alive: Some(true),
+    };
+    assert!(
+        matches!(attest().process, ProcessObservation::Unknown(_)),
+        "{:?}",
+        attest().process
+    );
+    assert!(repair_owner_is_live(&attest()).is_err());
+    assert!(prune_blocked_by(&attest()));
+    assert_eq!(OwnerObservation::from(&attest()).identity_matches, None);
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        let root = tempfile::tempdir().unwrap();
+        crate::native::session::Store::open_unchecked(root.path())
+            .write_owner(&owner)
+            .unwrap();
+        crate::native::session::turn::running_wait_owner_with(root.path(), |_| attest()).unwrap();
+    }
+}
+
 #[test]
 fn owner_attestation_and_close_agree_on_foreign_platform_fields() {
     use serde_json::json;
@@ -532,9 +582,14 @@ fn windows_identity_matrix_preserves_absence_error_and_reuse() {
         creation_time: 2,
         ..identity.clone()
     };
+    let conflicting = crate::native::terminal::WindowsProcessIdentity {
+        executable_path: dir.path().join("another.exe").display().to_string(),
+        ..identity.clone()
+    };
     for (value, expected) in [
         (Ok(Some(identity)), "live"),
         (Ok(Some(changed)), "reuse"),
+        (Ok(Some(conflicting)), "unknown"),
         (Ok(None), "exited"),
         (Err(anyhow::anyhow!("denied")), "unknown"),
     ] {
