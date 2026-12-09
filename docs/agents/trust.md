@@ -48,10 +48,12 @@
   to identify the top level. TAB refuses scope if the launch folder's `.git` is a link or
   another special file.
 - On Windows, a Codex grant requires a project key matching the folder spelling up to ASCII letter case.
-  A folder has a second spelling, its verbatim form (`\\?\C:\…`, or `\\?\UNC\server\share\…` for
-  `\\server\share\…`), which Codex writes for a share and for a drive path longer than 260 UTF-16
-  units or holding a reserved or invalid name (read in the Codex source, not run); the matches of
-  both spellings count together.
+  A folder has a second spelling where Codex keeps the verbatim form of its canonical path:
+  `\\?\UNC\server\share\…` for every share (`\\server\share\…`), and `\\?\C:\…` for a drive path
+  that dunce 1.0.5 does not shorten, because the verbatim path is longer than 260 UTF-16 units
+  (the `C:\…` path longer than 256) or a name in it is invalid or a DOS device name (read in the
+  Codex source, not run; the rule is in the [Codex boundary](codex.md)). The matches of both
+  spellings count together. A drive path that dunce shortens has one spelling, as for Codex.
   TAB refuses multiple ASCII-case matches as ambiguous.
   A single untrusted match declines regardless of spelling.
   When there is no ASCII-case match, TAB declines if any untrusted key has the same Unicode

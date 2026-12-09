@@ -124,11 +124,17 @@
   first-party addressed input.
 
 - On Windows, TAB matches Codex project keys by ASCII case and refuses multiple matches as ambiguous.
-  The keys are matched against two folder keys, `C:\…` or `\\server\share\…` and its verbatim
-  `\\?\C:\…` or `\\?\UNC\server\share\…`, as one set of matches: Codex keys a folder by its
-  canonical path as dunce 1.0.5 returns it, which keeps the verbatim form for a share and for a
-  drive path longer than 260 UTF-16 units or holding a reserved or invalid name (read in the
-  Codex 0.172.0 and 0.175.0 source, not run).
+  The keys are matched against the folder key (`C:\…` or `\\server\share\…`) and, where Codex
+  keeps it, the verbatim key, as one set of matches. Codex keys a folder by its canonical path
+  as dunce 1.0.5 returns it (read in the Codex 0.172.0 and 0.175.0 source, not run): that is
+  `\\?\UNC\server\share\…` for every share, and `\\?\C:\…` for a drive path whose verbatim path
+  is longer than 260 UTF-16 units (a `C:\…` path longer than 256) or holds a name that is
+  invalid (a control character or one of `<>:"/|?*` in it, or a space or a dot at its end) or a
+  DOS device name (`AUX`, `NUL`, `PRN`, `CON`, `COM1`–`COM9`, `LPT1`–`LPT9`, ignoring ASCII
+  case, once the extension and then trailing spaces and dots are removed). TAB applies that
+  rule to the string (`dunce_keeps_verbatim`), with no file read, and does not read a
+  `\\?\C:\…` key for another drive path, which Codex does not read either. Revisit the copy when
+  Codex stops keying folders by dunce 1.0.5's result.
   A single untrusted entry declines for every matching spelling.
   With no ASCII-case match, TAB declines if any untrusted key equals a folder key after
   Unicode lowercasing of both, and reports no match otherwise.

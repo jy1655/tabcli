@@ -61,10 +61,9 @@ impl Lookup {
 }
 
 // The spellings of the folder whose key is `key` that Codex's keys are compared with: `key`
-// itself, and its verbatim form, `\\?\C:\…` for a drive path and `\\?\UNC\server\share\…` for a
-// share (`\\server\share\…`). Codex keys a folder by its canonical path as dunce 1.0.5 returns
-// it, which keeps the verbatim form for a share and for a drive path longer than 260 UTF-16
-// units or holding a reserved or invalid name.
+// itself, and the verbatim form of the canonical path where Codex keeps it. Codex keys a folder
+// by its canonical path as dunce 1.0.5 returns it, which is `\\?\UNC\server\share\…` for every
+// share (`\\server\share\…`) and `\\?\C:\…` for a drive path that `dunce_keeps_verbatim` names.
 #[cfg(any(test, windows))]
 fn codex_spellings(key: &str) -> Vec<String> {
     let verbatim = if let Some(share) = key
@@ -72,12 +71,58 @@ fn codex_spellings(key: &str) -> Vec<String> {
         .filter(|rest| !rest.starts_with(r"?\") && !rest.starts_with(r".\"))
     {
         Some(format!(r"\\?\UNC\{share}"))
-    } else if matches!(key.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()) {
+    } else if matches!(key.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
+        && dunce_keeps_verbatim(key)
+    {
         Some(format!(r"\\?\{key}"))
     } else {
         None
     };
     std::iter::once(key.to_owned()).chain(verbatim).collect()
+}
+
+// Whether dunce 1.0.5 leaves `\\?\{key}`, the canonical path of the drive path `key`, verbatim
+// (`is_safe_to_strip_unc` is false for it): the verbatim path is longer than 260 UTF-16 units,
+// or a name in it is longer than 255 UTF-16 units, holds a control character or one of
+// `<>:"/|?*`, ends in a space or a dot, or is a DOS device name (`CON`, `COM1`, …) once its
+// extension and then trailing spaces and dots are removed, ignoring ASCII case. It reads the
+// string only, so the store-only screen stays free of file reads.
+#[cfg(any(test, windows))]
+fn dunce_keeps_verbatim(key: &str) -> bool {
+    const DEVICES: [&str; 22] = [
+        "AUX", "NUL", "PRN", "CON", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let invalid = |name: &str| {
+        name.encode_utf16().count() > 255
+            || name.bytes().any(|b| {
+                matches!(
+                    b,
+                    0..=31 | b'<' | b'>' | b':' | b'"' | b'/' | b'|' | b'?' | b'*'
+                )
+            })
+            || name.ends_with([' ', '.'])
+    };
+    let device = |name: &str| {
+        Path::new(name)
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|stem| {
+                let stem = stem.trim_end_matches([' ', '.']);
+                stem.len() <= 4
+                    && DEVICES
+                        .iter()
+                        .any(|device| stem.eq_ignore_ascii_case(device))
+            })
+    };
+    // Std drops empty names from a verbatim path and dunce never sees them.
+    r"\\?\".len() + key.encode_utf16().count() > 260
+        || key
+            .get(r"C:\".len()..)
+            .unwrap_or_default()
+            .split('\\')
+            .filter(|name| !name.is_empty())
+            .any(|name| invalid(name) || device(name))
 }
 
 // `insensitive` answers whether letter case can name no other folder on the path to `key`.

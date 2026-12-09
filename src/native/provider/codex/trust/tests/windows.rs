@@ -2,14 +2,16 @@ use super::*;
 use crate::native::consent::{self, Environment, Trust};
 use crate::native::provider::{NativeProviderAdapter, codex::ADAPTER};
 use crate::native::session::primitives::write_private;
+use std::os::windows::ffi::OsStrExt;
 use std::{fmt::Display, fs, io::Write, path::PathBuf, process::Command};
 
 // A line that libtest does not capture: direct stderr remains visible when libtest captures a
-// passing test's output.
+// passing test's output. It starts on a line of its own, after libtest's `test <name> ... `, so
+// that a `::warning::` at its start is a workflow command.
 fn report(line: impl Display) {
     writeln!(
         std::io::stderr().lock(),
-        "{line} ({})",
+        "\n{line} ({})",
         std::thread::current().name().unwrap_or("unnamed test")
     )
     .unwrap();
@@ -196,33 +198,60 @@ fn codex_s_key_for_a_share_folder_declines_and_grants_only_through_the_flag_read
         return;
     };
     assert!(folder.to_str().unwrap().starts_with(r"\\?\UNC\"));
-    verbatim_key_declines_and_grants_only_through_the_flag_read(&folder, &base);
+    let grants = insensitive_ancestors(&folder, super::super::directory_case_sensitive);
+    verbatim_key_applies(&folder, &base, grants);
 }
 
-// Codex keeps the verbatim canonical path of a drive path longer than 260 UTF-16 units, and
-// writes it in ASCII lower case.
+// dunce shortens a canonical drive path of at most 260 UTF-16 units, so Codex keys it as
+// `c:\…` and ignores a `\\?\c:\…` entry; one unit more and dunce keeps the verbatim path, which
+// Codex writes in ASCII lower case.
 #[test]
-fn codex_s_key_for_a_long_drive_path_declines_and_grants_only_through_the_flag_read() {
+fn codex_s_verbatim_key_for_a_drive_path_applies_only_past_dunce_s_length_limit() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
-    let mut local = base.join("Repo");
-    while consent::native_key(&local).unwrap().encode_utf16().count() <= 260 {
-        local.push("Long-Folder-Name");
+    // The folders below are made in `base`, so they inherit its case-insensitive names.
+    if !insensitive_ancestors(&base.join("Repo"), super::super::directory_case_sensitive) {
+        report(format_args!(
+            "::warning::SKIP {} has a case-sensitive or unreadable directory",
+            base.display()
+        ));
+        return;
     }
-    fs::create_dir_all(&local).unwrap();
-    let folder = local.canonicalize().unwrap();
-    let verbatim = folder.to_str().unwrap();
-    assert!(
-        verbatim.starts_with(r"\\?\") && !verbatim.starts_with(r"\\?\UNC\"),
-        "{verbatim}"
-    );
-    verbatim_key_declines_and_grants_only_through_the_flag_read(&folder, &base);
+    let units = base.as_os_str().encode_wide().count() + r"\".len();
+    let [within, past] = [260, 261].map(|length| {
+        let name = format!("R{}", "e".repeat(length - units - 1));
+        let folder = base.join(name);
+        fs::create_dir(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        assert_eq!(folder.as_os_str().encode_wide().count(), length);
+        folder
+    });
+    let key = within.to_str().unwrap().to_ascii_lowercase();
+    for level in ["untrusted", "trusted"] {
+        let home = base.join(level);
+        store_entry(&home, &key, level);
+        let env = Environment::at_home(&home);
+        assert!(!ADAPTER.store_lists_trusted(&within, &env, None).unwrap());
+        assert_eq!(
+            ADAPTER.workspace_trust(&within, &env, None).unwrap(),
+            Trust::Absent
+        );
+    }
+    verbatim_key_applies(&past, &base.join("past"), true);
+    // Below a parent that is itself past the limit, every flag read opens a long path.
+    let mut deep = base.join("Repo");
+    while deep.as_os_str().encode_wide().count() <= 300 {
+        deep.push("Long-Folder-Name");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    verbatim_key_applies(&deep.canonicalize().unwrap(), &base.join("deep"), true);
 }
 
 // Codex's key for `folder`, its verbatim canonical path in ASCII lower case: a decline applies,
-// and a grant counts exactly where every directory down to the folder's parent reports
-// case-insensitive names. The stores are made under `homes`.
-fn verbatim_key_declines_and_grants_only_through_the_flag_read(folder: &Path, homes: &Path) {
+// the store-only screen lists a trusted entry, and the full lookup grants from it exactly where
+// every directory down to the folder's parent reports case-insensitive names; `grants` says
+// which way the full lookup must go. The stores are made under `homes`.
+fn verbatim_key_applies(folder: &Path, homes: &Path, grants: bool) {
     let key = folder.to_str().unwrap().to_ascii_lowercase();
     let declined = homes.join("declined");
     store_entry(&declined, &key, "untrusted");
@@ -237,13 +266,21 @@ fn verbatim_key_declines_and_grants_only_through_the_flag_read(folder: &Path, ho
     let env = Environment::at_home(&granted);
     assert!(ADAPTER.store_lists_trusted(folder, &env, None).unwrap());
     let root = folder.ancestors().last().unwrap();
-    report(format_args!(
-        "the case-sensitivity flag of {} reads {:?}",
-        root.display(),
-        super::super::directory_case_sensitive(root)
-    ));
+    let parent = folder.parent().unwrap();
     let trust = ADAPTER.workspace_trust(folder, &env, None).unwrap();
-    if insensitive_ancestors(folder, super::super::directory_case_sensitive) {
+    report(format_args!(
+        "the case-sensitivity flags of {} and {} read {:?} and {:?}; the trusted entry gives {}",
+        root.display(),
+        parent.display(),
+        super::super::directory_case_sensitive(root),
+        super::super::directory_case_sensitive(parent),
+        if matches!(trust, Trust::Trusted(_)) {
+            "a grant"
+        } else {
+            "no grant"
+        }
+    ));
+    if grants {
         let Trust::Trusted(evidence) = trust else {
             panic!("{trust:?}")
         };
