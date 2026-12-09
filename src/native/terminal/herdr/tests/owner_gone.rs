@@ -1275,25 +1275,46 @@ fn the_windows_lookup_closes_a_gone_owners_terminal_by_its_creation_record() {
         CloseOutcome::Missing
     );
     assert!(fixture.core.methods().is_empty());
-    // Supply SurfaceOnly directly to exercise the Windows adapter's retained mapping.
-    let surface_only = || {
-        close_windows_owned_surface_with(
+}
+
+// The Windows lookup, compiled on every OS: the decision never gives a Herdr terminal the
+// SurfaceOnly authority, so its mapping refuses it before any adapter is asked.
+#[test]
+fn the_windows_lookup_refuses_the_surface_only_authority_for_herdr() {
+    use crate::native::terminal::close_authority::{
+        TerminalCloseAuthority, close_windows_owned_surface_with,
+    };
+    use crate::native::terminal::windows_dispatch::Dispatch;
+    type Terminal = fn(&Fixture);
+    let rows: [(&str, Terminal); 3] = [
+        ("running", |_| {}),
+        ("finished", Fixture::finish),
+        ("absent", Fixture::remove),
+    ];
+    for (label, change) in rows {
+        let fixture = Fixture::new("ready", &complete_owner());
+        change(&fixture);
+        let surface = fixture.store().terminal().unwrap();
+        let dispatch = Dispatch::new(
+            Adapter::with_core(fixture.console.clone()),
+            Adapter::with_core(fixture.core.clone()),
+        );
+        let error = close_windows_owned_surface_with(
             || Ok(TerminalCloseAuthority::SurfaceOnly),
             &dispatch,
             &fixture.directory,
             &surface,
             later(),
         )
-    };
-    let text = error_text(&surface_only().unwrap_err());
-    assert!(text.contains(STILL_RUNNING), "{text}");
-    assert_eq!(fixture.mutations(), (0, 0));
-    fixture.finish();
-    let result = surface_only().unwrap();
-    assert_eq!(result.outcome, CloseOutcome::Closed);
-    assert!(!result.keeps_diagnosis);
-    assert_eq!(fixture.mutations(), (0, 1));
-    assert!(fixture.console.methods().is_empty());
+        .unwrap_err();
+        assert_eq!(
+            error_text(&error),
+            "a Herdr close was given the surface-only authority, which the close decision never selects for a terminal its core keeps; no close was sent and the handle is retained",
+            "{label}"
+        );
+        assert!(fixture.core.methods().is_empty(), "{label}");
+        assert!(fixture.console.methods().is_empty(), "{label}");
+    }
 }
 
 // A record that names a live process which is not this session's

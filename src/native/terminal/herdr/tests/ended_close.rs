@@ -267,69 +267,40 @@ fn ended_close_checks_the_launch_label_with_current_and_legacy_records() {
     }
 }
 
-// Exercise the adapter's retained SurfaceOnly mapping directly.
+// The decision never gives a Herdr terminal the SurfaceOnly authority (`owner_exit::core_kept`
+// decides every Herdr close), so the adapter refuses it before it asks the core.
 #[test]
-fn a_herdr_terminal_left_to_the_surface_alone_closes_on_its_creation_record() {
+fn the_herdr_adapter_refuses_the_surface_only_authority_before_asking_the_core() {
     type Change = fn(&Fixture);
-    type Row = (
-        &'static str,
-        Change,
-        Result<CloseOutcome, &'static str>,
-        (usize, usize),
-    );
-    let rows: [Row; 3] = [
-        (
-            "running",
-            |_| {},
-            Err("is still running, and TAB could not verify a live owner for this session"),
-            (0, 0),
-        ),
-        (
-            "finished",
-            Fixture::finish,
-            Ok(CloseOutcome::Closed),
-            (0, 1),
-        ),
-        (
-            "absent",
-            |fixture| {
-                fixture.core.0.borrow_mut().terminals.remove("t7");
-            },
-            Ok(CloseOutcome::Missing),
-            (0, 0),
-        ),
+    let rows: [(&str, Change); 3] = [
+        ("running", |_| {}),
+        ("finished", Fixture::finish),
+        ("absent", |fixture| {
+            fixture.core.0.borrow_mut().terminals.remove("t7");
+        }),
     ];
-    for (label, change, expected, mutations) in rows {
+    for (label, change) in rows {
         let fixture = Fixture::new();
         change(&fixture);
         let surface = fixture.store().terminal().unwrap();
-        let result = posix::close_owned_session(
+        let error = posix::close_owned_session(
             &Adapter::with_core(fixture.core.clone()),
             &fixture.directory,
             SESSION,
             &surface,
             posix::OwnedSurfaceClose::SurfaceOnly,
             session::close::budget::close_deadline(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error_text(&error),
+            "a Herdr close was given the surface-only authority, which the close decision never selects for a terminal its core keeps; no close was sent and the handle is retained",
+            "{label}"
         );
-        match expected {
-            Ok(outcome) => assert_eq!(
-                result.map_err(|error| error_text(&error)).ok(),
-                Some(outcome),
-                "{label}"
-            ),
-            Err(text) => {
-                let error = error_text(&result.unwrap_err());
-                assert!(error.contains(text), "{label}: {error}");
-            }
-        }
         assert!(
-            fixture
-                .core
-                .methods()
-                .iter()
-                .any(|method| method == "terminal.get"),
-            "{label}: the recorded core is asked"
+            fixture.core.methods().is_empty(),
+            "{label}: {:?}",
+            fixture.core.methods()
         );
-        assert_eq!(fixture.mutations(), mutations, "{label}");
     }
 }
