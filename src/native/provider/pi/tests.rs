@@ -185,30 +185,118 @@ fn diagnostics_describe_pi_owned_fallback_without_claiming_live_delivery() {
     assert_eq!(checks[1].availability, Availability::Unknown);
 }
 
-fn run_extension_harness(directory: &Path, startup: bool) {
-    let mut command = std::process::Command::new("node");
-    command.arg(directory.join("test.mjs")).arg(directory);
-    if startup {
-        command.arg("startup");
-    }
-    let output = command
+fn run_extension_harness(directory: &Path, phase: &str) {
+    let output = std::process::Command::new("node")
+        .arg(directory.join("test.mjs"))
+        .arg(directory)
+        .arg(phase)
         .output()
         .expect("Node on PATH is required to execute the Pi extension tests");
     assert!(
         output.status.success(),
-        "{}",
+        "{phase}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
 
-#[test]
-fn cancel_extension_executes_lifecycle_and_partial_failure_cases_in_node() {
-    use crate::native::session::schema::SessionManifest;
-    use crate::native::session::{CoreRecord, cancel};
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
+// The records the extension reads as its Claim and its cancel authority, and the acceptance
+// it writes: every release of the Claim retires all three.
+const CLAIM_RECORDS: [&str; 3] = [
+    PENDING_TURN_FILE,
+    super::cancel_request::CANCEL_REQUEST_FILE,
+    CANCEL_ACCEPTED_FILE,
+];
+
+fn assert_claim_retired(dir: &Path, label: &str) {
+    assert!(
+        session_turn::current_claim_token(&Reader::open_unchecked(dir))
+            .unwrap()
+            .is_none(),
+        "{label}: the Claim is still installed"
+    );
+    for record in CLAIM_RECORDS {
+        assert!(
+            !dir.join(record).exists(),
+            "{label}: {record} outlived the settled Claim"
+        );
+    }
+}
+
+/// The cancel harness's input for one Claim: its token, the real bytes of the pending turn
+/// TAB installed for it, the prompt that carries its marker and a marked response.
+fn cancel_harness_record(dir: &Path, pending: &PendingPiTurn, prompt: String) -> serde_json::Value {
+    serde_json::json!({
+        "token": pending.claim_token,
+        "pending": fs::read_to_string(dir.join(PENDING_TURN_FILE)).unwrap(),
+        "prompt": prompt, "response": marked("result", pending),
+    })
+}
+
+/// After the extension wrote its own startup record in every session, records and forwards
+/// a real cancel there. The core intent stays (the Report rechecks it at settlement); the
+/// request's real bytes go to the harness and the file is removed, so the harness decides
+/// when the request appears.
+fn forward_real_cancels(root: &Path, inputs: &mut serde_json::Map<String, serde_json::Value>) {
+    use crate::native::session::cancel;
+    for (key, records) in inputs.iter_mut() {
+        let dir = root.join(key);
+        assert!(matches!(
+            ADAPTER.cancel_support(&dir).unwrap(),
+            super::super::CancelSupport::Supported(_)
+        ));
+        cancel::request(&Store::open_unchecked(&dir), key).unwrap();
+        let request = dir.join(super::cancel_request::CANCEL_REQUEST_FILE);
+        records[0]["cancel"] = serde_json::json!(fs::read_to_string(&request).unwrap());
+        fs::remove_file(&request).unwrap();
+    }
+}
+
+fn phase_payloads(root: &Path, phase: &str, name: &str) -> Vec<serde_json::Value> {
+    let outputs: Vec<serde_json::Value> =
+        read_json(&root.join(format!("payloads-{phase}.json"))).unwrap();
+    outputs.iter().find(|v| v["name"] == name).unwrap()["payloads"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn present_startup(dir: &Path) -> StartupReady {
+    match super::startup_ready::read(&Reader::open_unchecked(dir)) {
+        super::startup_ready::StartupReadiness::Present(ready) => ready,
+        other => panic!("startup record is not usable: {other:?}"),
+    }
+}
+
+/// A cancel harness directory: the current extension, the harness and one working Pi session
+/// per key, each with a real Claim and pending turn.
+fn cancel_harness(
+    root: &Path,
+    keys: &[String],
+    prompt: impl Fn(&str, &PendingPiTurn) -> String,
+) -> serde_json::Map<String, serde_json::Value> {
     fs::write(root.join("extension.js"), bridge_extension()).unwrap();
     fs::write(root.join("test.mjs"), include_str!("../pi_cancel_test.mjs")).unwrap();
+    let mut inputs = serde_json::Map::new();
+    for key in keys {
+        let dir = root.join(key);
+        let pending = super::test_support::working_pi_session(&dir, key);
+        // These sessions run the extension this version installs, as its launch records.
+        super::test_support::launched_with_this_extension(&dir);
+        let prompt = prompt(key, &pending);
+        inputs.insert(
+            key.clone(),
+            serde_json::json!([cancel_harness_record(&dir, &pending, prompt)]),
+        );
+    }
+    write_json_atomic(&root.join("inputs.json"), &inputs).unwrap();
+    inputs
+}
+
+#[test]
+fn cancel_extension_executes_lifecycle_and_partial_failure_cases_in_node() {
+    use crate::native::session::CoreRecord;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
     let cases = [
         "matched_duplicate",
         "prompt_mismatch",
@@ -230,67 +318,37 @@ fn cancel_extension_executes_lifecycle_and_partial_failure_cases_in_node() {
         "tool_network_error",
         "tool_abort_message_not_exact",
         "tool_abort_wrong_accepted_claim",
+        "tool_abort_acceptance_in_another_form",
         "normal_complete",
         "linked_claim",
         "linked_cancel",
         "invalid_claim",
         "invalid_cancel",
+        "rejected_pending_fingerprint",
+        "rejected_pending_bom",
+        "rejected_pending_number_form",
+        "rejected_pending_repeated_member",
+        "rejected_pending_surrogate_member",
+        "pending_with_another_member",
+        "request_in_another_form",
+        "replay_into_the_settling_instance",
+        "claim_retired_mid_run",
     ];
-    let mut inputs = serde_json::Map::new();
     // Each case keeps its own live claim. Secondary claims supply mismatch/replacement bytes.
-    for name in cases {
-        for suffix in ["", "_second"] {
-            let key = format!("{name}{suffix}");
-            let dir = root.join(&key);
-            fs::create_dir(&dir).unwrap();
-            fs::create_dir(dir.join("events")).unwrap();
-            update_status(&dir, SessionState::Working, None, None).unwrap();
-            let store = Store::open_unchecked(&dir);
-            store
-                .write_manifest(&SessionManifest {
-                    schema: 1,
-                    id: key.clone(),
-                    provider: "pi".into(),
-                    provider_path: "pi".into(),
-                    provider_version: "1.0.4".into(),
-                    workspace: root.to_path_buf(),
-                    title: key.clone(),
-                    model: None,
-                    effort: None,
-                    yolo: false,
-                    created_unix_ms: 1,
-                })
-                .unwrap();
-            let pending = claim_pending_turn(&dir);
-            let prompt = if name == "tool_abort_accepted" {
-                terminal_correlated_prompt("prompt\nwith\ttabs", &pending, true).unwrap()
-            } else {
-                correlated_prompt("prompt", &pending)
-            };
-            inputs.insert(
-                key,
-                serde_json::json!([{
-                    "token": pending.claim_token,
-                    "claim": fs::read_to_string(dir.join(CoreRecord::TurnClaim.name())).unwrap(),
-                    "prompt": prompt, "response": marked("result", &pending),
-                }]),
-            );
+    let keys: Vec<String> = cases
+        .iter()
+        .flat_map(|name| [name.to_string(), format!("{name}_second")])
+        .collect();
+    let mut inputs = cancel_harness(root, &keys, |key, pending| {
+        if key == "tool_abort_accepted" {
+            terminal_correlated_prompt("prompt\nwith\ttabs", pending, true).unwrap()
+        } else {
+            correlated_prompt("prompt", pending)
         }
-    }
-    write_json_atomic(&root.join("inputs.json"), &inputs).unwrap();
-    // The extension itself writes schema-2 readiness before real cancel admission.
-    run_extension_harness(root, true);
-    for (key, records) in &mut inputs {
-        let dir = root.join(key);
-        assert!(matches!(
-            ADAPTER.cancel_support(&dir).unwrap(),
-            super::super::CancelSupport::Supported
-        ));
-        cancel::request(&Store::open_unchecked(&dir), key).unwrap();
-        records[0]["cancel"] =
-            serde_json::json!(fs::read_to_string(dir.join(CoreRecord::Cancel.name())).unwrap());
-        fs::remove_file(dir.join(CoreRecord::Cancel.name())).unwrap();
-    }
+    });
+    // The extension itself writes schema-3 readiness before real cancel admission.
+    run_extension_harness(root, "startup");
+    forward_real_cancels(root, &mut inputs);
     for name in cases {
         let second = inputs[&format!("{name}_second")][0].clone();
         inputs
@@ -301,8 +359,7 @@ fn cancel_extension_executes_lifecycle_and_partial_failure_cases_in_node() {
             .push(second);
     }
     write_json_atomic(&root.join("inputs.json"), &inputs).unwrap();
-    run_extension_harness(root, false);
-    let outputs: Vec<serde_json::Value> = read_json(&root.join("payloads.json")).unwrap();
+    run_extension_harness(root, "main");
     for (name, cancelled, error) in [
         ("normal_complete", false, None),
         (
@@ -321,9 +378,7 @@ fn cancel_extension_executes_lifecycle_and_partial_failure_cases_in_node() {
         ("prompt_mismatch", false, None),
     ] {
         let dir = root.join(name);
-        let payloads = outputs.iter().find(|v| v["name"] == name).unwrap()["payloads"]
-            .as_array()
-            .unwrap();
+        let payloads = phase_payloads(root, "main", name);
         assert!(dir.join(CoreRecord::TurnClaim.name()).exists());
         if name == "prompt_mismatch" {
             assert!(payloads.is_empty());
@@ -336,7 +391,7 @@ fn cancel_extension_executes_lifecycle_and_partial_failure_cases_in_node() {
             );
             continue;
         }
-        for payload in payloads {
+        for payload in &payloads {
             ADAPTER.handle_hook(&dir, payload).unwrap();
         }
         let paths = event_paths(&dir).unwrap();
@@ -350,21 +405,339 @@ fn cancel_extension_executes_lifecycle_and_partial_failure_cases_in_node() {
             "{name}"
         );
         assert!(!dir.join(CoreRecord::TurnClaim.name()).exists(), "{name}");
+        // The settlement released the Claim, and every release retires what the extension
+        // reads as that Claim and its cancel authority.
+        assert_claim_retired(&dir, name);
     }
-    // Carry the JS-written receipt to a real next claim in that same session.
+    // The extension and the Rust reader agree on which pending turns are invalid: the two
+    // records the extension gave no authority are the ones `read_pending_turn` rejects, so
+    // no turn can be aborted that the hook could not then settle.
+    for name in [
+        "rejected_pending_fingerprint",
+        "rejected_pending_bom",
+        "rejected_pending_number_form",
+        "rejected_pending_repeated_member",
+        "rejected_pending_surrogate_member",
+    ] {
+        let dir = root.join(name);
+        assert!(phase_payloads(root, "main", name).is_empty(), "{name}");
+        assert!(read_pending_turn(&dir).is_err(), "{name}");
+        assert!(event_paths(&dir).unwrap().is_empty(), "{name}");
+        assert!(dir.join(CoreRecord::TurnClaim.name()).exists(), "{name}");
+    }
+    // The extension is the stricter of the two: a record TAB's reader accepts but TAB's
+    // writer never produces gave it no Claim.
+    let dir = root.join("pending_with_another_member");
+    assert!(phase_payloads(root, "main", "pending_with_another_member").is_empty());
+    assert!(read_pending_turn(&dir).unwrap().is_some());
+    // The JS-written schema 3 receipt round-trips: the shared reader accepts it, it asks for
+    // the forwarded request, and a real next Claim in that same session carries it as
+    // schema 3 with the new token.
     let dir = root.join("matched_duplicate");
-    let old: StartupReady = read_json(&dir.join(STARTUP_READY_FILE)).unwrap();
+    let old = present_startup(&dir);
+    assert_eq!(old.schema, 3);
+    assert_eq!(
+        old.cancel_intent(),
+        Some(super::startup_ready::CancelIntent::ForwardedRequest)
+    );
     let next = claim_pending_turn(&dir);
-    let carried: StartupReady = read_json(&dir.join(STARTUP_READY_FILE)).unwrap();
-    assert_eq!(carried.schema, old.schema);
-    assert_eq!(carried.schema, 2);
+    let carried = present_startup(&dir);
+    assert_eq!(carried.schema, 3);
     assert_eq!(carried.session_id, old.session_id);
+    assert_eq!(carried.input_ack_schema, old.input_ack_schema);
     assert_ne!(carried.claim_token, old.claim_token);
     assert_eq!(carried.claim_token, next.claim_token);
+    assert_eq!(
+        carried.cancel_intent(),
+        Some(super::startup_ready::CancelIntent::ForwardedRequest)
+    );
     assert!(matches!(
         ADAPTER.cancel_support(&dir).unwrap(),
-        super::super::CancelSupport::Supported
+        super::super::CancelSupport::Supported(_)
     ));
+    // The carried capability forwards a real cancel for the next Claim once its turn runs.
+    update_status(&dir, SessionState::Claimed, None, None).unwrap();
+    update_status(&dir, SessionState::Working, None, None).unwrap();
+    crate::native::session::cancel::request(&Store::open_unchecked(&dir), "matched_duplicate")
+        .unwrap();
+    let request: serde_json::Value =
+        read_json(&dir.join(super::cancel_request::CANCEL_REQUEST_FILE)).unwrap();
+    assert_eq!(
+        request,
+        serde_json::json!({"schema": 1, "claim_token": next.claim_token})
+    );
+}
+
+// Issue #196, point 1: once a turn settles, nothing left in its session lets the installed
+// extension treat that turn's marker as current. A real cancel is forwarded for the turn and
+// left unread (no tick) while the turn completes normally; the real settlement releases the
+// Claim and retires the pending turn and the request; replaying the exact marked prompt then
+// neither aborts nor reports.
+#[test]
+fn a_settled_turn_retires_its_claim_so_a_replayed_marker_neither_aborts_nor_reports() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let name = "settled_marker_replay";
+    let mut inputs = cancel_harness(root, &[name.to_owned()], |_, pending| {
+        correlated_prompt("prompt", pending)
+    });
+    run_extension_harness(root, "startup");
+    forward_real_cancels(root, &mut inputs);
+    write_json_atomic(&root.join("inputs.json"), &inputs).unwrap();
+    run_extension_harness(root, "settle");
+    let dir = root.join(name);
+    let payloads = phase_payloads(root, "settle", name);
+    assert_eq!(payloads.len(), 1);
+    // Before the settlement the Claim, its pending turn and the unread request are in place.
+    assert_eq!(
+        session_turn::current_claim_token(&Reader::open_unchecked(&dir))
+            .unwrap()
+            .as_deref(),
+        inputs[name][0]["token"].as_str()
+    );
+    assert!(dir.join(PENDING_TURN_FILE).is_file());
+    assert!(
+        dir.join(super::cancel_request::CANCEL_REQUEST_FILE)
+            .is_file()
+    );
+    ADAPTER.handle_hook(&dir, &payloads[0]).unwrap();
+    let paths = event_paths(&dir).unwrap();
+    assert_eq!(paths.len(), 1);
+    let event: SessionEvent = read_json(&paths[0]).unwrap();
+    assert_eq!(event.message, "result");
+    assert_eq!(event.error, None);
+    assert!(!event.cancelled);
+    assert_claim_retired(&dir, name);
+    run_extension_harness(root, "replay");
+    assert!(phase_payloads(root, "replay", name).is_empty());
+    assert_eq!(event_paths(&dir).unwrap().len(), 1);
+    assert_claim_retired(&dir, name);
+}
+
+// A `cancel` that stopped after recording the intent and before forwarding it leaves the core
+// record alone, which the extension does not read. Repeating `cancel` forwards the recorded
+// intent (the same request bytes, the intent unchanged) instead of refusing it as already
+// recorded; only then is a further `cancel` refused, and the extension aborts once.
+#[test]
+fn an_intent_recorded_without_its_forwarded_copy_is_forwarded_by_the_next_cancel() {
+    use crate::native::session::{CoreRecord, cancel};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let name = "intent_without_forward";
+    let inputs = cancel_harness(root, &[name.to_owned()], |_, pending| {
+        correlated_prompt("prompt", pending)
+    });
+    run_extension_harness(root, "startup");
+    let dir = root.join(name);
+    let store = Store::open_unchecked(&dir);
+    assert_eq!(present_startup(&dir).schema, 3);
+    let first = cancel::request(&store, name).unwrap();
+    let intent_path = dir.join(CoreRecord::Cancel.name());
+    let request_path = dir.join(super::cancel_request::CANCEL_REQUEST_FILE);
+    let intent = fs::read(&intent_path).unwrap();
+    let request = fs::read(&request_path).unwrap();
+    // The state a stop between the two writes leaves.
+    fs::remove_file(&request_path).unwrap();
+    run_extension_harness(root, "unforwarded");
+    let again = cancel::request(&store, name).unwrap();
+    assert_eq!(again.request_id, first.request_id);
+    assert_eq!(again.claim_token, inputs[name][0]["token"]);
+    assert_eq!(fs::read(&request_path).unwrap(), request);
+    assert_eq!(fs::read(&intent_path).unwrap(), intent);
+    let refused = cancel::request(&store, name).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("is already recorded"),
+        "{refused:#}"
+    );
+    assert_eq!(fs::read(&request_path).unwrap(), request);
+    assert_eq!(fs::read(&intent_path).unwrap(), intent);
+    run_extension_harness(root, "forwarded");
+    let payloads = phase_payloads(root, "forwarded", name);
+    assert_eq!(payloads.len(), 1);
+    ADAPTER.handle_hook(&dir, &payloads[0]).unwrap();
+    let paths = event_paths(&dir).unwrap();
+    assert_eq!(paths.len(), 1);
+    let event: SessionEvent = read_json(&paths[0]).unwrap();
+    assert!(event.cancelled);
+    assert_eq!(
+        event.error.as_deref(),
+        Some("cancelled: Pi turn ended with aborted")
+    );
+    assert_claim_retired(&dir, name);
+}
+
+// A session launched by 0.4.51 keeps that extension (startup schema 2, reading the core
+// claim and cancel records) until it is relaunched. Driven by the current Rust code, it keeps
+// its behaviour: `cancel` records the core intent and forwards nothing, the old extension
+// aborts once and its result settles as cancelled, the settlement retires the pending turn,
+// a replayed marker no longer aborts, and the next Claim carries schema 2 as schema 2.
+#[test]
+fn a_schema_two_extension_keeps_core_record_cancel_under_the_current_adapter() {
+    use crate::native::session::{CoreRecord, cancel};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let name = "schema_two";
+    fs::write(
+        root.join("extension.js"),
+        include_str!("../pi_extension_schema2_fixture.js"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("test.mjs"),
+        include_str!("../pi_schema2_test.mjs"),
+    )
+    .unwrap();
+    let dir = root.join(name);
+    let pending = super::test_support::working_pi_session(&dir, name);
+    // A second session keeps one extension instance across its release; see the harness.
+    let same_instance = "schema_two_same_instance";
+    let other = super::test_support::working_pi_session(&root.join(same_instance), same_instance);
+    let inputs = serde_json::json!({
+        name: [{
+            "token": pending.claim_token,
+            "prompt": correlated_prompt("prompt", &pending),
+            "response": marked("result", &pending),
+        }],
+        same_instance: [{
+            "token": other.claim_token,
+            "prompt": correlated_prompt("prompt", &other),
+            "response": marked("result", &other),
+        }],
+    });
+    write_json_atomic(&root.join("inputs.json"), &inputs).unwrap();
+    run_extension_harness(root, "startup");
+    cancel::request(
+        &Store::open_unchecked(root.join(same_instance)),
+        same_instance,
+    )
+    .unwrap();
+    let ready = present_startup(&dir);
+    assert_eq!(ready.schema, 2);
+    assert_eq!(ready.claim_token, pending.claim_token);
+    assert_eq!(
+        ready.cancel_intent(),
+        Some(super::startup_ready::CancelIntent::CoreRecord)
+    );
+    assert!(matches!(
+        ADAPTER.cancel_support(&dir).unwrap(),
+        super::super::CancelSupport::Supported(_)
+    ));
+    let store = Store::open_unchecked(&dir);
+    cancel::request(&store, name).unwrap();
+    assert!(dir.join(CoreRecord::Cancel.name()).is_file());
+    assert!(
+        !dir.join(super::cancel_request::CANCEL_REQUEST_FILE)
+            .exists()
+    );
+    let refused = cancel::request(&store, name).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("is already recorded"),
+        "{refused:#}"
+    );
+    run_extension_harness(root, "run");
+    let payloads = phase_payloads(root, "run", name);
+    assert_eq!(payloads.len(), 1);
+    ADAPTER.handle_hook(&dir, &payloads[0]).unwrap();
+    let paths = event_paths(&dir).unwrap();
+    assert_eq!(paths.len(), 1);
+    let event: SessionEvent = read_json(&paths[0]).unwrap();
+    assert!(event.cancelled);
+    assert_eq!(
+        event.error.as_deref(),
+        Some("cancelled: Pi turn ended with aborted")
+    );
+    assert!(!dir.join(CoreRecord::TurnClaim.name()).exists());
+    // A session of an older extension keeps the lifecycle its records had before schema 3:
+    // the release retires nothing. The pending turn stays where the failure monitor of the
+    // wrapper that launched the session reads it without the lifecycle lock, and it grants
+    // this extension nothing, because its Claim is the core claim file.
+    assert_eq!(
+        read_pending_turn(&dir).unwrap().unwrap().claim_token,
+        pending.claim_token
+    );
+    assert!(dir.join(CANCEL_ACCEPTED_FILE).is_file());
+    assert!(
+        !dir.join(super::cancel_request::CANCEL_REQUEST_FILE)
+            .exists()
+    );
+    run_extension_harness(root, "replay");
+    assert!(phase_payloads(root, "replay", name).is_empty());
+    assert_eq!(event_paths(&dir).unwrap().len(), 1);
+    // The next real Claim carries the old extension's evidence without upgrading it.
+    let next = claim_pending_turn(&dir);
+    let carried = present_startup(&dir);
+    assert_eq!(carried.schema, 2);
+    assert_eq!(carried.session_id, ready.session_id);
+    assert_eq!(carried.claim_token, next.claim_token);
+    assert_eq!(
+        carried.cancel_intent(),
+        Some(super::startup_ready::CancelIntent::CoreRecord)
+    );
+    assert!(matches!(
+        ADAPTER.cancel_support(&dir).unwrap(),
+        super::super::CancelSupport::Supported(_)
+    ));
+}
+
+// A session launched by 0.4.51 keeps running that binary's wrapper after an upgrade, and
+// its failure monitor reads the pending turn with this same reader and without the lifecycle
+// lock: a record that vanished under that read would be reported as a failure of the whole
+// session. So a release by the current binary never removes that record in a session whose
+// extension reported schema 1 or 2: wherever the release stops, the reader still finds it.
+#[test]
+fn a_release_never_removes_the_pending_turn_of_a_session_of_an_older_extension() {
+    use crate::native::session::primitives::{injected_fault, with_fault_budget};
+    for schema in [1, 2] {
+        for budget in 0.. {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path().join("session-older-extension");
+            let pending = super::test_support::working_pi_session(&dir, "session-older-extension");
+            write_json_atomic(
+                &dir.join(STARTUP_READY_FILE),
+                &StartupReady {
+                    input_ack_schema: None,
+                    schema,
+                    claim_token: pending.claim_token.clone(),
+                    session_id: "native".into(),
+                },
+            )
+            .unwrap();
+            let store = Store::open_unchecked(&dir);
+            let outcome = with_fault_budget(budget, || {
+                session_turn::Report::for_claim(
+                    &store,
+                    FirstPartyCli::Pi,
+                    Some(&pending.claim_token),
+                )
+                .complete("answer", None, None)
+            });
+            let still_there = |when: &str| {
+                assert_eq!(
+                    read_pending_turn(&dir)
+                        .unwrap_or_else(|error| panic!(
+                            "schema {schema}, budget {budget}, {when}: {error:#}"
+                        ))
+                        .unwrap_or_else(|| panic!(
+                            "schema {schema}, budget {budget}, {when}: the pending turn is gone"
+                        ))
+                        .claim_token,
+                    pending.claim_token
+                );
+            };
+            still_there("where the release stopped");
+            match outcome {
+                Ok(()) => {
+                    assert!(session_turn::current_claim_token(&store).unwrap().is_none());
+                    assert!(budget > 0);
+                    break;
+                }
+                Err(error) => assert!(injected_fault(&error), "{error:#}"),
+            }
+            session_turn::recover_pending_completion(&dir).unwrap();
+            still_there("after recovery");
+            assert!(budget < 64, "the settlement never completed");
+        }
+    }
 }
 
 #[test]
@@ -382,7 +755,7 @@ fn the_windows_follow_up_gate_reads_only_the_claim_independent_capability() {
         windows_follow_up_static(&reader),
         refused("Pi startup receipt is missing")
     );
-    // The follow-up rewrites a schema 2 record's Claim before the preflight, so another
+    // The follow-up rewrites a schema 2 or 3 record's Claim before the preflight, so another
     // Claim is no refusal; a legacy or capability-less record refuses whatever its Claim.
     for (schema, capability, token, offered) in [
         (1, None, "1-2-3", false),
@@ -390,6 +763,10 @@ fn the_windows_follow_up_gate_reads_only_the_claim_independent_capability() {
         (2, Some(2), "1-2-3", false),
         (2, Some(1), "1-2-3", true),
         (2, Some(1), "4-5-6", true),
+        (3, None, "1-2-3", false),
+        (3, Some(2), "1-2-3", false),
+        (3, Some(1), "1-2-3", true),
+        (3, Some(1), "4-5-6", true),
     ] {
         write_json_atomic(
             &directory.path().join(STARTUP_READY_FILE),
@@ -413,6 +790,21 @@ fn the_windows_follow_up_gate_reads_only_the_claim_independent_capability() {
             "{schema} {capability:?} {token}"
         );
     }
+    // A schema no extension wrote is unusable, as malformed bytes are.
+    write_json_atomic(
+        &directory.path().join(STARTUP_READY_FILE),
+        &StartupReady {
+            input_ack_schema: Some(1),
+            schema: 4,
+            claim_token: "1-2-3".into(),
+            session_id: "native".into(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        windows_follow_up_static(&reader),
+        FollowUpStatic::Unknown(detail) if !detail.is_empty()
+    ));
     fs::write(directory.path().join(STARTUP_READY_FILE), "not-json").unwrap();
     assert!(matches!(
         windows_follow_up_static(&reader),
@@ -428,15 +820,18 @@ fn the_windows_follow_up_gate_reads_only_the_claim_independent_capability() {
 }
 
 #[test]
-fn cancel_support_requires_schema_two_and_current_claim() {
+fn cancel_support_requires_schema_two_or_three_and_current_claim() {
     let directory = tempfile::tempdir().unwrap();
     let pending = claim_pending_turn(directory.path());
     for (schema, token, session, supported) in [
         (1, pending.claim_token.as_str(), "native", false),
         (2, "1-2-3", "native", false),
         (2, pending.claim_token.as_str(), "", false),
-        (3, pending.claim_token.as_str(), "native", false),
+        (3, "1-2-3", "native", false),
+        (3, pending.claim_token.as_str(), "", false),
+        (4, pending.claim_token.as_str(), "native", false),
         (2, pending.claim_token.as_str(), "native", true),
+        (3, pending.claim_token.as_str(), "native", true),
     ] {
         write_json_atomic(
             &directory.path().join(STARTUP_READY_FILE),
@@ -451,9 +846,10 @@ fn cancel_support_requires_schema_two_and_current_claim() {
         assert_eq!(
             matches!(
                 ADAPTER.cancel_support(directory.path()).unwrap(),
-                super::super::CancelSupport::Supported
+                super::super::CancelSupport::Supported(_)
             ),
-            supported
+            supported,
+            "schema {schema} token {token} session {session:?}"
         );
     }
     for contents in [None, Some("not-json")] {
@@ -473,14 +869,14 @@ fn cancel_support_requires_schema_two_and_current_claim() {
 #[test]
 fn cancel_support_refuses_a_legacy_record_before_reading_the_claim() {
     // A schema 1 record never offers cancel, so an unreadable Claim is not consulted:
-    // the answer stays Unsupported, as it was before the shared reader. A schema 2 record
-    // does consult the Claim, and its read failure surfaces as before.
+    // the answer stays Unsupported, as it was before the shared reader. A schema 2 or 3
+    // record does consult the Claim, and its read failure surfaces as before.
     let directory = tempfile::tempdir().unwrap();
     let pending = claim_pending_turn(directory.path());
     let claim = directory.path().join("turn.claim");
     fs::remove_file(&claim).unwrap();
     fs::create_dir(&claim).unwrap();
-    for (schema, unsupported) in [(1, true), (2, false)] {
+    for (schema, unsupported) in [(1, true), (2, false), (3, false)] {
         write_json_atomic(
             &directory.path().join(STARTUP_READY_FILE),
             &StartupReady {
@@ -530,7 +926,9 @@ fn cancel_accepted_cleanup_is_owned_by_pending_turn_lifecycle() {
 
 #[test]
 fn cancel_support_survives_follow_up_and_delivery_rollback_without_upgrading_legacy() {
-    for schema in [1, 2] {
+    // Each follow-up carries the record forward under its own schema: schema 1 is never
+    // upgraded, a carried schema 2 stays 2 and a carried schema 3 stays 3.
+    for schema in [1, 2, 3] {
         let directory = tempfile::tempdir().unwrap();
         let pending = claim_pending_turn(directory.path());
         write_json_atomic(
@@ -549,10 +947,18 @@ fn cancel_support_survives_follow_up_and_delivery_rollback_without_upgrading_leg
             assert_eq!(
                 matches!(
                     ADAPTER.cancel_support(directory.path()).unwrap(),
-                    super::super::CancelSupport::Supported
+                    super::super::CancelSupport::Supported(_)
                 ),
-                schema == 2
+                schema != 1,
+                "schema {schema} claim {token}"
             );
+            let carried: StartupReady =
+                read_json(&directory.path().join(STARTUP_READY_FILE)).unwrap();
+            assert_eq!(carried.schema, schema, "claim {token}");
+            assert_eq!(carried.session_id, "native");
+            if schema != 1 {
+                assert_eq!(carried.claim_token, token);
+            }
             cancel_pending_turn(directory.path(), token).unwrap();
         }
     }
@@ -583,13 +989,16 @@ fn windows_console_prompt_preserves_multiline_input_without_raw_submission_keys(
     );
 }
 
+// The extension reads no core record (issue #196): its Claim is the pending turn and its
+// cancel intent the forwarded request, both this adapter's records, retired with the Claim.
+// The match stays exhaustive so that a new core record must be judged here before it builds.
 fn assert_core_record_contract(extension: &str) {
     use crate::native::session::CoreRecord;
     fn allowed(record: CoreRecord) -> bool {
         match record {
             CoreRecord::Hold => false,
-            CoreRecord::Cancel => true,
-            CoreRecord::TurnClaim => true,
+            CoreRecord::Cancel => false,
+            CoreRecord::TurnClaim => false,
             CoreRecord::Completion => false,
             CoreRecord::Owner => false,
             CoreRecord::Closed => false,
@@ -643,6 +1052,13 @@ fn assert_core_record_contract(extension: &str) {
             allowed(record),
             "Pi core record contract changed for {}; update the declared contract",
             record.name()
+        );
+    }
+    // What it reads instead: the three records the Claim's retirement removes.
+    for record in CLAIM_RECORDS {
+        assert!(
+            extension.contains(&format!("\"{record}\"")),
+            "the extension no longer names {record}"
         );
     }
 }
@@ -916,6 +1332,52 @@ fn launch_plan_watcher_starts_the_hook_failure_monitor_only_when_started() {
     );
 }
 
+// The launch plan records that the session gets this version's extension before it installs
+// the pending turn: a plan whose pending turn is refused has already written the record.
+#[test]
+fn the_launch_plan_records_the_installation_before_the_pending_turn() {
+    fn context(directory: &Path) -> LaunchContext<'_> {
+        LaunchContext {
+            bridge_executable: Path::new("/opt/agent-bridge"),
+            directory,
+            workspace: directory,
+            title: "Pi test",
+            prompt: "hello",
+            yolo: false,
+            model: None,
+            effort: None,
+            provider_version: "fixture",
+        }
+    }
+    for windows in [false, true] {
+        // A session that has ended refuses the pending turn; the record is already there.
+        let ended = tempfile::tempdir().unwrap();
+        let claim = session_turn::claim(&Store::open_unchecked(ended.path()), &[]).unwrap();
+        claim.retain();
+        super::test_support::stored_state(ended.path(), &SessionState::Failed);
+        assert!(
+            prepare_launch_for_platform(context(ended.path()), windows, |_, _| Ok(false)).is_err()
+        );
+        assert!(super::launch_decision::extension_installed(
+            &Reader::open_unchecked(ended.path())
+        ));
+        assert!(!ended.path().join(PENDING_TURN_FILE).exists());
+
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let claim = session_turn::claim(&Store::open_unchecked(dir), &[]).unwrap();
+        let token = claim.token().to_owned();
+        claim.retain();
+        super::test_support::launching_status(dir);
+        prepare_launch_for_platform(context(dir), windows, |_, _| Ok(false)).unwrap();
+        assert!(super::launch_decision::extension_installed(
+            &Reader::open_unchecked(dir)
+        ));
+        let pending = read_pending_turn(dir).unwrap().unwrap();
+        assert_eq!(pending.claim_token, token);
+    }
+}
+
 #[test]
 fn usage_extension_reports_pi_usage_beside_every_outcome_in_node() {
     use crate::native::session::schema::SessionManifest;
@@ -978,36 +1440,38 @@ fn usage_extension_reports_pi_usage_beside_every_outcome_in_node() {
                 fs::remove_file(dir.join(CoreRecord::TurnClaim.name())).unwrap();
             }
             let pending = claim_pending_turn(&dir);
+            super::test_support::launched_with_this_extension(&dir);
             let mut record = serde_json::json!({
                 "token": pending.claim_token,
-                "claim": fs::read_to_string(dir.join(CoreRecord::TurnClaim.name())).unwrap(),
+                "pending": fs::read_to_string(dir.join(PENDING_TURN_FILE)).unwrap(),
                 "prompt": correlated_prompt("prompt", &pending),
                 "response": marked("result", &pending),
             });
             if name == "cancelled_keeps_usage" {
-                // Cancel admission needs the extension's schema-2 readiness for this claim.
+                // Cancel admission needs the current extension's schema-3 readiness for this
+                // claim; the real `cancel` then forwards the request the extension reads. The
+                // core intent stays for the Report's recheck at settlement.
                 write_json_atomic(
                     &dir.join(STARTUP_READY_FILE),
                     &StartupReady {
                         input_ack_schema: None,
-                        schema: 2,
+                        schema: 3,
                         claim_token: pending.claim_token.clone(),
                         session_id: name.into(),
                     },
                 )
                 .unwrap();
                 cancel::request(&Store::open_unchecked(&dir), name).unwrap();
-                record["cancel"] = serde_json::json!(
-                    fs::read_to_string(dir.join(CoreRecord::Cancel.name())).unwrap()
-                );
-                fs::remove_file(dir.join(CoreRecord::Cancel.name())).unwrap();
+                let request = dir.join(super::cancel_request::CANCEL_REQUEST_FILE);
+                record["cancel"] = serde_json::json!(fs::read_to_string(&request).unwrap());
+                fs::remove_file(&request).unwrap();
             }
             records.push(record);
         }
         inputs.insert(name.to_owned(), serde_json::Value::Array(records));
     }
     write_json_atomic(&root.join("inputs.json"), &inputs).unwrap();
-    run_extension_harness(root, false);
+    run_extension_harness(root, "main");
     let outputs: Vec<serde_json::Value> = read_json(&root.join("payloads.json")).unwrap();
     let live_second_request = (793, 58, 16640, 0, Some(23), 17491);
     // (case, error, cancelled, usage (tokens), usage_error)
@@ -1116,6 +1580,7 @@ fn usage_extension_reports_pi_usage_beside_every_outcome_in_node() {
         }
         // The usage is part of the published bytes, so the journal predicate covers it.
         assert!(!dir.join(CoreRecord::TurnClaim.name()).exists(), "{name}");
+        assert_claim_retired(&dir, name);
     }
     // The failure signal keeps the reported usage, and the monitor records it.
     for (name, total, usage_error) in [

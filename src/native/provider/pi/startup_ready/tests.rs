@@ -54,6 +54,8 @@ enum Expected {
         resolves: bool,
         cancel: bool,
         ack: bool,
+        /// Where the extension reads a cancel, whatever Claim the record names.
+        intent: Option<CancelIntent>,
     },
 }
 
@@ -65,116 +67,134 @@ fn observe(directory: &std::path::Path) -> Expected {
             resolves: ready.resolves_startup_for(CLAIM),
             cancel: ready.supports_cancel_for(CLAIM),
             ack: ready.acknowledges_windows_input_for(CLAIM),
+            intent: ready.cancel_intent(),
         },
     }
 }
 
+// Where each schema that offers cancel reads it: schema 2 polls the core record itself,
+// schema 3 reads only the request this adapter forwards.
+fn cancel_schemas() -> [(u32, CancelIntent); 2] {
+    [
+        (2, CancelIntent::CoreRecord),
+        (3, CancelIntent::ForwardedRequest),
+    ]
+}
+
 #[test]
 fn one_bounded_read_applies_one_floor_and_answers_every_question() {
-    let present = |resolves, cancel, ack| Expected::Present {
+    let present = |resolves, cancel, ack, intent| Expected::Present {
         resolves,
         cancel,
         ack,
+        intent,
     };
-    let full = record(2, CLAIM, "pi-native", Some(1));
-    let cases: Vec<(&str, Fixture, Expected)> = vec![
-        ("absent", Fixture::Absent, Expected::Absent),
+    let mut cases: Vec<(String, Fixture, Expected)> = vec![
+        ("absent".into(), Fixture::Absent, Expected::Absent),
         (
-            "malformed_json",
+            "malformed_json".into(),
             Fixture::Bytes(b"{".to_vec()),
             Expected::Unreadable,
         ),
         (
-            "invalid_utf8",
+            "invalid_utf8".into(),
             Fixture::Bytes(vec![0xff]),
             Expected::Unreadable,
         ),
         (
-            "wrong_shape",
+            "wrong_shape".into(),
             Fixture::Json(serde_json::json!({"schema": "2"})),
             Expected::Unreadable,
         ),
         (
-            "schema_0",
+            "schema_0".into(),
             Fixture::Json(record(0, CLAIM, "pi-native", Some(1))),
             Expected::Unreadable,
         ),
         (
-            "schema_3",
-            Fixture::Json(record(3, CLAIM, "pi-native", Some(1))),
+            "schema_4".into(),
+            Fixture::Json(record(4, CLAIM, "pi-native", Some(1))),
             Expected::Unreadable,
         ),
+        // Schema 1 resolves startup but never offers cancel or acknowledgement.
         (
-            "schema_1",
+            "schema_1".into(),
             Fixture::Json(record(1, CLAIM, "pi-native", None)),
-            present(true, false, false),
+            present(true, false, false, None),
         ),
         (
-            "schema_1_claiming_ack",
+            "schema_1_claiming_ack".into(),
             Fixture::Json(record(1, CLAIM, "pi-native", Some(1))),
-            present(true, false, false),
-        ),
-        (
-            "schema_2_without_ack",
-            Fixture::Json(record(2, CLAIM, "pi-native", None)),
-            present(true, true, false),
-        ),
-        (
-            "schema_2_ack_1",
-            Fixture::Json(full.clone()),
-            present(true, true, true),
-        ),
-        (
-            "schema_2_ack_2",
-            Fixture::Json(record(2, CLAIM, "pi-native", Some(2))),
-            present(true, true, false),
-        ),
-        (
-            "blank_id",
-            Fixture::Json(record(2, CLAIM, " ", Some(1))),
-            Expected::Unreadable,
-        ),
-        (
-            "id_256_bytes",
-            Fixture::Json(record(2, CLAIM, &"s".repeat(256), Some(1))),
-            present(true, true, true),
-        ),
-        (
-            "id_257_bytes",
-            Fixture::Json(record(2, CLAIM, &"s".repeat(257), Some(1))),
-            Expected::Unreadable,
-        ),
-        (
-            "id_with_newline",
-            Fixture::Json(record(2, CLAIM, "pi\nnative", Some(1))),
-            Expected::Unreadable,
-        ),
-        (
-            "id_with_delete",
-            Fixture::Json(record(2, CLAIM, "pi\u{7f}native", Some(1))),
-            Expected::Unreadable,
-        ),
-        (
-            "invalid_claim_token",
-            Fixture::Json(record(2, "claim", "pi-native", Some(1))),
-            Expected::Unreadable,
-        ),
-        (
-            "claim_mismatch",
-            Fixture::Json(record(2, NEXT_CLAIM, "pi-native", Some(1))),
-            present(false, false, false),
-        ),
-        (
-            "at_the_bound",
-            Fixture::Bytes(padded(&full, 4096)),
-            present(true, true, true),
-        ),
-        (
-            "over_the_bound",
-            Fixture::Bytes(padded(&full, 4097)),
-            Expected::Unreadable,
+            present(true, false, false, None),
         ),
     ];
+    for (schema, intent) in cancel_schemas() {
+        let intent = Some(intent);
+        let full = record(schema, CLAIM, "pi-native", Some(1));
+        let name = |case: &str| format!("schema_{schema}_{case}");
+        cases.extend([
+            (
+                name("without_ack"),
+                Fixture::Json(record(schema, CLAIM, "pi-native", None)),
+                present(true, true, false, intent),
+            ),
+            (
+                name("ack_1"),
+                Fixture::Json(full.clone()),
+                present(true, true, true, intent),
+            ),
+            (
+                name("ack_2"),
+                Fixture::Json(record(schema, CLAIM, "pi-native", Some(2))),
+                present(true, true, false, intent),
+            ),
+            (
+                name("blank_id"),
+                Fixture::Json(record(schema, CLAIM, " ", Some(1))),
+                Expected::Unreadable,
+            ),
+            (
+                name("id_256_bytes"),
+                Fixture::Json(record(schema, CLAIM, &"s".repeat(256), Some(1))),
+                present(true, true, true, intent),
+            ),
+            (
+                name("id_257_bytes"),
+                Fixture::Json(record(schema, CLAIM, &"s".repeat(257), Some(1))),
+                Expected::Unreadable,
+            ),
+            (
+                name("id_with_newline"),
+                Fixture::Json(record(schema, CLAIM, "pi\nnative", Some(1))),
+                Expected::Unreadable,
+            ),
+            (
+                name("id_with_delete"),
+                Fixture::Json(record(schema, CLAIM, "pi\u{7f}native", Some(1))),
+                Expected::Unreadable,
+            ),
+            (
+                name("invalid_claim_token"),
+                Fixture::Json(record(schema, "claim", "pi-native", Some(1))),
+                Expected::Unreadable,
+            ),
+            (
+                name("claim_mismatch"),
+                Fixture::Json(record(schema, NEXT_CLAIM, "pi-native", Some(1))),
+                present(false, false, false, intent),
+            ),
+            (
+                name("at_the_bound"),
+                Fixture::Bytes(padded(&full, 4096)),
+                present(true, true, true, intent),
+            ),
+            (
+                name("over_the_bound"),
+                Fixture::Bytes(padded(&full, 4097)),
+                Expected::Unreadable,
+            ),
+        ]);
+    }
     for (name, fixture, expected) in cases {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open_unchecked(directory.path());
@@ -186,43 +206,59 @@ fn one_bounded_read_applies_one_floor_and_answers_every_question() {
 }
 
 #[test]
-fn carry_forward_rewrites_only_a_present_schema_two_record() {
-    let full = record(2, CLAIM, "pi-native", Some(1));
-    for (name, fixture, rewritten) in [
-        ("absent", Fixture::Absent, None),
-        ("malformed_json", Fixture::Bytes(b"{".to_vec()), None),
+fn carry_forward_rewrites_only_a_present_schema_two_or_three_record() {
+    let mut cases: Vec<(String, Fixture, Option<serde_json::Value>)> = vec![
+        ("absent".into(), Fixture::Absent, None),
+        ("malformed_json".into(), Fixture::Bytes(b"{".to_vec()), None),
         (
-            "schema_1",
+            "schema_1".into(),
             Fixture::Json(record(1, CLAIM, "pi-native", None)),
             None,
         ),
         (
-            "schema_1_claiming_ack",
+            "schema_1_claiming_ack".into(),
             Fixture::Json(record(1, CLAIM, "pi-native", Some(1))),
             None,
         ),
         (
-            "invalid_id",
-            Fixture::Json(record(2, CLAIM, "pi\nnative", Some(1))),
+            "schema_4".into(),
+            Fixture::Json(record(4, CLAIM, "pi-native", Some(1))),
             None,
         ),
-        ("over_the_bound", Fixture::Bytes(padded(&full, 4097)), None),
-        (
-            "schema_2_without_ack",
-            Fixture::Json(record(2, CLAIM, "pi-native", None)),
-            Some(record(2, NEXT_CLAIM, "pi-native", None)),
-        ),
-        (
-            "schema_2_ack_1",
-            Fixture::Json(full.clone()),
-            Some(record(2, NEXT_CLAIM, "pi-native", Some(1))),
-        ),
-        (
-            "schema_2_already_carried",
-            Fixture::Json(record(2, NEXT_CLAIM, "pi-native", Some(1))),
-            Some(record(2, NEXT_CLAIM, "pi-native", Some(1))),
-        ),
-    ] {
+    ];
+    // A carried record keeps its schema: schema 2 stays 2 and schema 3 stays 3.
+    for (schema, _) in cancel_schemas() {
+        let full = record(schema, CLAIM, "pi-native", Some(1));
+        let name = |case: &str| format!("schema_{schema}_{case}");
+        cases.extend([
+            (
+                name("invalid_id"),
+                Fixture::Json(record(schema, CLAIM, "pi\nnative", Some(1))),
+                None,
+            ),
+            (
+                name("over_the_bound"),
+                Fixture::Bytes(padded(&full, 4097)),
+                None,
+            ),
+            (
+                name("without_ack"),
+                Fixture::Json(record(schema, CLAIM, "pi-native", None)),
+                Some(record(schema, NEXT_CLAIM, "pi-native", None)),
+            ),
+            (
+                name("ack_1"),
+                Fixture::Json(full.clone()),
+                Some(record(schema, NEXT_CLAIM, "pi-native", Some(1))),
+            ),
+            (
+                name("already_carried"),
+                Fixture::Json(record(schema, NEXT_CLAIM, "pi-native", Some(1))),
+                Some(record(schema, NEXT_CLAIM, "pi-native", Some(1))),
+            ),
+        ]);
+    }
+    for (name, fixture, rewritten) in cases {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open_unchecked(directory.path());
         install(&store, &fixture);
@@ -239,6 +275,11 @@ fn carry_forward_rewrites_only_a_present_schema_two_record() {
                 let StartupReadiness::Present(ready) = read(&store) else {
                     panic!("{name}: carried record must stay readable");
                 };
+                assert_eq!(
+                    serde_json::json!(ready.schema),
+                    expected["schema"],
+                    "{name}"
+                );
                 assert!(ready.supports_cancel_for(NEXT_CLAIM), "{name}");
                 assert!(!ready.supports_cancel_for(CLAIM), "{name}");
                 assert_eq!(
@@ -253,16 +294,18 @@ fn carry_forward_rewrites_only_a_present_schema_two_record() {
 
 #[test]
 fn carry_forward_refuses_an_invalid_next_claim_without_touching_the_record() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open_unchecked(directory.path());
-    install(
-        &store,
-        &Fixture::Json(record(2, CLAIM, "pi-native", Some(1))),
-    );
-    let path = directory.path().join(STARTUP_READY_FILE);
-    let before = fs::read(&path).unwrap();
-    assert!(carry_forward(&store, "claim").is_err());
-    assert_eq!(fs::read(&path).unwrap(), before);
+    for (schema, _) in cancel_schemas() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_unchecked(directory.path());
+        install(
+            &store,
+            &Fixture::Json(record(schema, CLAIM, "pi-native", Some(1))),
+        );
+        let path = directory.path().join(STARTUP_READY_FILE);
+        let before = fs::read(&path).unwrap();
+        assert!(carry_forward(&store, "claim").is_err(), "schema {schema}");
+        assert_eq!(fs::read(&path).unwrap(), before, "schema {schema}");
+    }
 }
 
 #[test]

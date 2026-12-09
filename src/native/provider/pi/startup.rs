@@ -42,7 +42,10 @@ fn send_initial_prompt_after_startup(
     // cannot prove that its trust dialog has gone away: Enter would choose a button.
     // This is readiness, not consent; Pi can reach session_start after declining trust.
     let wait = || -> Result<()> {
-        let pending = read_pending_turn(directory)?.context("Pi initial turn is missing")?;
+        // The pending turn is retired with its Claim, so its absence here is a released
+        // Claim as much as a turn that was never installed.
+        let pending = read_pending_turn(directory)?
+            .context("Pi initial turn is missing; no initial console input was sent")?;
         loop {
             if Instant::now() >= deadline {
                 bail!(

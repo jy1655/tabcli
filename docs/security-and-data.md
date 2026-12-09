@@ -181,8 +181,14 @@ it. The [contributor record map](architecture.md#session-records) lists the life
 
 Pi on native Windows also retains `pi-input-accepted-<claim>.json`. It contains the claim,
 Pi session id, submitted frame's SHA-256 and UTF-8 byte length, and the `agent_start` signal.
-The pending Pi record holds the expected fingerprint. These records contain no prompt copy
-and grant no result, input, or cancellation authority. Close retains them with the session.
+It contains no prompt copy and grants no result, input, or cancellation authority; close
+retains it with the session. The pending Pi record holds the expected fingerprint, also
+without a prompt copy. An extension of startup schema 3 reads that record as its current
+claim, and TAB removes it when the claim is released, if that release reads the session's
+`pi-launch-decision.json` exactly as the launch wrote it. A release that does not, because
+the record is missing (a session an earlier TAB launched has none), changed or unreadable
+then, leaves it: it stays until the next claim replaces it or a refused follow-up's rollback
+removes it.
 
 For Codex, `codex-questions-<claim>.json` retains structured question ids, titles, and options,
 Request identity, and an incompleteness flag. The complete serialized record is limited to

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 function assistantText(message) {
@@ -178,12 +178,15 @@ export default function (pi) {
   let inputCandidate;
   let inputAttemptedClaim;
 
-  function readInputPending() {
+  // This extension reads only records TAB's Pi adapter owns, never a core record, and
+  // accepts each one only as exactly the bytes its writer produces. A link at the record's
+  // path, anything but a regular file or more than 4096 bytes reads as no record.
+  function readOwnBytes(name) {
     const directory = process.env.AGENT_BRIDGE_NATIVE_SESSION_DIR;
     if (!directory) return undefined;
     let fd;
     try {
-      const path = join(directory, "pi-pending-turn.json");
+      const path = join(directory, name);
       if (!lstatSync(path).isFile()) return undefined;
       fd = openSync(path, "r");
       const stat = fstatSync(fd);
@@ -196,7 +199,7 @@ export default function (pi) {
         length += count;
       }
       if (length > 4096) return undefined;
-      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
+      return bytes.subarray(0, length);
     } catch {
       return undefined;
     } finally {
@@ -204,17 +207,54 @@ export default function (pi) {
     }
   }
 
-  function armInput(event) {
+  // TAB writes a record as two-space indented JSON with its members in a fixed order. The
+  // values here are integers and ASCII strings, for which this serialization is those bytes.
+  function writtenByTab(bytes, value) {
+    return Buffer.from(JSON.stringify(value, null, 2), "utf8").equals(bytes);
+  }
+
+  function validInputFingerprint(fingerprint) {
+    return fingerprint !== null && typeof fingerprint === "object" && !Array.isArray(fingerprint)
+      && typeof fingerprint.sha256 === "string" && /^[0-9a-f]{64}$/.test(fingerprint.sha256)
+      && Number.isSafeInteger(fingerprint.utf8_bytes) && fingerprint.utf8_bytes > 0;
+  }
+
+  // The pending turn is this extension's Claim. TAB installs it for the current Claim and
+  // removes it, under its lifecycle lock, before that Claim is released on any path, so an
+  // absent or changed record ends correlation and cancel authority. The record is parsed
+  // only to learn which Claim and input fingerprint it names; it is then accepted only if
+  // its bytes are exactly what TAB writes for them. No other member, order, number form or
+  // encoding passes, so every record accepted here is one TAB's own reader accepts, and a
+  // turn TAB could not settle gets no authority.
+  function readPendingTurn() {
+    const bytes = readOwnBytes("pi-pending-turn.json");
+    if (!bytes) return undefined;
+    let pending;
+    try {
+      pending = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    } catch {
+      return undefined;
+    }
+    const claim = pending?.claim_token;
+    if (typeof claim !== "string" || !/^[0-9-]{1,160}$/.test(claim)) return undefined;
+    const turn = { schema: 1, claim_token: claim, marker: `<!-- agent-bridge-pi-turn:${claim} -->` };
+    if (pending.windows_input !== undefined) {
+      if (!validInputFingerprint(pending.windows_input)) return undefined;
+      turn.windows_input = {
+        sha256: pending.windows_input.sha256, utf8_bytes: pending.windows_input.utf8_bytes,
+      };
+    }
+    return writtenByTab(bytes, turn) ? turn : undefined;
+  }
+
+  // `binding` is the pending turn that decided this prompt's correlation: one read serves
+  // both decisions, so a receipt is never armed for a prompt whose result is not collected.
+  function armInput(event, binding) {
     if (process.platform !== "win32"
         || (event.images !== undefined && (!Array.isArray(event.images) || event.images.length !== 0))) return;
-    const binding = readInputPending();
     const claim = binding?.claim_token;
     const fingerprint = binding?.windows_input;
-    if (binding?.schema !== 1 || typeof claim !== "string" || !/^[0-9-]{1,160}$/.test(claim)
-        || binding.marker !== `<!-- agent-bridge-pi-turn:${claim} -->`
-        || !fingerprint || Object.keys(fingerprint).length !== 2
-        || typeof fingerprint.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(fingerprint.sha256)
-        || !Number.isSafeInteger(fingerprint.utf8_bytes) || fingerprint.utf8_bytes <= 0) return;
+    if (!binding || !fingerprint) return;
     const digest = createHash("sha256").update(event.prompt, "utf8").digest("hex");
     const length = Buffer.byteLength(event.prompt, "utf8");
     if (digest === fingerprint.sha256 && length === fingerprint.utf8_bytes) {
@@ -227,8 +267,8 @@ export default function (pi) {
     inputCandidate = undefined;
     if (!candidate || inputAttemptedClaim === candidate.claim_token
         || readActiveClaimToken() !== candidate.claim_token) return;
-    // Reading the current claim witnesses this frame's submission at agent_start.
-    // Later retirement does not undo that historical fact.
+    // Reading the pending turn of this claim witnesses this frame's submission at
+    // agent_start. Later retirement does not undo that historical fact.
     inputAttemptedClaim = candidate.claim_token;
     const directory = process.env.AGENT_BRIDGE_NATIVE_SESSION_DIR;
     const temporary = join(directory, `.pi-input-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
@@ -253,27 +293,9 @@ export default function (pi) {
     cancelTimer = undefined;
   }
 
-  function readRecord(name) {
-    const directory = process.env.AGENT_BRIDGE_NATIVE_SESSION_DIR;
-    if (!directory) return undefined;
-    try { return JSON.parse(readFileSync(join(directory, name), "utf8")); }
-    catch { return undefined; }
-  }
-
-  // The declared reads of TAB's core records take TAB's core read policy: a link at
-  // the record's path, or anything but a regular file, is refused, and the text must be
-  // UTF-8. A refusal throws, and every caller reads it as no record. A byte-order mark
-  // stays in the text, as the earlier "utf8" read kept it.
-  function readCoreText(directory, name) {
-    const path = join(directory, name);
-    if (!lstatSync(path).isFile()) throw new Error(`refusing non-regular session file: ${name}`);
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
-  }
-
-  function readCoreRecord(directory, name) {
-    if (!directory) return undefined;
-    try { return JSON.parse(readCoreText(directory, name)); }
-    catch { return undefined; }
+  // The acceptance this extension writes after it called abort for a claim.
+  function acceptanceOf(claimToken) {
+    return JSON.stringify({ schema: 1, claim_token: claimToken });
   }
 
   function startCancelTimer(ctx) {
@@ -287,16 +309,18 @@ export default function (pi) {
           || !activePromptCorrelated || abortClaimToken === claimToken
           || readActiveClaimToken() !== claimToken) return;
       const directory = process.env.AGENT_BRIDGE_NATIVE_SESSION_DIR;
-      const cancel = readCoreRecord(directory, "cancel.json");
-      if (cancel?.schema !== 1 || cancel.claim_token !== claimToken) return;
+      // TAB forwards a recorded cancel intent here while this claim is current and
+      // removes the request with the pending turn. Only the exact request TAB writes
+      // for this claim is an intent.
+      const request = readOwnBytes("pi-cancel-request.json");
+      if (!request || !writtenByTab(request, { schema: 1, claim_token: claimToken })) return;
       // Calling abort and publishing acceptance cannot be atomic. Never retry
       // this claim after a thrown abort or a failed publication.
       abortClaimToken = claimToken;
       const temporary = join(directory, `.pi-cancel-${process.pid}-${Date.now()}.tmp`);
       try {
         ctx.abort();
-        writeFileSync(temporary, JSON.stringify({ schema: 1, claim_token: claimToken }),
-          { encoding: "utf8", flag: "wx", mode: 0o600 });
+        writeFileSync(temporary, acceptanceOf(claimToken), { encoding: "utf8", flag: "wx", mode: 0o600 });
         renameSync(temporary, join(directory, "pi-cancel-accepted.json"));
       } catch {
         try { unlinkSync(temporary); } catch {}
@@ -305,14 +329,7 @@ export default function (pi) {
   }
 
   function readActiveClaimToken() {
-    const directory = process.env.AGENT_BRIDGE_NATIVE_SESSION_DIR;
-    if (!directory) return undefined;
-    try {
-      const token = readCoreText(directory, "turn.claim").trim();
-      return token || undefined;
-    } catch {
-      return undefined;
-    }
+    return readPendingTurn()?.claim_token;
   }
 
   // Official session_start follows project_trust resolution, including a user's decline.
@@ -327,7 +344,7 @@ export default function (pi) {
     const temporary = join(directory, `.pi-startup-${process.pid}-${Date.now()}.tmp`);
     try {
       writeFileSync(temporary, JSON.stringify({
-        schema: 2,
+        schema: 3,
         claim_token: claimToken,
         session_id: ctx.sessionManager.getSessionId(),
         ...(process.platform === "win32" ? { input_ack_schema: 1 } : {}),
@@ -346,17 +363,15 @@ export default function (pi) {
     stopCancelTimer();
     activePromptCorrelated = false;
     usage = undefined;
-    activeClaimToken = readActiveClaimToken();
+    const turn = readPendingTurn();
+    activeClaimToken = turn?.claim_token;
     const userPrompt = typeof event?.prompt === "string"
       && (event.messageType === undefined || event.messageType === "user");
-    activePromptCorrelated = Boolean(
-      userPrompt && activeClaimToken
-      && event.prompt.includes(`<!-- agent-bridge-pi-turn:${activeClaimToken} -->`),
-    );
+    activePromptCorrelated = Boolean(userPrompt && turn && event.prompt.includes(turn.marker));
     // A new correlated prompt, or a replaced claim, starts the usage of that claim afresh;
     // a retry's agent_start without this event keeps accumulating.
     usage = activePromptCorrelated ? newUsage() : undefined;
-    if (userPrompt) armInput(event);
+    if (userPrompt) armInput(event, turn);
   });
 
   pi.on("agent_start", (_event, ctx) => {
@@ -391,15 +406,14 @@ export default function (pi) {
       agent_bridge_prompt_correlated: true,
     };
     const assistant = event.messages.findLast((message) => message?.role === "assistant");
-    const accepted = readRecord("pi-cancel-accepted.json");
+    const accepted = readOwnBytes("pi-cancel-accepted.json");
     // Pi 1.0.4, observed 2026-10-11: abort during a tool can surface Node's
     // AbortError message as errorMessage with stopReason "error". Match that
     // exact message, never arbitrary errors containing "abort". agent-loop.ts
     // forwards the stream's final assistant outcome without normalizing it.
     const aborted = assistant?.stopReason === "aborted"
       || (assistant?.stopReason === "error" && assistant.errorMessage === "This operation was aborted");
-    if (aborted && accepted?.schema === 1
-        && accepted.claim_token === activeClaimToken) {
+    if (aborted && accepted && Buffer.from(acceptanceOf(activeClaimToken), "utf8").equals(accepted)) {
       pending.agent_bridge_cancel_claim_token = activeClaimToken;
     }
   });

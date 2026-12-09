@@ -1,6 +1,7 @@
 use super::super::ADAPTER;
+use super::super::cancel_request::CANCEL_REQUEST_FILE;
 use super::super::test_support::{claim_pending_turn, marked};
-use super::super::turn::PENDING_TURN_FILE;
+use super::super::turn::{CANCEL_ACCEPTED_FILE, PENDING_TURN_FILE};
 use crate::native::provider::NativeProviderAdapter;
 use crate::native::session::primitives::{event_paths, read_json, write_json_atomic};
 use crate::native::session::test_support::TURN_CLAIM_FILE;
@@ -85,6 +86,15 @@ fn pi_hook_owns_the_extension_payload_schema() {
     fs::create_dir(directory.path().join("events")).unwrap();
     update_status(directory.path(), SessionState::Working, None, None).unwrap();
     let pending = claim_pending_turn(directory.path());
+    super::super::test_support::launched_with_this_extension(directory.path());
+    // The extension writes the acceptance record; the result below is ordinary, so the
+    // record only stands for one an earlier abort left behind.
+    write_json_atomic(
+        &directory.path().join(CANCEL_ACCEPTED_FILE),
+        &serde_json::json!({"schema": 1, "claim_token": pending.claim_token}),
+    )
+    .unwrap();
+    assert!(directory.path().join(PENDING_TURN_FILE).is_file());
     let payload = serde_json::json!({
         "session_id": "pi-session",
         "turn_id": "pi-turn",
@@ -100,7 +110,13 @@ fn pi_hook_owns_the_extension_payload_schema() {
     assert_eq!(event.message, "pi result");
     assert_eq!(event.provider_session_id.as_deref(), Some("pi-session"));
     assert_eq!(event.turn_id.as_deref(), Some("pi-turn"));
-    assert!(directory.path().join(PENDING_TURN_FILE).is_file());
+    // The result released the Claim. The pending turn is the extension's Claim, so every
+    // release retires it with the cancel request and the acceptance record: nothing left
+    // here lets the extension treat this turn as current or act for it.
+    assert!(!directory.path().join(TURN_CLAIM_FILE).exists());
+    for record in [PENDING_TURN_FILE, CANCEL_REQUEST_FILE, CANCEL_ACCEPTED_FILE] {
+        assert!(!directory.path().join(record).exists(), "{record}");
+    }
 }
 
 #[test]
@@ -180,4 +196,52 @@ fn pi_hook_does_not_bind_a_delayed_new_turn_to_a_later_claim() {
 
     assert_eq!(event_paths(directory.path()).unwrap().len(), 1);
     assert!(directory.path().join(TURN_CLAIM_FILE).exists());
+}
+
+// The pending turn is retired before its Claim is removed. A settlement that stops between
+// the two leaves the journal and the Claim; Pi retries the hook, which finds no pending turn
+// and must finish that settlement before it acknowledges, because Pi drops the payload then.
+#[test]
+fn a_hook_retried_after_an_interrupted_settlement_finishes_it_before_acknowledging() {
+    use crate::native::session::primitives::{injected_fault, with_fault_at};
+    use crate::native::session::{CoreRecord, Reader, Store, turn};
+    let directory = tempfile::tempdir().unwrap();
+    fs::create_dir(directory.path().join("events")).unwrap();
+    update_status(directory.path(), SessionState::Working, None, None).unwrap();
+    let pending = claim_pending_turn(directory.path());
+    super::super::test_support::launched_with_this_extension(directory.path());
+    let payload = serde_json::json!({
+        "session_id": "pi-session",
+        "turn_id": "pi-turn",
+        "last_assistant_message": marked("pi result", &pending),
+        "agent_bridge_claim_token": pending.claim_token,
+        "agent_bridge_prompt_correlated": true,
+    });
+    let store = Store::open_unchecked(directory.path());
+    let journal = store.record(CoreRecord::Completion);
+
+    // The pending turn is unlinked, then the sync of that removal fails.
+    let error = with_fault_at("syncing a removed record's directory", || {
+        ADAPTER.handle_hook(directory.path(), &payload)
+    })
+    .unwrap_err();
+    assert!(injected_fault(&error), "{error:#}");
+    assert!(!directory.path().join(PENDING_TURN_FILE).exists());
+    assert_eq!(
+        turn::current_claim_token(&Reader::open_unchecked(directory.path()))
+            .unwrap()
+            .as_deref(),
+        Some(pending.claim_token.as_str())
+    );
+    assert!(journal.present().unwrap());
+    assert_eq!(event_paths(directory.path()).unwrap().len(), 1);
+
+    ADAPTER.handle_hook(directory.path(), &payload).unwrap();
+    assert!(!directory.path().join(TURN_CLAIM_FILE).exists());
+    assert!(!journal.present().unwrap());
+    let paths = event_paths(directory.path()).unwrap();
+    assert_eq!(paths.len(), 1);
+    let event: SessionEvent = read_json(&paths[0]).unwrap();
+    assert_eq!(event.message, "pi result");
+    assert_eq!(store.status().unwrap().state, SessionState::Ready);
 }

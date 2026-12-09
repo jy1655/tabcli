@@ -650,6 +650,15 @@ A proven not-sent delivery can roll back its own claim. A sent or uncertain deli
 claim until completion, failure, or explicit lifecycle action; uncertainty is never resolved by
 blindly repeating delivery. Queue acceptance and terminal-input success are not results.
 
+Every release of a claim retires it first: under the lifecycle lock an adapter whose own launch
+decision record shows that it installed a component for the session removes the private records
+that would let that component treat the claim as current or act for it, and the claim file is
+removed only after that. Nothing else read at release decides this: not the manifest, a
+completion journal or a record the component writes. Today that is Pi's pending turn, cancel
+request and acceptance in a session that has Pi's launch decision record; a session without it
+retires nothing, and other adapter records that name a claim stay. A retirement that fails
+keeps the claim installed and fails the release.
+
 Under the lifecycle lock, an accepted completion is written as a completion journal. Recovery
 validates it, publishes its event, updates status, releases the matching claim, and removes the
 journal. Publication requires `created_unix_ms`, validates the journal's identity and status,

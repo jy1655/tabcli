@@ -371,8 +371,8 @@ created during a concurrent admission refusal remains unresolved and can be foun
 ## cancel
 
 Use `cancel` to request interruption of the session's active Request. This release supports
-Pi only, when its installed extension has reported schema 2 startup readiness bound to the
-current Claim; older sessions must be replaced.
+Pi only, when its installed extension has reported schema 2 or 3 startup readiness bound to
+the current Claim; older sessions must be replaced.
 See [provider support](providers.md) for the supported integrations and session requirements.
 
 ```text
@@ -388,7 +388,25 @@ Success records intent and returns `state: "requested"`, the `request_id`, and
 `created_unix_ms`. It does not confirm interruption. Use `result SESSION --request REQUEST --wait`
 to await the outcome: only a correlated provider interruption produces `request_state: "cancelled"`.
 A normal completion can win the race. Cancel leaves the session, Hold, and follow-up delivery
-unchanged; a repeated cancel for the same Claim is refused.
+unchanged; a repeated cancel for the same Claim is refused once the provider integration's
+copy of the request is published.
+
+A recorded intent is never taken back, and a failed `cancel` does not prove that nothing was
+recorded or forwarded: a write can fail after its record became visible. The error names the
+request when it comes from recording the intent or from forwarding it.
+
+`cancel` addresses the Request that is active when it runs, not the one an earlier `cancel`
+named. If that Request settles and a follow-up starts before a repeated `cancel` takes the
+session's lock, the repeat records and forwards a cancel for the follow-up. Repeat a failed
+`cancel` only when no follow-up can be delivered to the session in between: you are its only
+caller, or you set a [hold](#hold) first. Check the `request_id` the repeat reports. While
+the same Request is active and the session still supports cancel, the repeat either forwards
+the intent, or fails with an error saying that a cancel for that request is already recorded,
+because the earlier forward was published (`inspect` reports that state as
+`cancel_already_recorded`); in both cases the cancel stands. The repeat returns the original
+`created_unix_ms` only when it finds the earlier intent recorded; when the earlier command
+recorded nothing, it records a new intent with a new time. A forward that fails again returns
+the same error.
 
 `inspect` shows the retained request as `requested`, `applied`, `not_applied`, or `unreadable`.
 The record survives completion and the next Claim; a later cancel replaces it, so its earlier
@@ -708,8 +726,9 @@ provider record, since an adapter can report such a record as unsupported.
 `request_id` appears only when the admission read the active request's receipt, and `detail`
 carries the refusal or read error text. This is an observation, not a reservation: a writer can
 change the session right after inspect releases its lock, and `cancel` rechecks every gate. An
-admissible cancel records intent only; it does not prove interruption or completion. Human and
-timeline output do not include capabilities.
+admissible cancel records its intent and forwards it, or forwards the intent an interrupted
+`cancel` left recorded; it does not prove interruption or completion. Human and timeline
+output do not include capabilities.
 
 `capabilities.tell` evaluates only the gates `tell` decides from TAB records, in the command's
 order, and stops at the first gate that does not pass: the hold; what interrupted-update recovery
@@ -738,8 +757,8 @@ failed and reports the same text in its delivery error: as the innermost cause f
 `claude_legacy_completion`, and at the end of the error, refusal context followed by its reason,
 for `pi_input_ack_unsupported`.
 `pi_input_ack_unsupported` applies to native Windows only: Pi's startup record is absent, or does
-not offer Windows input acknowledgement (schema 2 with `input_ack_schema: 1`), as with an older
-extension.
+not offer Windows input acknowledgement (schema 2 or 3 with `input_ack_schema: 1`), as with an
+older extension.
 
 `owner_ended` means the recorded owner is verified gone, and `tell` refuses. Dead-owner repair skips the local owner check for a copy. For a native session it
 attests the recorded process whatever session the owner record names, so this applies to an

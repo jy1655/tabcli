@@ -148,6 +148,12 @@ impl NativeProviderAdapter for ClaudeAdapter {
         ))
     }
 
+    fn retire_claim(&self, _store: &crate::native::session::Store) -> Result<()> {
+        // Nothing to retire: this adapter forwards no cancel, so none of its records carries
+        // authority past the Claim, and the Report refuses a completion for a released Claim.
+        Ok(())
+    }
+
     fn follow_up_static(&self, reader: &Reader) -> super::FollowUpStatic {
         completion::follow_up_static(reader.directory(), cfg!(windows))
     }

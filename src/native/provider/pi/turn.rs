@@ -1,7 +1,13 @@
 //! Pi-owned pending turn state, framing and response correlation.
+//!
+//! A schema 3 extension reads no core record: the pending turn is its Claim (token and
+//! marker), so in a session this version launched the record exists only while the core
+//! Claim it names is installed. [`retire`] removes it, with the cancel request and the
+//! acceptance record, under the lifecycle lock before the claim file goes.
+use super::cancel_request::CANCEL_REQUEST_FILE;
 use super::hook::{pi_owned_string, pi_string, record_correlated_failure};
 use super::usage::reported_usage;
-use super::{input, startup_ready};
+use super::{input, launch_decision, startup_ready};
 use crate::native::session::{Reader, Store, turn as session_turn};
 use agent_bridge::FirstPartyCli;
 use anyhow::{Context, Result, bail};
@@ -10,6 +16,35 @@ use std::path::Path;
 
 pub(super) const PENDING_TURN_FILE: &str = "pi-pending-turn.json";
 pub(super) const CANCEL_ACCEPTED_FILE: &str = "pi-cancel-accepted.json";
+
+/// Retires the Claim for the installed extension, under the lifecycle lock the caller
+/// holds: the cancel request first, so that no authority outlives the record the extension
+/// reads as its Claim, then the acceptance record, then the pending turn. Only a regular
+/// file is removed: the extension refuses any other entry at these paths, so one grants no
+/// authority and must not keep a Claim from being released.
+///
+/// Whether this adapter retires at all is decided by its launch record and by nothing
+/// else. Without it nothing is touched and nothing fails. That is another provider's
+/// session, whatever files it holds, or a Pi session launched before the record existed:
+/// its extension reads the core claim file as its Claim, so the pending turn grants it
+/// nothing, and the wrapper that launched it may be an older binary still running, whose
+/// failure monitor reads the pending turn without the lifecycle lock and reports a record
+/// that disappears under that read as a failure of the whole session.
+pub(super) fn retire(store: &Store) -> Result<()> {
+    if !launch_decision::extension_installed(store) {
+        return Ok(());
+    }
+    for name in [CANCEL_REQUEST_FILE, CANCEL_ACCEPTED_FILE, PENDING_TURN_FILE] {
+        let record = store.private(name);
+        if record.is_regular_file()? {
+            record
+                .remove()
+                .with_context(|| format!("failed to retire {name}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct PendingPiTurn {
     pub(super) schema: u32,
@@ -157,6 +192,11 @@ pub(super) fn correlated_response<'a>(
 
 pub(super) fn handle_hook(directory: &Path, payload: &serde_json::Value) -> Result<()> {
     let Some(pending) = read_pending_turn(directory)? else {
+        // The pending turn is retired before its Claim is removed, so a hook that Pi retries
+        // after a settlement stopped between the two finds no pending turn. Finish that
+        // settlement before acknowledging the retry: Pi drops its payload on success.
+        session_turn::recover_pending_completion(directory)
+            .context("failed to finish an interrupted Pi settlement")?;
         return Ok(());
     };
     if pi_string(payload, "agent_bridge_claim_token") != Some(pending.claim_token.as_str()) {

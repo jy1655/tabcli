@@ -2,9 +2,15 @@ use self::turn::{cancel_pending_turn, correlated_prompt, install_pending_turn};
 #[cfg(any(not(windows), test))]
 use self::turn::{read_pending_turn, terminal_correlated_prompt};
 use crate::native::diagnostics::vocabulary::{CheckId, Reason};
+mod cancel_request;
+#[cfg(test)]
+mod claim_records_fixture;
+#[cfg(test)]
+pub(in crate::native) use claim_records_fixture::ClaimRecordsFixture;
 mod credentials;
 mod hook;
 mod input;
+mod launch_decision;
 mod monitor;
 mod startup;
 mod startup_ready;
@@ -171,7 +177,7 @@ impl<R: input::Runtime> Transport for PiPaste<R> {
 
 /// The native Windows follow-up gate decided from the startup record alone: the Windows
 /// input preflight's Claim-independent part (`startup_ready::windows_input`). The
-/// follow-up carries a schema 2 record to its new Claim before that preflight, so the
+/// follow-up carries a schema 2 or 3 record to its new Claim before that preflight, so the
 /// Claim match is left to delivery with the per-turn input receipt it then awaits.
 fn windows_follow_up_static(reader: &Reader) -> super::FollowUpStatic {
     match startup_ready::windows_input(reader) {
@@ -185,6 +191,22 @@ fn windows_follow_up_static(reader: &Reader) -> super::FollowUpStatic {
         startup_ready::WindowsInput::Unreadable(error) => {
             super::FollowUpStatic::Unknown(format!("{error:#}"))
         }
+    }
+}
+
+/// How a recorded cancel reaches the installed extension. A schema 2 extension polls the
+/// core cancel record, so the recorded intent is already its copy and nothing is forwarded;
+/// a schema 3 extension reads only the request record this adapter publishes.
+fn cancel_forwarding(intent: startup_ready::CancelIntent) -> super::CancelForwarding {
+    match intent {
+        startup_ready::CancelIntent::CoreRecord => super::CancelForwarding {
+            forwarded: |_, _| Ok(true),
+            forward: |_, _| Ok(()),
+        },
+        startup_ready::CancelIntent::ForwardedRequest => super::CancelForwarding {
+            forwarded: cancel_request::forwarded,
+            forward: cancel_request::forward,
+        },
     }
 }
 
@@ -257,16 +279,20 @@ impl NativeProviderAdapter for PiAdapter {
         let reader = Reader::open_unchecked(directory);
         // A legacy record is unsupported before the Claim is read, as before this module.
         if let StartupReadiness::Present(ready) = startup_ready::read(&reader)
-            && ready.offers_cancel()
+            && let Some(intent) = ready.cancel_intent()
             && session_turn::current_claim_token(&reader)?
                 .is_some_and(|claim| ready.supports_cancel_for(&claim))
         {
-            return Ok(super::CancelSupport::Supported);
+            return Ok(super::CancelSupport::Supported(cancel_forwarding(intent)));
         }
         Ok(super::CancelSupport::Unsupported(
             "this session was started by an extension without cancel support; start a new session"
                 .to_owned(),
         ))
+    }
+
+    fn retire_claim(&self, store: &crate::native::session::Store) -> Result<()> {
+        turn::retire(store)
     }
 
     fn follow_up_static(&self, reader: &Reader) -> super::FollowUpStatic {
@@ -428,6 +454,12 @@ fn prepare_launch_for_platform(
     let claim_token =
         session_turn::current_claim_token(&Reader::open_unchecked(context.directory))?
             .context("Pi launch has no native turn claim")?;
+    // The launch record comes first: the pending turn, and the cancel request and
+    // acceptance that can follow it, exist only after the record on whose evidence a
+    // release retires them.
+    launch_decision::record(&crate::native::session::Store::open_unchecked(
+        context.directory,
+    ))?;
     let pending = install_pending_turn(context.directory, &claim_token)?;
     let extension_path = context.directory.join("pi-agent-bridge.js");
     RecordStore::at(&extension_path).write_private(bridge_extension().as_bytes())?;

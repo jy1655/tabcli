@@ -705,6 +705,8 @@ impl RecordStore {
 }
 
 #[cfg(test)]
+mod claim_retirement_tests;
+#[cfg(test)]
 mod read_policy_tests;
 #[cfg(test)]
 pub(super) mod tests;
