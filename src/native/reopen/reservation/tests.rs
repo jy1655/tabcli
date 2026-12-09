@@ -3292,13 +3292,15 @@ fn provider_process_observation_separates_reuse_absence_and_unknown() {
         executable_path: "C:/other.exe".into(),
         ..identity.clone()
     };
-    match observe_provider_process_with(&record, |_| Ok(Some(conflicting))) {
-        ProviderProcessObservation::Unknown(reason) => assert!(
-            reason.contains("has the recorded creation time and another image"),
-            "{reason}"
-        ),
-        other => panic!("an image conflict at the recorded creation time was judged: {other:?}"),
-    }
+    assert_eq!(
+        observe_provider_process_with(&record, |_| Ok(Some(conflicting.clone()))),
+        ProviderProcessObservation::Unknown(format!(
+            "process {} cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+            record.pid,
+            terminal::WindowsIncarnation(identity.clone()),
+            terminal::WindowsIncarnation(conflicting),
+        ))
+    );
     record.windows_process_identity = None;
     assert_eq!(
         observe_provider_process_with(&record, |_| panic!("PID-only must not inspect identity")),
@@ -3664,13 +3666,12 @@ fn image_conflict_at_the_recorded_creation_time_retains_reopen_marker() {
         spawned_unix_ms: 1,
     };
     write_json_atomic(&new.join(PROVIDER_PROCESS_FILE), &record).unwrap();
+    let conflicting = terminal::WindowsProcessIdentity {
+        executable_path: "C:\\other.exe".into(),
+        ..identity.clone()
+    };
     let observe = |record: &ProviderProcessRecord| {
-        observe_provider_process_with(record, |_| {
-            Ok(Some(terminal::WindowsProcessIdentity {
-                executable_path: "C:\\other.exe".into(),
-                ..identity.clone()
-            }))
-        })
+        observe_provider_process_with(record, |_| Ok(Some(conflicting.clone())))
     };
     let cleanup = refused_launch_cleanup_with::<()>(
         &new,
@@ -3680,11 +3681,14 @@ fn image_conflict_at_the_recorded_creation_time_retains_reopen_marker() {
     )
     .unwrap();
     assert!(!cleanup.releases_marker(), "{cleanup:?}");
-    assert!(
-        cleanup
-            .to_string()
-            .contains("has the recorded creation time and another image"),
-        "{cleanup}"
+    assert_eq!(
+        cleanup.to_string(),
+        format!(
+            "the refused launch may still hold the conversation: provider process {pid} of refused session {new_id} could not be verified: process {pid} cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+            terminal::WindowsIncarnation(identity.clone()),
+            terminal::WindowsIncarnation(conflicting.clone()),
+            pid = record.pid,
+        )
     );
     let error = release_reopen_marker_after_refusal_with(&source, &new, Ok(()), || Ok(cleanup))
         .unwrap_err();

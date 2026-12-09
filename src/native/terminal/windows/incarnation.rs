@@ -143,15 +143,14 @@ mod tests {
         ));
         let mut conflicting = identity();
         conflicting.executable_path = r"C:\another.exe".into();
-        match observe(conflicting) {
-            ProcessObservation::Unknown(reason) => assert!(
-                reason.starts_with(
-                    "process 42 cannot be judged: the live process has the recorded creation time and another image: "
-                ),
-                "{reason}"
-            ),
-            other => panic!("an image conflict was judged: {other:?}"),
-        }
+        assert_eq!(
+            observe(conflicting.clone()),
+            ProcessObservation::Unknown(format!(
+                "process 42 cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+                WindowsIncarnation(identity()),
+                WindowsIncarnation(conflicting)
+            ))
+        );
     }
 
     #[test]

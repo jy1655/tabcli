@@ -812,10 +812,13 @@ mod tests {
         assert_eq!(value["request_state"], "pending");
         assert_eq!(value["owner"]["process_alive"], true);
         assert_eq!(value["owner"]["identity_matches"], Value::Null);
-        let error = value["owner"]["error"].as_str().unwrap();
-        assert!(
-            error.contains("has the recorded creation time and another image"),
-            "{error}"
+        assert_eq!(
+            value["owner"]["error"],
+            format!(
+                "process 4242 cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+                incarnation(r"C:\wrapper.exe"),
+                incarnation(r"C:\another.exe")
+            )
         );
     }
 
