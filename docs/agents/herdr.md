@@ -3,7 +3,7 @@
 - Herdr is a Linux, macOS and Windows surface (`--terminal herdr`, also `hc` and `herdr-core`) in
   an already running Herdr Core. TAB speaks newline JSON-RPC 2.0, protocol generation 1, on
   the core's own socket or, on Windows, its named pipe (measured with hc 0.1.21 on macOS and
-  Linux, 2026-11-18; on Windows from the hc 0.1.21 source and one Pi run below). It never runs `hc`, whose
+  Linux, 2026-11-18; on Windows from the hc 0.1.21 source and the Pi runs below). It never runs `hc`, whose
   CLI starts a missing core, and never starts, restarts or stops a core. Other platforms refuse
   the kind. The Windows-only rules are at the end of this file.
 - When the core is absent, direct the user to open Herdr from the desktop or start hc outside
@@ -30,8 +30,9 @@
   labels `tabcli-session` and a random `tabcli-launch`, and a random local name
   (`tabcli-` and 24 hexadecimal digits). On every OS, on the launch connection, verify the local caller's
   marker, live terminal and program ancestry before setting `parent` and `outlive_parent`.
-  With no verified caller, use `no_parent`. A parented terminal appears under its caller in
-  the app and counts in hc child waits. hc stores `die_with_parent: false` and `notify: false`
+  With no verified caller, use `no_parent`. A parented terminal counts in hc child waits; the
+  app lists it under its caller only when the caller has a pane in a tab (herdr-app 0.1.21
+  `window.rs`, `world`). hc stores `die_with_parent: false` and `notify: false`
   in its terminal registry. Read from Herdr's source, not measured: the app's `terminal.kill`
   of the caller also ends such a terminal unless it has a pane or a `herdr.space` label
   (herdr-app 0.1.21 `commands.rs`, `scripts/test-terminal-lifetime`). Closing the caller's
@@ -372,12 +373,13 @@
   verification session, 2026-11-18): the Windows PR head (505f0e7) passed the five native
   Windows self-test steps with Pi 1.5.0 on hc 0.1.21, Windows 11 x64, as a standard desktop
   user, with distinct turns and no terminal left after close; the release before it refused.
-  Live (2026-12-09, this change's build, hc 0.1.23, herdr-app 0.1.21, Pi 1.8.0, Windows 11
-  Home 10.0.26200, standard user): a Pi launch from a Herdr tab's PowerShell got that tab's
-  terminal as `parent`, with `die_with_parent: false` and `notify: false`, was listed in that
-  terminal's `sub_agents`, stayed live after `tab.close`, and was removed by `close-session`;
-  nothing was typed into the tab. Claude and Agy on Windows Herdr have no live run, nor has the
-  app's `terminal.kill` of a caller.
+  Live (2026-12-09, a debug build of PR #481, hc 0.1.23, herdr-app 0.1.21, Pi 1.8.0, Windows
+  11 Home 10.0.26200, an administrator account without elevation): a Pi launch from a Herdr
+  tab's PowerShell got that tab's terminal as `parent`, with `die_with_parent: false` and
+  `notify: false`, was listed in that terminal's `sub_agents`, stayed live after `tab.close`
+  (then listed in no tab), and was removed by `close-session`; nothing was typed into the tab.
+  Claude and Agy on Windows Herdr have no live run, nor has the app's `terminal.kill` of a
+  caller.
 
 ## Close by creation record
 
