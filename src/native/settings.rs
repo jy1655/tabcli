@@ -406,6 +406,30 @@ mod tests {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
+    // A directory in the state root's ancestry that cannot be synced does not stop a setter:
+    // the setting is written and the durability receipt stays absent for the next walk.
+    #[test]
+    fn a_failed_ancestry_sync_writes_the_setting_without_the_durability_receipt() {
+        use crate::native::session::test_support::{
+            STATE_ROOT_DURABLE_FILE, SyncRecord, with_sync_failure, with_sync_log,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let (settings, log) = with_sync_failure(temp.path(), || {
+            with_sync_log(|| apply(&root, &arguments(&["windows-tab-window", "current"])))
+        });
+        assert_eq!(settings.unwrap()["windows_tab_window"], "current");
+        assert_eq!(
+            log.first(),
+            Some(&SyncRecord::Directory(temp.path().to_path_buf()))
+        );
+        assert_eq!(
+            windows_tab_window(&root).unwrap(),
+            WindowsTabWindow::Current
+        );
+        assert!(!root.join(STATE_ROOT_DURABLE_FILE).exists());
+    }
+
     #[test]
     fn lifecycle_hooks_default_on_and_updates_preserve_other_settings() {
         let temp = tempfile::tempdir().unwrap();

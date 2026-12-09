@@ -439,7 +439,13 @@ fn junction_prepares_the_target_and_preserves_its_owner() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    create_state_root(&link, &[]).unwrap();
+    // The test's own directory is taken as durable so the ancestry walk syncs nothing above
+    // it, such as `C:\Users`, which an account without elevation may not be able to open for
+    // the sync. A sync above it fails, so a walk that leaves it fails on every account.
+    crate::native::session::test_support::with_sync_failure(temp.path().parent().unwrap(), || {
+        create_state_root(&link, &[temp.path().to_path_buf()])
+    })
+    .unwrap();
     assert_eq!(SavedAccess::capture(&target, 0).owner(), owner);
     let saved = SavedAccess::capture(&target, 0);
     assert_private_dacl(&saved);

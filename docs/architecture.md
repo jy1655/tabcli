@@ -621,7 +621,17 @@ Compatibility records `resume.pending.json` and `resume.running.json` can occur 
 Claude sessions. New sessions do not create them; close and pruning account for them. The
 `unpublished-` prefix marks an event set aside during close because its journal did not verify it.
 At the state root, `state-root.durable` records completion of the ancestry durability barrier;
-it is not a per-session result.
+it is not a per-session result. Session creation and the settings setters write it only after
+the ancestry walk: they sync the directory that holds the root's entry, then the directory that
+holds that one's entry, and so on, and stop after syncing `HOME`, `USERPROFILE`, a filesystem
+root or, for a relative root, the current directory, or after 16 directories. On Windows a sync
+opens the directory for writing. A directory in the walk that cannot be synced stops neither
+writer: the receipt stays absent, so the next one walks again, and session creation records
+`state root ancestry was not made durable` with the cause in the new session's `launching`
+status. A test that needs the walk to complete creates its state root inside a directory of its
+own and takes that directory as durable, so that the walk syncs only a directory the test
+created. Taking the root itself as durable bounds nothing: the walk starts with the directory
+that holds the root's entry.
 
 Adapters own additional names and schemas for hook settings, transport evidence, input prompts,
 logs, and surface identity. They access these through the session primitives, but the shared name

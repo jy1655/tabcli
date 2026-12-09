@@ -289,7 +289,38 @@ pub(in crate::native) fn create_directory(
 #[cfg(test)]
 mod request_deadline_tests {
     use super::*;
+    use crate::native::session::test_support::with_sync_failure;
     use crate::native::session_start::deadline;
+
+    /// An existing state root inside a directory the test created, which the walk takes as
+    /// durable, so the walk syncs only that directory. Above it the walk would sync the
+    /// machine's directories, which the account may not be able to open for the sync (on
+    /// Windows, `C:\Users` without elevation).
+    struct OwnRoot {
+        root: tempfile::TempDir,
+        base: tempfile::TempDir,
+    }
+
+    impl OwnRoot {
+        fn new() -> Self {
+            let base = tempfile::tempdir().unwrap();
+            Self {
+                root: tempfile::tempdir_in(base.path()).unwrap(),
+                base,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.root.path()
+        }
+
+        /// Runs `run` with the durable directories while a sync above the test's own
+        /// directory fails, so a walk that leaves it fails on every account.
+        fn walk<T>(&self, run: impl FnOnce(&[PathBuf]) -> T) -> T {
+            let durable = [self.base.path().to_path_buf()];
+            with_sync_failure(self.base.path().parent().unwrap(), || run(&durable))
+        }
+    }
 
     #[test]
     fn request_deadline_state_root_directory_is_absent() {
@@ -331,12 +362,21 @@ mod request_deadline_tests {
 
     #[test]
     fn request_deadline_existing_private_root_reports_no_change() {
-        let root = tempfile::tempdir().unwrap();
-        create_state_root(root.path(), &[]).unwrap();
-        let error = deadline::expire_at("creating the Session directory", || {
-            create_directory(root.path(), &[])
-        })
-        .unwrap_err();
+        let root = OwnRoot::new();
+        // The setup's walk completes, so the call below finds the receipt and does not walk.
+        assert_eq!(
+            root.walk(|durable| create_state_root(root.path(), durable))
+                .unwrap(),
+            None
+        );
+        assert!(state_root_durability_receipt_present(root.path()));
+        let error = root
+            .walk(|durable| {
+                deadline::expire_at("creating the Session directory", || {
+                    create_directory(root.path(), durable)
+                })
+            })
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             "the request's deadline passed before creating the Session directory; no Session was created"
@@ -345,9 +385,11 @@ mod request_deadline_tests {
 
     #[test]
     fn request_deadline_state_root_receipt_is_absent() {
-        let root = tempfile::tempdir().unwrap();
-        let result = deadline::expire_at("writing the state root durability receipt", || {
-            create_state_root(root.path(), &[])
+        let root = OwnRoot::new();
+        let result = root.walk(|durable| {
+            deadline::expire_at("writing the state root durability receipt", || {
+                create_state_root(root.path(), durable)
+            })
         });
         assert!(
             !state_root_durability_receipt_present(root.path()),
@@ -358,9 +400,11 @@ mod request_deadline_tests {
 
     #[test]
     fn request_deadline_session_directory_is_absent() {
-        let root = tempfile::tempdir().unwrap();
-        let result = deadline::expire_at("creating the Session directory", || {
-            create_directory(root.path(), &[])
+        let root = OwnRoot::new();
+        let result = root.walk(|durable| {
+            deadline::expire_at("creating the Session directory", || {
+                create_directory(root.path(), durable)
+            })
         });
         assert!(state_root_durability_receipt_present(root.path()));
         assert_eq!(

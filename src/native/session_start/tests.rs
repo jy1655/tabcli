@@ -6,7 +6,10 @@ use crate::native::session::{CoreRecord, close};
 use std::fs;
 
 struct Fixture {
+    // The state root (also the workspace), inside `base`.
     root: tempfile::TempDir,
+    // The fixture's own directory, which the state root's ancestry walk takes as durable.
+    base: tempfile::TempDir,
     consent: Option<PathBuf>,
     unwritable_consent: bool,
     unwritable_claim: bool,
@@ -25,8 +28,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let base = tempfile::tempdir().unwrap();
         Self {
-            root: tempfile::tempdir().unwrap(),
+            root: tempfile::tempdir_in(base.path()).unwrap(),
+            base,
             consent: None,
             unwritable_consent: false,
             unwritable_claim: false,
@@ -69,8 +74,14 @@ impl Fixture {
                 .transpose()?,
         );
         let (prepared, ()) = resolved.create_with(|spec, consent| {
-            let created =
-                create_session_within(self.root.path(), &[self.root.path().to_owned()], spec)?;
+            // The walk syncs only the fixture's own directory (naming the root would bound
+            // nothing: the walk starts above it). A sync above that directory fails, so a walk
+            // that leaves it fails on every account.
+            let durable = [self.base.path().to_owned()];
+            let created = crate::native::session::test_support::with_sync_failure(
+                self.base.path().parent().unwrap(),
+                || create_session_within(self.root.path(), &durable, spec),
+            )?;
             // Stop before any terminal or provider could be launched.
             if self.receipt_directory {
                 fs::create_dir(created.directory.join(CoreRecord::Launch.name()))?;
@@ -1184,7 +1195,7 @@ fn a_herdr_directory_its_launch_host_would_refuse_never_reaches_terminal_run() {
     let mut fixture = Fixture::new();
     fixture.root = tempfile::Builder::new()
         .prefix(&format!("{} ", launch::RESIDUAL_SURFACE_MARKER))
-        .tempdir()
+        .tempdir_in(fixture.base.path())
         .unwrap();
     let prepared = refused_herdr_start(&mut fixture);
     let directory = &prepared.created.directory;
@@ -2057,7 +2068,8 @@ fn resolve_with_carries_the_admitted_initial_transport_into_prepared() {
     assert_eq!(resolved.initial_transport.facts().name, expected_name);
     let (prepared, ()) = resolved
         .create_with(|spec, consent| {
-            let created = create_session_within(&root, std::slice::from_ref(&root), spec)?;
+            let durable = [root.parent().unwrap().to_owned()];
+            let created = create_session_within(&root, &durable, spec)?;
             record_consent(&created, consent)?;
             Ok((created, ()))
         })
@@ -2105,7 +2117,7 @@ fn create_logs_the_herdr_refusal_only_for_an_automatic_fallback() {
         let (prepared, ()) = resolved
             .create_with(|spec, _| {
                 Ok((
-                    create_session_within(&root, std::slice::from_ref(&root), spec)?,
+                    create_session_within(&root, &[root.parent().unwrap().to_owned()], spec)?,
                     (),
                 ))
             })

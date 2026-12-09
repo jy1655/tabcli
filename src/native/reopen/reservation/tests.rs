@@ -184,7 +184,9 @@ fn request_deadline_marker_is_absent() {
 #[test]
 fn creation_binds_both_sessions_or_releases_the_source_reservation() {
     for failure in [None, Some("create"), Some("consent"), Some("provenance")] {
-        let root = tempfile::tempdir().unwrap();
+        // The state root is inside the test's own directory, which bounds its ancestry walk.
+        let base = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(base.path()).unwrap();
         let source_id = "session-creation-source";
         let directory = write_closed_reopen_source(
             root.path(),
@@ -204,7 +206,7 @@ fn creation_binds_both_sessions_or_releases_the_source_reservation() {
             }
             let created = create_session_within(
                 root.path(),
-                &[root.path().to_owned()],
+                &[root.path().parent().unwrap().to_owned()],
                 SessionSpec {
                     provider: FirstPartyCli::Claude,
                     provider_path: PathBuf::from("claude"),
@@ -3663,7 +3665,9 @@ fn holder_checks_select_registration_wait_or_immediate_check() {
         ResumedHolderCheck::BeforeInitialDelivery,
         ResumedHolderCheck::BeforeFollowUp,
     ] {
-        let root = tempfile::tempdir().unwrap();
+        // The state root is inside the test's own directory, which bounds its ancestry walk.
+        let base = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(base.path()).unwrap();
         let registry = root.path().join("registry");
         fs::create_dir(&registry).unwrap();
         let directory = root.path().join("session-mapping");
@@ -3769,10 +3773,11 @@ fn start_source_fixture_on(root: &Path, terminal_kind: terminal::TerminalKind) -
     }
 }
 
+// `root` is inside a directory of the caller's own, which bounds the ancestry walk.
 fn attempt_fixture(root: &Path) -> ReopenAttempt {
     start_source_fixture(root)
         .create_with(|spec, consent| {
-            let created = create_session_within(root, &[root.to_owned()], spec)?;
+            let created = create_session_within(root, &[root.parent().unwrap().to_owned()], spec)?;
             session_start::record_consent(&created, consent)?;
             Ok(created)
         })
@@ -3801,7 +3806,11 @@ fn a_failure_before_the_launch_records_a_start_failed_refusal_and_releases_the_s
     const CHILD: &str = "TABCLI_REOPEN_START_FAILED_CHILD";
     const TEST: &str = "native::reopen::reservation::tests::a_failure_before_the_launch_records_a_start_failed_refusal_and_releases_the_source";
     if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::tempdir().unwrap();
+        // The state root is inside the test's own directory, which bounds the walk of the
+        // reopened session's creation below. The first creation, through the production
+        // `create`, takes its bounds from `HOME` and `USERPROFILE`.
+        let base = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(base.path()).unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")
@@ -3887,7 +3896,7 @@ fn a_failure_before_the_launch_records_a_start_failed_refusal_and_releases_the_s
     let (died, _) = create_reopened_session(&died_source, died_id, &inspected, || {
         create_session_within(
             &root,
-            std::slice::from_ref(&root),
+            &[root.parent().unwrap().to_owned()],
             SessionSpec {
                 provider: FirstPartyCli::Claude,
                 provider_path: PathBuf::from("claude"),
@@ -4089,7 +4098,8 @@ fn reopened_source_gates_keep_provenance_and_refusal_on_unsupported_platform() {
             ResumedHolderCheck::BeforeInitialDelivery,
         ),
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(base.path()).unwrap();
         let mut adapter = attempt_fixture(root.path());
         let resumed = ResumedFrom {
             session: adapter.source_id.clone(),
