@@ -597,7 +597,8 @@ window, so it does not bring the closed empty object back. See the
 
 On Windows, an owned close ends the processes it finds in the managed console. It ends a remaining attested
 tab host last, with a successful exit, so Windows Terminal does not retain a failed tab. A process
-started during close can escape that enumeration; this limit applies to both surface forms. TAB
+started during close can escape that enumeration; this limit applies to both surface forms, and
+one in the session's job still ends when the wrapper ends. TAB
 ends an unattached root directly only when its records show that the wrapper never ran and its
 process identity still matches. The records must have no owner and no recorded spawn attempt;
 unreadable launch evidence does not qualify. Failure to attach alone is insufficient.

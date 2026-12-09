@@ -49,7 +49,7 @@
   earlier release enters no job of its own.
 - On a closed pseudoconsole, the provider attached to it finished a one-second close handler
   before the wrapper ended (`a_closed_console_lets_the_provider_finish_its_close_handling`).
-  Keep the wrapper from ending before its provider on a console close.
+  Do not give the wrapper a console control handler that ends it before its provider.
 
 - A managed console on native Windows is a tab of Windows Terminal, and a console window
   of its own only when no tab can be had: `wt.exe` is not on an absolute `PATH` entry, the
@@ -120,8 +120,8 @@
   In Windows Terminal, successful host exit closes the tab and ends attached clients,
   including any wrapper or provider still attached.
 - An owned close ends the console processes it found when it attached. A process that the
-  session starts while it is being closed can survive the close; this is unchanged and
-  holds for both surfaces.
+  session starts while it is being closed can survive the close if it is outside the session's
+  job; this holds for both surfaces.
 - While the root runs, an owned close attaches by the root as it always has. The owner lookup
   there only orders the termination requests: an owner record that cannot be read, or an owner
   that cannot be verified, only loses its place in that order.
