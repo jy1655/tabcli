@@ -226,9 +226,9 @@ fn missing_unreadable_foreign_or_changed_provider_record_ends_only_the_wrapper()
             _ => unreachable!(),
         };
         let skip_reason = if case == "reused" {
-            "recorded provider PID 42 was reused; no provider process was ended by TAB".to_owned()
+            "recorded provider PID 42 was reused; TAB ended no provider process directly".to_owned()
         } else {
-            format!("no provider process was ended by TAB: {cause}")
+            format!("TAB ended no provider process directly: {cause}")
         };
         assert_eq!(
             result.reason.unwrap(),

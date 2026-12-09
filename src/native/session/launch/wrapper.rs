@@ -75,6 +75,10 @@ fn run_in_surface(id: &str) -> Result<()> {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 bail!("native-session must run in a visible interactive terminal");
             }
+            // Before registration, so that a wrapper that cannot enter its job settles its
+            // launch as a wrapper error with nothing started.
+            #[cfg(windows)]
+            crate::native::provider_process::enter_provider_job()?;
             terminal::ownership::current_surface_owner(&directory, id)
         },
         check_provider_version_until,
@@ -261,6 +265,10 @@ fn provision_for_wrapper(
             Ok(())
         },
         |child| {
+            // The first point at which the provider exists; a test ends the wrapper here.
+            #[cfg(all(test, windows))]
+            production_order_tests::provider_spawned(child);
+            session::primitives::fault_point("the provider process exists")?;
             record_provider_process(directory, &manifest.id, child)?;
             match initial_prompt {
                 provider::InitialPromptDisposition::AcceptedAtSpawn => {
@@ -370,3 +378,6 @@ pub(in crate::native) fn restore_stdout() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+mod production_order_tests;
