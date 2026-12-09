@@ -6,8 +6,10 @@ one from [terminal support](terminals.md). Linux opens no GUI; use the returned 
 
 “First-party CLI” means the provider's own command runs the conversation and tools under your
 existing login. TAB has no credential store, cannot attach an independently launched CLI,
-and does not start, stop, or restart a provider's shared daemon. Provider transcripts and
-permission settings remain separate from TAB's records.
+and does not itself start, stop, or restart a provider's shared daemon. On native Windows, a
+daemon that a process in a TAB session's job starts itself is in that job and ends with the
+session's wrapper (see [the session's job](terminals.md#requirements-and-first-run-prompts)).
+Provider transcripts and permission settings remain separate from TAB's records.
 
 TAB uses each provider's own launch, delivery, and completion mechanisms where available.
 Where those are missing, the fallback stays specific to that provider and is meant to be removed

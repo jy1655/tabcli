@@ -137,7 +137,7 @@ impl ProviderProcessTree {
                     .context("failed to create provider containment job");
             }
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.BasicLimitInformation.LimitFlags = JOB_LIMITS;
             let configured = unsafe {
                 SetInformationJobObject(
                     job,
@@ -196,34 +196,49 @@ impl ProviderProcessTree {
     }
 }
 
-/// The job that holds an interactive provider on Windows, and with it every process the
-/// provider starts. Windows has no process group that a close could end, so the job is what
-/// reaches the provider's descendants. The job allows no breakaway: Git Bash starts every
-/// program outside a job that allows it, and with it every command a provider runs through
-/// Git Bash (measured 2026-12-09, Windows 11 26200). A program that asks to leave the job
-/// therefore fails to start. Nothing records the job. Closing its only handle ends every
-/// process in it: the wrapper closes it once its provider has ended, and Windows closes it
-/// when the wrapper ends in any other way (owner's decision, 2026-12-09, #461).
+// The limits of every job TAB holds its providers in: closing the job's last handle ends every
+// process in it, and no process may leave it. A job that allowed breakaway would let Git Bash
+// start its programs outside it: `bash -c` in a job with `JOB_OBJECT_LIMIT_BREAKAWAY_OK` left
+// the `sleep` it started in no job (measured 2026-12-09, Windows 11 26200, Git for Windows).
 #[cfg(windows)]
-pub(in crate::native) struct ProviderJob {
-    // Held for its drop, which closes the job.
-    _job: ProviderProcessTree,
-}
+const JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
+/// Puts the wrapper in a new job before it starts anything (Windows). Windows has no process
+/// group that a close could end; the job reaches the provider's processes instead. The
+/// provider and every process it starts are created inside the job and cannot leave it.
+/// `std::process::Command` cannot create a process inside a job, and a provider put in one
+/// after its creation would stay outside if the wrapper ended in between. Nothing records the
+/// job: its only handle stays open for as long as the wrapper runs, and Windows closes it when
+/// the wrapper ends, in any way, which ends every process in it (owner's decision, 2026-12-09,
+/// #461).
 #[cfg(windows)]
-impl ProviderJob {
-    /// The provider is created suspended, so that it runs only inside its job.
-    pub(in crate::native) fn prepare(command: &mut Command) {
-        command.creation_flags(CREATE_SUSPENDED);
+pub(in crate::native) fn enter_provider_job() -> Result<()> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(std::io::Error::last_os_error()).context("failed to create the session's job");
     }
-
-    /// Puts the provider that `prepare` left suspended in a new job, then starts it. When
-    /// this fails the provider has not run; a job that holds it ends it on return.
-    pub(in crate::native) fn hold(child: &Child) -> Result<Self> {
-        let job = ProviderProcessTree::attach(child)?;
-        job.resume(child)?;
-        Ok(Self { _job: job })
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_LIMITS;
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::addr_of!(limits).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to configure the session's job");
     }
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to enter the session's job");
+    }
+    // Open until this process ends.
+    std::mem::forget(job);
+    Ok(())
 }
 
 #[cfg(windows)]

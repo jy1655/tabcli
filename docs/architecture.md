@@ -787,9 +787,9 @@ on macOS and Linux ends the live attested owner's foreground process group and s
 On Windows, Close ends the recorded provider and then the wrapper and settles after confirming
 their exits. If a validly recorded provider could still be live and its identity cannot be verified, Close
 retains the handle and ends neither process. Windows has no foreground process group: the wrapper
-holds the interactive provider in a job that allows no breakaway, and the job closes when the
-wrapper ends or its provider has ended, which ends every process the provider started. A wrapper
-of an earlier release holds no job, so its provider's descendants can survive.
+enters a job that allows no breakaway before it starts its provider, and the job closes when the
+wrapper ends, which ends every process in it. A wrapper of an earlier release enters no job of
+its own, so its provider's descendants can survive.
 An owned Windows console close whose root has ended reaches the console through the live
 attested wrapper and ends the processes attached to it; a wrapper that may be live but cannot
 be verified, or whose record becomes unreadable after the close decision, keeps the handle

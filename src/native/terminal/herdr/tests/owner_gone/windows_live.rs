@@ -1,11 +1,12 @@
 //! A wrapper, its provider and the provider's child, each a run of this test binary, and in
-//! one arrangement a root above the wrapper. The wrapper holds its provider in the job that
-//! a session's wrapper holds (`ProviderJob`). The generations inherit the test's anonymous
-//! pipes. Each reports its own PID before starting its child and stays live until the parent
-//! releases stdin, including on unwind. The first generation waits for one byte on stdin
-//! first, so that the test can place it in a job before it starts anything.
+//! one arrangement a root above the wrapper. The wrapper enters the job that a session's
+//! wrapper enters (`enter_provider_job`) before it starts its provider. The generations
+//! inherit the test's anonymous pipes. Each reports its own PID before starting its child and
+//! stays live until the parent releases stdin, including on unwind. The first generation
+//! waits for one byte on stdin first, so that the test can place it in a job before it starts
+//! anything.
 use super::*;
-use crate::native::provider_process::ProviderJob;
+use crate::native::provider_process::enter_provider_job;
 use crate::native::session::owner::attest_owner;
 use crate::native::terminal::{self, close_authority, windows_dispatch};
 use close_authority::windows_herdr::{PinnedProcess, ProcessPin};
@@ -66,15 +67,27 @@ fn tree_child() {
         std::io::stdin().read_exact(&mut [0]).unwrap();
     }
     report(&role, std::process::id());
-    let mut job = None;
     let mut descendant = match role.as_str() {
         "root" => Some(child("wrapper").spawn().unwrap()),
         "wrapper" => {
-            let mut command = child("provider");
-            ProviderJob::prepare(&mut command);
-            let provider = command.spawn().unwrap();
-            job = Some(ProviderJob::hold(&provider).unwrap());
-            Some(provider)
+            enter_provider_job().unwrap();
+            Some(child("provider").spawn().unwrap())
+        }
+        // Ends as soon as the test has seen its provider, without waiting for anything.
+        "brief wrapper" => {
+            enter_provider_job().unwrap();
+            let provider = child("idle")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            report("idle", provider.id());
+            let _ = std::io::stdin().read(&mut [0]);
+            std::process::exit(0);
+        }
+        "idle" => {
+            std::thread::sleep(Duration::from_secs(60));
+            None
         }
         "provider" => {
             let refused = child("escapee")
@@ -91,7 +104,6 @@ fn tree_child() {
     if let Some(child) = descendant.as_mut() {
         child.wait().unwrap();
     }
-    drop(job);
 }
 
 // Where the first generation runs.
@@ -158,8 +170,9 @@ fn live(pid: u32) -> OwnedHandle {
 }
 
 // The owner teardown ends the recorded provider and then the wrapper. The wrapper's end
-// closes its provider's job, which ends the provider's child; the child could not leave it.
-fn absent_herdr_teardown_ends_the_providers_child(above: Above) {
+// closes its job, which ends the provider's child; the child could not leave it. Without a
+// provider record the teardown ends only the wrapper, and the job ends the provider too.
+fn absent_herdr_teardown_ends_the_providers_child(above: Above, record_provider: bool) {
     let first_role = match above {
         Above::TabRoot => "root",
         Above::Nothing | Above::HerdrJob => "wrapper",
@@ -198,7 +211,7 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above) {
     }
     // The provider's request to start a program outside its job was refused. Windows refuses
     // it only for the job a process is in itself, so below the Herdr terminal's job, which
-    // allows it, the refusal is the provider job's alone.
+    // allows it, the refusal is the session job's alone.
     assert_eq!(tree[BREAKAWAY], i64::from(ERROR_ACCESS_DENIED));
     let pid = |role: &str| u32::try_from(tree[role]).unwrap();
     let wrapper_pid = pid("wrapper");
@@ -231,16 +244,18 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above) {
     };
     let fixture = Fixture::new("ready", &owner);
     fixture.remove();
-    fixture
-        .store()
-        .write_provider_process(&session::schema::ProviderProcessRecord {
-            schema: 1,
-            managed_session_id: SESSION.into(),
-            pid: provider_pid,
-            windows_process_identity: Some(provider_identity),
-            spawned_unix_ms: 1,
-        })
-        .unwrap();
+    if record_provider {
+        fixture
+            .store()
+            .write_provider_process(&session::schema::ProviderProcessRecord {
+                schema: 1,
+                managed_session_id: SESSION.into(),
+                pid: provider_pid,
+                windows_process_identity: Some(provider_identity),
+                spawned_unix_ms: 1,
+            })
+            .unwrap();
+    }
     let dispatch = windows_dispatch::Dispatch::new(
         Adapter::with_core(fixture.console.clone()),
         Adapter::with_core(fixture.core.clone()),
@@ -278,9 +293,22 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above) {
     )
     .unwrap();
     fixture.assert_closed("live owner, absent terminal");
-    assert_eq!(fixture.store().closed_if_present().unwrap().unwrap().error.as_deref(), Some(format!("Herdr terminal absent; recorded provider PID {provider_pid} was already ended by TAB; recorded wrapper PID {wrapper_pid} was ended by TAB").as_str()));
-    assert!(provider.exited().unwrap());
+    let provider_outcome = if record_provider {
+        format!("recorded provider PID {provider_pid} was already ended by TAB")
+    } else {
+        "TAB ended no provider process directly: the provider process record is missing".to_owned()
+    };
+    assert_eq!(
+        fixture.store().closed_if_present().unwrap().unwrap().error,
+        Some(format!(
+            "Herdr terminal absent; {provider_outcome}; recorded wrapper PID {wrapper_pid} was ended by TAB"
+        ))
+    );
     assert!(wrapper.exited().unwrap());
+    assert!(
+        exits_within(&provider, Duration::from_secs(5)),
+        "the provider outlived the wrapper"
+    );
     assert!(
         exits_within(&grandchild, Duration::from_secs(5)),
         "the provider's child outlived the wrapper"
@@ -292,15 +320,47 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above) {
 
 #[test]
 fn absent_herdr_stops_the_recorded_provider_and_wrapper_and_their_job_ends_the_rest() {
-    absent_herdr_teardown_ends_the_providers_child(Above::Nothing);
+    absent_herdr_teardown_ends_the_providers_child(Above::Nothing, true);
 }
 
 #[test]
-fn a_provider_job_nests_in_the_job_of_a_herdr_terminal() {
-    absent_herdr_teardown_ends_the_providers_child(Above::HerdrJob);
+fn absent_herdr_without_a_provider_record_ends_the_wrapper_and_its_job_ends_the_provider() {
+    absent_herdr_teardown_ends_the_providers_child(Above::Nothing, false);
 }
 
 #[test]
-fn a_provider_job_nests_below_the_root_of_a_tab_host() {
-    absent_herdr_teardown_ends_the_providers_child(Above::TabRoot);
+fn the_session_job_nests_in_the_job_of_a_herdr_terminal() {
+    absent_herdr_teardown_ends_the_providers_child(Above::HerdrJob, true);
+}
+
+#[test]
+fn the_session_job_nests_below_the_root_of_a_tab_host() {
+    absent_herdr_teardown_ends_the_providers_child(Above::TabRoot, true);
+}
+
+// The provider is created inside the job, so a wrapper that ends right after creating it,
+// before it waits, records or does anything else, still ends it.
+#[test]
+fn a_wrapper_that_ends_right_after_starting_its_provider_ends_it() {
+    let mut wrapper = child("brief wrapper")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = BufReader::new(wrapper.stdout.take().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .find_map(|line| {
+            line.strip_prefix("TABCLI_T421 idle ")
+                .map(|pid| pid.parse::<u32>().unwrap())
+        })
+        .expect("the wrapper reported no provider");
+    let provider = live(pid);
+    wrapper.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    wrapper.wait().unwrap();
+    let ended = exits_within(&provider, Duration::from_secs(5));
+    if !ended {
+        let _ = provider.stop(Instant::now() + Duration::from_secs(5));
+    }
+    assert!(ended, "the provider outlived its wrapper");
 }

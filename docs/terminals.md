@@ -226,8 +226,9 @@ keeps its handle and a later close finishes it.
 If the recorded core reports the local terminal address absent while the owner is still live,
 explicit close on macOS and Linux can end the attested owner's foreground process group.
 On Windows, TAB can end the session's recorded provider process and wrapper after verifying
-their identities. Ending the wrapper ends every program the provider started, including a
-provider behind a shim (see [the provider's job](#requirements-and-first-run-prompts)).
+their identities. Ending the wrapper ends every process in its job, which holds the provider,
+a provider behind a shim and the processes they started (see
+[the session's job](#requirements-and-first-run-prompts)).
 
 If TAB cannot verify a live owner and refuses to close a running terminal, wait for it to
 finish or end it on the recorded core, then run `tabcli close-session <session> --explicit`.
@@ -417,11 +418,15 @@ workspace trust, look at the managed surface and decide whether to trust that di
 not treat an empty screen as proof of trust, blindly press Enter, or resend input whose receipt is
 uncertain.
 
-On native Windows the provider and every program it starts run in a job that the session's
-wrapper holds. When the provider exits, the programs it left running end too; so do all of them
-when the wrapper ends in any other way, such as a close, a crash or ending it yourself. A program
-that asks Windows to start it outside that job fails to start. A session started by an earlier
-release has no such job.
+On native Windows a session's wrapper enters a job before it starts the provider, and every
+process that a process in the job starts is in the job too. When the wrapper ends, after its
+provider has exited or in any other way, such as a close, a crash or ending it yourself, every
+process still in the job ends, including programs the provider left running. A program that a
+process in the job asks Windows to start outside it either fails to start or still runs in the
+job. A program that another process creates at the session's request, such as a terminal of a
+Herdr core, is not in the job. Closing the session's tab gives the provider the time Windows
+allows to finish its own close handling before the wrapper ends. A session whose wrapper is from
+an earlier release has no such job.
 
 Agy's terminal fallback needs provider-owned readiness and a receipt (#43, #48). See the
 [Agy paste requirements](agents/agy.md). Readiness requires startup and a quiet

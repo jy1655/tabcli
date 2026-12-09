@@ -30,18 +30,28 @@
   the skipped provider or record error.
   If a validly recorded provider could still be live and its identity cannot be verified, close
   keeps the terminal handle and ends neither process.
-  Ending the wrapper ends the rest of the provider's processes through its job (next item).
-- Windows has no foreground process group, so the wrapper holds the interactive provider in a
-  job (`ProviderJob`, `provider_process.rs`). The provider is created suspended and runs only
-  inside the job. The job allows no breakaway: every process the provider starts stays in it,
-  and a program that asks to leave it fails to start. Keep breakaway refused: Git Bash starts
-  every program outside a job that allows it (measured 2026-12-09, Windows 11 26200). No record
-  names the job. Closing it ends every process in it: the wrapper closes it once its provider
-  has ended, and Windows closes it when the wrapper ends in any other way, including a close's
-  teardown, a crash and a person ending it (owner's decision, 2026-12-09). Ending what the
-  provider left running at a normal exit is Windows-only, by that decision; the macOS and
-  Linux wrapper ends nothing when it exits. The job nests in a Herdr terminal's job and below
-  a tab host's root. A wrapper of an earlier release holds no job.
+  Ending the wrapper ends every process in its job (next item), a skipped provider included.
+- Windows has no foreground process group, so the wrapper enters a job of its own before it
+  starts anything (`enter_provider_job`, `provider_process.rs`), and its provider is created
+  inside it. `std::process::Command` cannot create a process inside a job, and a provider put
+  in one after its creation stays outside if the wrapper ends in between. A process created by
+  a process in the job is in the job. The job allows no breakaway: a process whose own job it
+  is cannot start a program outside it, and one in a nested job that allows breakaway leaves
+  only that nested job. Keep breakaway refused: in a job that allows it, `bash -c` (Git for
+  Windows) left the `sleep` it started in no job (measured 2026-12-09, Windows 11 26200). No
+  record names the job; its only handle is the wrapper's. Windows closes it when the wrapper
+  ends in any way (its normal exit, a close's teardown, a crash, a person ending it), which
+  ends every process in the job (owner's decision, 2026-12-09). Ending what the provider left
+  running at a normal exit is Windows-only, by that decision; the macOS and Linux wrapper ends
+  nothing when it exits. A program another process creates at the session's request, such as
+  a terminal of a Herdr core, is not in the job. The job nests in a Herdr terminal's job and
+  below a tab host's root. A wrapper of an earlier release enters no job of its own.
+- Closing a session's pseudoconsole, as closing its Windows Terminal tab does, tells the
+  console's newest process first and waits for each to end before telling the next. The
+  provider and the processes it started attached after the wrapper, so they finish their own
+  close handling before the wrapper is told and its job closes (measured 2026-12-09, Windows 11
+  26200; closing a console window was not measured). Keep the wrapper from ending before its
+  provider on a console close.
 
 - A managed console on native Windows is a tab of Windows Terminal, and a console window
   of its own only when no tab can be had: `wt.exe` is not on an absolute `PATH` entry, the

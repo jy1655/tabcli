@@ -106,7 +106,7 @@ pub(super) fn teardown<H: PinnedProcess>(
     close_remaining(deadline)?;
     let provider_outcome = match verified {
         Ok((provider_pid, ProcessPin::Reused)) => format!(
-            "recorded provider PID {provider_pid} was reused; no provider process was ended by TAB"
+            "recorded provider PID {provider_pid} was reused; TAB ended no provider process directly"
         ),
         Ok((provider_pid, ProcessPin::Exited)) => {
             format!("recorded provider PID {provider_pid} had already exited")
@@ -120,7 +120,7 @@ pub(super) fn teardown<H: PinnedProcess>(
                 format!("recorded provider PID {provider_pid} had already exited")
             }
         }
-        Err(error) => format!("no provider process was ended by TAB: {error:#}"),
+        Err(error) => format!("TAB ended no provider process directly: {error:#}"),
     };
     let stopped = close_remaining(deadline).and_then(|_| wrapper.stop(deadline))
         .with_context(|| format!("{provider_outcome}; could not confirm exit of recorded wrapper PID {pid}; the handle is retained"))?;
