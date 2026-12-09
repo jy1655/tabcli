@@ -124,14 +124,28 @@
   first-party addressed input.
 
 - On Windows, TAB matches Codex project keys by ASCII case and refuses multiple matches as ambiguous.
+  The keys are matched against the folder key (`C:\…` or `\\server\share\…`) and, where Codex
+  keeps it, the verbatim key, as one set of matches. Codex keys a folder by its canonical path
+  as dunce 1.0.5 returns it (read in the Codex 0.172.0 and 0.175.0 source, not run): that is
+  `\\?\UNC\server\share\…` for every share, and `\\?\C:\…` for a drive path whose verbatim path
+  is longer than 260 UTF-16 units (a `C:\…` path longer than 256) or holds a name that is
+  invalid (longer than 255 UTF-16 units, a character from U+0000 through U+001F or one of
+  `<>:"/|?*` in it, or a space or a dot at its end) or a DOS device name (`AUX`, `NUL`, `PRN`,
+  `CON`, `COM1`–`COM9`, `LPT1`–`LPT9`, ignoring ASCII case, once the extension and then trailing
+  spaces and dots are removed). TAB applies that rule to the string (`dunce_keeps_verbatim`),
+  with no file read, and does not read a `\\?\C:\…` key for another drive path. Codex reads such
+  a key there only through the path it was started in, when that path is itself spelled
+  `\\?\C:\…`. Revisit the copy when Codex stops keying folders by dunce 1.0.5's result.
   A single untrusted entry declines for every matching spelling.
-  With no ASCII-case match, TAB declines if any untrusted key equals the folder key after
+  With no ASCII-case match, TAB declines if any untrusted key equals a folder key after
   Unicode lowercasing of both, and reports no match otherwise.
-  A trusted entry requires the exact spelling if any directory from the volume root through
-  the folder's parent is case-sensitive or its flag cannot be read, including on volumes
-  that do not support the query.
-  The launch override lowercases ASCII letters, while the key in recorded evidence retains
-  the Unicode lowercase spelling of the judged folder.
+  A trusted entry requires an exact folder key, and an ASCII upper-case letter in the folder's
+  path (the `UNC` of the verbatim key does not count), if any directory from the volume root
+  through the folder's parent is case-sensitive or its flag cannot be read, including on
+  volumes that do not support the query: Codex writes keys in ASCII lower case, so a key
+  without such a letter does not show which spelling was approved.
+  The launch override and the key in recorded evidence use the first folder key: the override
+  lowercases its ASCII letters, while the evidence retains its Unicode lowercase spelling.
 
 - The injected Windows initial paste is a bounded best-effort console fallback (#124),
   pinned to Codex 0.163.0. It assumes no concurrent input; screen snapshots are not atomic
