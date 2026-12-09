@@ -97,8 +97,9 @@ fallback pinned to Codex 0.163.0. After the positive composer gate, TAB reserves
 It writes and drains the exact framed body as text only, verifies its scalar count, then waits 150 ms before writing and draining LF plus the claim
 marker and verifies that count. There is no screen observation between these writes.
 The final inline marker line is completion evidence under ordered console/reader/composer
-processing: earlier input was processed before the marker, and applying its paste clears
-burst suppression. Wrapped or scrolled inline body text does not need positional matching.
+processing: earlier input was processed before the marker. The marker does not show that
+Codex's Enter-as-LF window has ended: Codex 0.163.0 ends it when it applies the paste, 0.175.0
+does not while its paste-burst detection is active. Wrapped or scrolled inline body text does not need positional matching.
 If the tail merged into a final placeholder, TAB instead requires the sum of placeholder
 counts and visible inline scalars (physical rows joined with LF) to equal the framed prompt's
 Codex-normalized scalar count. This fallback is cardinality only, not a content receipt; wrapping, clipping,
@@ -119,8 +120,17 @@ hint-like draft line (such as `enter confirm · esc skip` quoted in a prompt) or
 action word on its own draft line (such as `quit`, `back` or `confirm`) is refused
 as unresolved UI: rephrase the line or press Enter yourself after checking the surface.
 TAB then requests one guarded Return: the helper compares the entire accepted screen and
-writes no Return if it changed. Injected text and Return helpers also check the addressed claim,
-session status and original expiry under the lifecycle lock immediately at dispatch. This assumes no
+writes no Return if it changed, which ends the delivery. Because Codex 0.175.0, while its
+paste-burst detection is active, does not submit on a Return it reads within 120 ms of the last
+pasted character, even after it has drawn the paste, TAB waits one second after the first
+complete read returned. It then observes the screen again as before, until a complete draft or
+the request deadline (a hook-review picker or trust dialog ends it at once), and guards the
+screen that observation accepts. The wait covers the window for a draft accepted by its exact
+marker; a draft accepted by its placeholder count rests on the count heuristic above. Injected text and Return helpers
+also check the addressed claim, session status and original expiry under the lifecycle lock
+immediately at dispatch. A diagnostic that describes a parsed screen names its class (for a
+draft that parsed while TAB waits for the complete draft, also its segment counts, placeholder
+sizes and whether it ends with the marker), never its text. This assumes no
 concurrent human input; screen comparison is not atomic with a TUI transition. A clipped or
 wrapped marker with no recognized footer remains unconfirmed.
 The UI recognizer is pinned to Codex 0.163.0 forms at the 120-column console widths of both

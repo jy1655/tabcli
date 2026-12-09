@@ -23,6 +23,15 @@ use std::{
 const POST_TEXT_RESERVE: Duration = Duration::from_secs(20);
 const PASTE_SPLIT_GAP: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(250);
+// Codex rust-v0.175.0, while paste-burst detection is active, keeps its 120 ms paste-newline
+// window (paste_burst.rs PASTE_ENTER_SUPPRESS_WINDOW) after the idle flush has shown the paste
+// (chat_composer/paste_input.rs handle_paste_burst_flush): a Return read inside it is not a
+// submit. A draft accepted by its exact marker shows Codex read the last pasted character, so
+// a Return written this long after that read returned is outside the window; a draft accepted
+// by its placeholder count rests on the count heuristic. The second observation follows.
+// Remove this wait when every admitted Codex version ends the window when it applies a
+// paste, or when Codex offers an addressed way to submit the initial prompt.
+const SUBMIT_SETTLE: Duration = Duration::from_secs(1);
 const RECOVERY: &str = "Check tabcli result <session> and the surface. Only if the entire draft remains in the composer with no dialog or running turn, consider pressing Enter once. Otherwise close the session or diagnose with doctor. TAB resends neither text nor Return.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -309,13 +318,54 @@ fn wait(io: &mut impl Input, deadline: Instant) {
     let remaining = deadline.saturating_duration_since(io.now());
     io.sleep(POLL.min(remaining));
 }
+// What a parse shows without its content: the class `classification` reports.
+fn composer_class(parsed: &std::result::Result<Vec<Segment>, Ambiguous>) -> String {
+    match parsed {
+        Ok(segments) if *segments == [Segment::Inline("Ask Codex to do anything".into())] => {
+            "positively empty".into()
+        }
+        Ok(segments) if !segments.is_empty() => "populated".into(),
+        Ok(_) => "ambiguous".into(),
+        Err(error) => format!("ambiguous ({})", error.0),
+    }
+}
+// A parse for diagnostics, without the draft's text: its class and, for a draft that parsed,
+// how many inline text segments and which placeholder sizes it holds and whether it ends with
+// the claim marker.
+fn draft_summary(parsed: &std::result::Result<Vec<Segment>, Ambiguous>, tail: &str) -> String {
+    let Ok(segments) = parsed else {
+        return composer_class(parsed);
+    };
+    let inline = segments
+        .iter()
+        .filter(|segment| matches!(segment, Segment::Inline(text) if text != "\n"))
+        .count();
+    let placeholders: Vec<_> = segments
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Placeholder(n) => Some(*n),
+            Segment::Inline(_) => None,
+        })
+        .collect();
+    let marker = matches!(segments.last(), Some(Segment::Inline(last)) if last == tail);
+    format!(
+        "{}: inline text segments {inline}, placeholders {placeholders:?}, {} with the claim marker",
+        composer_class(parsed),
+        if marker { "ends" } else { "does not end" }
+    )
+}
+// A read that showed the complete draft, and when that read returned.
+struct Accepted {
+    screen: String,
+    read_at: Instant,
+}
 fn applied(
     io: &mut impl Input,
     deadline: Instant,
     expected: &str,
     tail: &str,
     workspace: &Path,
-) -> Result<String> {
+) -> Result<Accepted> {
     let mut observed = "unreadable: no screen observed".to_owned();
     loop {
         check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
@@ -327,41 +377,45 @@ fn applied(
                 bail!("unreadable composer: {e}");
             }
         };
+        let read_at = io.now();
         if overlay(&screen, tail, workspace) == Overlay::Blocked {
             bail!("blocked composer: dialog or hook-review picker; no further input");
         }
         let parsed = composer_segments(&screen, tail, workspace);
-        observed = format!("{parsed:?}");
+        observed = draft_summary(&parsed, tail);
         check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
-        if let Ok(segments) = parsed {
-            // FIFO processing makes the final rendered marker the completion
-            // evidence. A merged tail has only cardinality evidence, not identity.
-            let complete = match segments.last() {
-                Some(Segment::Inline(last)) => last == tail,
-                Some(Segment::Placeholder(_)) => {
-                    observe(&segments, expected) == Observation::Complete
-                }
-                None => false,
-            };
-            if complete {
-                return Ok(screen);
-            }
+        // FIFO processing makes the final rendered marker the completion
+        // evidence. A merged tail has only cardinality evidence, not identity.
+        let complete = parsed.is_ok_and(|segments| match segments.last() {
+            Some(Segment::Inline(last)) => last == tail,
+            Some(Segment::Placeholder(_)) => observe(&segments, expected) == Observation::Complete,
+            None => false,
+        });
+        if complete {
+            return Ok(Accepted { screen, read_at });
         }
         wait(io, deadline);
+    }
+}
+// Wait until SUBMIT_SETTLE after the first complete read returned, checking the claim, the
+// session and the request deadline as every other wait does.
+fn settle(io: &mut impl Input, deadline: Instant, first: &Accepted) -> Result<()> {
+    let settled = first.read_at.checked_add(SUBMIT_SETTLE).unwrap_or(deadline);
+    loop {
+        check(io, deadline)?;
+        let now = io.now();
+        let remaining = settled.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        io.sleep(remaining.min(deadline.saturating_duration_since(now)));
     }
 }
 fn classification(screen: Result<String>, tail: &str, workspace: &Path) -> String {
     match screen {
         Err(error) => format!("unreadable ({error})"),
         Ok(screen) if overlay(&screen, tail, workspace) == Overlay::Blocked => "blocked".into(),
-        Ok(screen) => match composer_segments(&screen, tail, workspace) {
-            Ok(segments) if segments == [Segment::Inline("Ask Codex to do anything".into())] => {
-                "positively empty".into()
-            }
-            Ok(segments) if !segments.is_empty() => "populated".into(),
-            Ok(_) => "ambiguous".into(),
-            Err(error) => format!("ambiguous ({})", error.0),
-        },
+        Ok(screen) => composer_class(&composer_segments(&screen, tail, workspace)),
     }
 }
 fn run(
@@ -399,9 +453,13 @@ fn run(
         if count != tail.chars().count() + 1 {
             bail!("tail scalar count mismatch");
         }
-        let screen = applied(io, deadline, prompt, tail, workspace)?;
+        // Wait out SUBMIT_SETTLE after the first complete read, then observe again as before
+        // and guard the screen that observation accepts; one drawn during the wait is part of it.
+        let first = applied(io, deadline, prompt, tail, workspace)?;
+        settle(io, deadline, &first)?;
+        let fresh = applied(io, deadline, prompt, tail, workspace)?;
         check(io, deadline)?;
-        if !io.submit(&screen)? {
+        if !io.submit(&fresh.screen)? {
             bail!("composer changed before guarded submission");
         }
         let binding_result = (|| -> Result<()> {

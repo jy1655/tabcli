@@ -176,6 +176,26 @@ struct Fake {
     root: tempfile::TempDir,
     token: String,
     ended: bool,
+    // What the guard helper's own read sees at each submission; once empty, TAB's last read.
+    guard_sees: std::collections::VecDeque<String>,
+    // Codex 0.175.0 model: a Return written within this long of the first read that showed
+    // the marker is taken as an LF, Codex then shows `absorbed` and no turn is bound.
+    paste_window: Option<Duration>,
+    absorbed: String,
+    marker_seen: Option<Instant>,
+    returns: Vec<Instant>,
+    absorbed_returns: usize,
+    // Replace the claim (or close the session when `ended`) right after a screen read, or
+    // during the settle wait (the first sleep once the marker was read).
+    invalidate_after_read: bool,
+    invalidate_in_settle: bool,
+    // The settle wait takes this much longer than it asked for.
+    settle_overrun: Option<Duration>,
+    settled: bool,
+    // When the last screen read returned, and, for each guard, when the screen it was handed
+    // was read.
+    last_read_at: Option<Instant>,
+    guarded_reads: Vec<Instant>,
 }
 impl Fake {
     fn new() -> (Self, turn::Claim, String) {
@@ -190,7 +210,7 @@ impl Fake {
             Self {
                 now: Instant::now(),
                 calls: vec![],
-                screens: [frame(&prompt)].into(),
+                screens: [frame(&prompt), frame(&prompt)].into(),
                 fallback: frame("Ask Codex to do anything"),
                 last_screen: String::new(),
                 bound: true,
@@ -207,6 +227,18 @@ impl Fake {
                 root,
                 token,
                 ended: false,
+                guard_sees: Default::default(),
+                paste_window: None,
+                absorbed: String::new(),
+                marker_seen: None,
+                returns: vec![],
+                absorbed_returns: 0,
+                invalidate_after_read: false,
+                invalidate_in_settle: false,
+                settle_overrun: None,
+                settled: false,
+                last_read_at: None,
+                guarded_reads: vec![],
             },
             claim,
             prompt,
@@ -223,6 +255,15 @@ impl Input for Fake {
     }
     fn sleep(&mut self, duration: Duration) {
         self.now += duration;
+        if self.marker_seen.is_some() && !self.settled {
+            self.settled = true;
+            if let Some(overrun) = self.settle_overrun {
+                self.now += overrun;
+            }
+            if self.invalidate_in_settle {
+                self.invalidate_at = Some(self.checks + 1);
+            }
+        }
     }
     fn current(&mut self) -> Result<()> {
         self.checks += 1;
@@ -259,6 +300,17 @@ impl Input for Fake {
             .screens
             .pop_front()
             .unwrap_or_else(|| self.fallback.clone());
+        if self.marker_seen.is_none()
+            && self
+                .last_screen
+                .contains(&format!("<!-- agent-bridge-codex-turn:{} -->", self.token))
+        {
+            self.marker_seen = Some(self.now);
+        }
+        if self.invalidate_after_read {
+            self.invalidate_at = Some(self.checks + 1);
+        }
+        self.last_read_at = Some(self.now);
         Ok(self.last_screen.clone())
     }
     fn text(&mut self, text: &str) -> std::result::Result<usize, Failure> {
@@ -290,7 +342,24 @@ impl Input for Fake {
             bail!("submit helper could not start");
         }
         assert_eq!(screen, self.last_screen);
-        Ok(!self.changed)
+        self.guarded_reads.push(self.last_read_at.unwrap());
+        let seen = self
+            .guard_sees
+            .pop_front()
+            .unwrap_or_else(|| self.last_screen.clone());
+        if self.changed || seen != screen {
+            return Ok(false);
+        }
+        self.returns.push(self.now);
+        if let (Some(window), Some(shown)) = (self.paste_window, self.marker_seen)
+            && self.now <= shown + window
+        {
+            self.absorbed_returns += 1;
+            self.bound = false;
+            self.screens.clear();
+            self.fallback = self.absorbed.clone();
+        }
+        Ok(true)
     }
     fn bound(&mut self) -> Result<bool> {
         self.calls.push("binding");
@@ -325,7 +394,10 @@ fn protocol_success_orders_body_tail_guard_and_binding() {
     let (mut io, claim, prompt) = Fake::new();
     let result = io.execute(&prompt);
     assert!(result.is_ok());
-    assert_eq!(io.calls, ["text", "text", "screen", "submit", "binding"]);
+    assert_eq!(
+        io.calls,
+        ["text", "text", "screen", "screen", "submit", "binding"]
+    );
     assert_eq!(io.write_times[1] - io.write_times[0], PASTE_SPLIT_GAP);
     assert_eq!(
         io.writes,
@@ -517,6 +589,10 @@ fn protocol_collapsed_tail_and_disabled_burst_inline_input() {
             "[Pasted Content {} chars]",
             prompt.chars().count()
         )),
+        frame(&format!(
+            "[Pasted Content {} chars]",
+            prompt.chars().count()
+        )),
     ]
     .into();
     assert!(io.execute(&prompt).is_ok());
@@ -634,7 +710,7 @@ fn marker_tail_accepts_wrapped_and_scrolled_inline_body() {
                 super::classification(Ok(screen.clone()), tail, Path::new(WORKSPACE)),
                 "populated"
             );
-            io.screens = [screen].into();
+            io.screens = [screen.clone(), screen].into();
             let result = io.execute(&prompt);
             assert!(result.is_ok(), "{body_view}");
             assert_eq!(&io.calls[..3], ["text", "text", "screen"]);
@@ -882,7 +958,11 @@ fn body_prefix_without_marker_never_authorizes_submission() {
     io.fallback = frame("body");
     let error = io.execute(&prompt).unwrap_err();
     assert!(error.delivery_may_have_occurred());
-    assert!(error.error().to_string().contains("Inline(\"body\")"));
+    // The last parse is summarized without its text.
+    assert!(error.error().to_string().contains(
+        "populated: inline text segments 1, placeholders [], does not end with the claim marker"
+    ));
+    assert!(!error.error().to_string().contains("body"));
     assert_eq!(io.texts, 2);
     assert!(!io.calls.contains(&"submit"));
     settle(claim, Err(error));
@@ -900,7 +980,7 @@ fn windows_transport_bytes_split_exact_framing_and_only_one_terminal_lf() {
     assert_eq!(bytes, framed.as_bytes());
     let file_prompt = String::from_utf8(bytes).unwrap();
     for suffix in ["", "\n"] {
-        io.screens = [frame(&pending.marker)].into();
+        io.screens = [frame(&pending.marker), frame(&pending.marker)].into();
         io.execute(&format!("{file_prompt}{suffix}")).unwrap();
         assert_eq!(io.writes[io.writes.len() - 2..].concat(), file_prompt);
     }
@@ -968,10 +1048,9 @@ fn real_inline_and_separate_tail_captures_end_at_marker() {
         let (mut io, claim, _) = Fake::new();
         io.screens = [screen.clone()].into();
         let deadline = io.now + Duration::from_secs(1);
-        assert_eq!(
-            applied(&mut io, deadline, &prompt, marker, Path::new(WORKSPACE)).unwrap(),
-            screen
-        );
+        let accepted = applied(&mut io, deadline, &prompt, marker, Path::new(WORKSPACE)).unwrap();
+        assert_eq!(accepted.screen, screen);
+        assert_eq!(accepted.read_at, io.now);
         claim.retain();
         // Primary marker rule ignores all later rows, even unknown footer shapes.
         let truncated = screen
@@ -1011,7 +1090,9 @@ fn real_merged_tail_captures_use_normalized_total() {
         io.screens = [screen.clone()].into();
         let deadline = io.now + Duration::from_secs(1);
         assert_eq!(
-            applied(&mut io, deadline, &prompt, &marker, Path::new(WORKSPACE)).unwrap(),
+            applied(&mut io, deadline, &prompt, &marker, Path::new(WORKSPACE))
+                .unwrap()
+                .screen,
             screen
         );
         claim.retain();
@@ -1127,12 +1208,12 @@ fn dialog_words_in_inline_and_placeholder_drafts_submit() {
                 "Explain this:".into()
             };
             let prompt = format!("{body}\n{phrase}\n{tail}");
-            io.screens = [frame(&if placeholder {
+            let shown = frame(&if placeholder {
                 format!("[Pasted Content 1001 chars]\n{phrase}\n{tail}")
             } else {
                 prompt.clone()
-            })]
-            .into();
+            });
+            io.screens = [shown.clone(), shown].into();
             assert!(io.execute(&prompt).is_ok(), "{phrase}");
             assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
             claim.retain();
@@ -1320,4 +1401,331 @@ fn addressed_span_keeps_footer_shaped_content_and_exposes_menu_suffixes() {
         ),
         "populated"
     );
+}
+
+// The #484 screens (codex-cli 0.175.0, 120 columns) with the caller's prompt, the workspace
+// and the claim replaced by neutral content; every other row is as Codex drew it. Each shows
+// a draft after a Return that Codex took as an LF: two blank rows between the marker and the
+// status line where Codex draws one padding row under a draft, and the warning notice alone
+// on the row below the status line. Two of the four saved screens are identical in this form.
+const UNSENT: [&str; 3] = [
+    include_str!("fixtures/codex-0.175.0/unsent-1.txt"),
+    include_str!("fixtures/codex-0.175.0/unsent-2.txt"),
+    include_str!("fixtures/codex-0.175.0/unsent-3.txt"),
+];
+const UNSENT_WORKSPACE: &str = r"C:\work\project";
+const NOTICE: &str = "⚠ 1 warning · f2 to view";
+fn console_row(text: &str) -> String {
+    format!("{text:<120}")
+}
+fn replace_row(screen: &str, from: &str, to: &str) -> String {
+    screen
+        .split('\n')
+        .map(|row| {
+            if row.trim() == from {
+                console_row(to)
+            } else {
+                row.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+struct Unsent {
+    // As saved: after the Return was taken as an LF.
+    absorbed: String,
+    // The same draft before that Return: one blank row fewer after the marker.
+    before: String,
+}
+fn unsent(json: &str, token: &str) -> Unsent {
+    let marker = format!("<!-- agent-bridge-codex-turn:{token} -->");
+    let rows: Vec<_> = capture(json)
+        .split('\n')
+        .map(|row| {
+            if row.contains("turn:CLAIM") {
+                console_row(&row.trim_end().replace("CLAIM", token))
+            } else {
+                row.to_owned()
+            }
+        })
+        .collect();
+    let at = rows.iter().position(|row| row.trim() == marker).unwrap();
+    assert!(rows[at + 1].trim().is_empty() && rows[at + 2].trim().is_empty());
+    assert!(rows[at + 3].trim().ends_with(UNSENT_WORKSPACE));
+    assert_eq!(rows[at + 4].trim(), NOTICE);
+    let mut before = rows.clone();
+    before.remove(at + 1);
+    before.insert(0, console_row(""));
+    Unsent {
+        absorbed: rows.join("\n"),
+        before: before.join("\n"),
+    }
+}
+fn run_unsent(io: &mut Fake, prompt: &str) -> TerminalSendResult {
+    let token = io.token.clone();
+    let deadline = io.now + Duration::from_secs(21);
+    super::run(io, prompt, &token, deadline, Path::new(UNSENT_WORKSPACE))
+}
+
+#[test]
+fn saved_unsent_drafts_are_complete_with_the_notice_alone_below_the_status_line() {
+    let workspace = Path::new(UNSENT_WORKSPACE);
+    assert!(footer(NOTICE, workspace));
+    for json in UNSENT {
+        let (io, claim, _) = Fake::new();
+        let marker = format!("<!-- agent-bridge-codex-turn:{} -->", io.token);
+        let screens = unsent(json, &io.token);
+        for screen in [
+            &screens.absorbed,
+            &replace_row(&screens.absorbed, NOTICE, ""),
+            &screens.before,
+            &replace_row(&screens.before, NOTICE, ""),
+        ] {
+            let segments = super::composer_segments(screen, &marker, workspace).unwrap();
+            assert_eq!(segments.last(), Some(&Segment::Inline(marker.clone())));
+            assert!(!format!("{segments:?}").contains("warning"));
+            assert_eq!(
+                super::classification(Ok(screen.clone()), &marker, workspace),
+                "populated"
+            );
+        }
+        claim.retain();
+    }
+}
+
+#[test]
+fn guarded_return_waits_out_codex_paste_newline_window() {
+    for json in UNSENT {
+        let (mut io, claim, prompt) = Fake::new();
+        let screens = unsent(json, &io.token);
+        io.screens = [screens.before.clone()].into();
+        io.fallback = screens.before.clone();
+        // Codex 0.175.0 draws the paste at its 60 ms idle flush at the earliest and takes
+        // Enter as an LF until 120 ms after the last character: 60 ms after the first read
+        // that can show the marker. A Return in that time leaves the saved screen.
+        io.paste_window = Some(Duration::from_millis(60));
+        io.absorbed = screens.absorbed.clone();
+        let result = run_unsent(&mut io, &prompt);
+        assert!(result.is_ok(), "{}", result.as_ref().unwrap_err().error());
+        assert_eq!(io.absorbed_returns, 0);
+        assert_eq!(io.returns.len(), 1);
+        // The screen handed to the guard was read at least one second (the documented wait,
+        // written out so that a shorter SUBMIT_SETTLE fails here) after the first complete
+        // read returned.
+        assert!(io.guarded_reads[0] - io.marker_seen.unwrap() >= Duration::from_secs(1));
+        settle(claim, result);
+    }
+}
+
+#[test]
+fn notice_drawn_during_the_settle_second_is_submitted_with_one_return() {
+    for json in UNSENT {
+        let (mut io, claim, prompt) = Fake::new();
+        let screens = unsent(json, &io.token);
+        // The first complete read has no notice; Codex draws it during the settle second, so
+        // the fresh read and the guard helper's own read both show it.
+        io.screens = [replace_row(&screens.before, NOTICE, "")].into();
+        io.fallback = screens.before.clone();
+        io.guard_sees = [screens.before.clone()].into();
+        let result = run_unsent(&mut io, &prompt);
+        assert!(result.is_ok(), "{}", result.as_ref().unwrap_err().error());
+        assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
+        assert_eq!(io.returns.len(), 1);
+        assert_eq!(io.last_screen, screens.before);
+        // The guarded screen, the one with the notice, was read a second after the first.
+        assert!(io.guarded_reads[0] - io.marker_seen.unwrap() >= Duration::from_secs(1));
+        settle(claim, result);
+    }
+}
+
+#[test]
+fn notice_at_the_end_of_the_hint_line_is_a_footer_of_empty_and_draft_composers() {
+    let workspace = Path::new(UNSENT_WORKSPACE);
+    let hint = format!("{:<95}{NOTICE} ", "  ← for agents · ? for shortcuts");
+    assert!(footer(&hint, workspace));
+    let delivered = [
+        "  >_ OpenAI Codex (v0.175.0)".to_owned(),
+        String::new(),
+        "› Ask Codex to do anything".into(),
+        String::new(),
+        format!("  GPT-6.2-Astra high · {UNSENT_WORKSPACE}"),
+        hint.clone(),
+    ]
+    .map(|row| console_row(&row))
+    .join("\n");
+    assert!(super::super::composer_is_ready(&delivered));
+    assert_eq!(
+        super::classification(Ok(delivered), "", workspace),
+        "positively empty"
+    );
+    for json in UNSENT {
+        let (mut io, claim, prompt) = Fake::new();
+        let screen = replace_row(&unsent(json, &io.token).before, NOTICE, &hint);
+        io.screens = [screen.clone()].into();
+        io.fallback = screen;
+        let result = run_unsent(&mut io, &prompt);
+        assert!(result.is_ok());
+        assert_eq!(io.returns.len(), 1);
+        settle(claim, result);
+    }
+}
+
+#[test]
+fn ui_or_a_changed_marker_drawn_during_the_settle_second_withholds_the_return() {
+    let workspace = Path::new(UNSENT_WORKSPACE);
+    let real_picker: String = serde_json::from_str(include_str!("picker-screen.json")).unwrap();
+    for json in UNSENT {
+        let token = Fake::new().0.token;
+        let before = unsent(json, &token).before;
+        let marker = format!("<!-- agent-bridge-codex-turn:{token} -->");
+        for (near_miss, class) in [
+            (format!("{before}\n{real_picker}"), "blocked"),
+            (format!("{before}\n{PICKER}"), "blocked"),
+            (
+                replace_row(&before, NOTICE, "⚠ 1 warning · enter confirm · esc skip"),
+                "ambiguous (unresolved overlay)",
+            ),
+            (
+                replace_row(&before, NOTICE, "enter continue · esc quit"),
+                "ambiguous (unresolved overlay)",
+            ),
+            (
+                format!("{before}\n› 1. Review hooks"),
+                "ambiguous (unresolved overlay)",
+            ),
+            (
+                format!("{before}\n  2. Quit"),
+                "ambiguous (unresolved overlay)",
+            ),
+            (
+                format!("{before}\n› unknown"),
+                "ambiguous (unresolved overlay)",
+            ),
+            // The draft no longer ends with the claim marker.
+            (
+                replace_row(&before, &marker, &format!("  {marker} typed")),
+                "populated",
+            ),
+        ] {
+            assert_eq!(
+                super::classification(Ok(near_miss.clone()), &marker, workspace),
+                class
+            );
+            let (mut io, claim, prompt) = Fake::new();
+            let before = unsent(json, &io.token).before;
+            let near_miss = near_miss.replace(&token, &io.token);
+            io.screens = [before].into();
+            io.fallback = near_miss.clone();
+            io.guard_sees = [near_miss].into();
+            let error = run_unsent(&mut io, &prompt).unwrap_err();
+            assert!(error.delivery_may_have_occurred());
+            assert!(io.returns.is_empty(), "{class}");
+            // The fresh read is refused by the acceptance itself, before any guard.
+            assert!(!io.calls.contains(&"submit"), "{class}");
+            settle(claim, Err(error));
+        }
+    }
+}
+
+#[test]
+fn guard_that_answers_changed_ends_the_delivery_without_a_return() {
+    let (mut io, claim, prompt) = Fake::new();
+    let before = unsent(UNSENT[0], &io.token).before;
+    io.screens = [before.clone()].into();
+    io.fallback = before.clone();
+    io.guard_sees = [replace_row(&before, NOTICE, "")].into();
+    let error = run_unsent(&mut io, &prompt).unwrap_err();
+    assert!(error.delivery_may_have_occurred());
+    let message = error.error().to_string();
+    assert!(
+        message.starts_with("composer changed before guarded submission. "),
+        "{message}"
+    );
+    assert!(io.returns.is_empty());
+    assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
+    settle(claim, Err(error));
+}
+
+#[test]
+fn settle_wait_ends_on_the_deadline_a_replaced_claim_or_a_closed_session() {
+    for (case, reason) in [
+        ("deadline", "request deadline expired"),
+        ("claim replaced", "claim changed"),
+        ("session closed", "session ended"),
+    ] {
+        let (mut io, claim, prompt) = Fake::new();
+        let before = unsent(UNSENT[0], &io.token).before;
+        io.screens = [before.clone()].into();
+        io.fallback = before;
+        match case {
+            "deadline" => io.settle_overrun = Some(Duration::from_secs(25)),
+            _ => {
+                io.invalidate_in_settle = true;
+                io.ended = case == "session closed";
+            }
+        }
+        let error = run_unsent(&mut io, &prompt).unwrap_err();
+        assert!(error.delivery_may_have_occurred(), "{case}");
+        assert!(
+            error.error().to_string().contains(reason),
+            "{case}: {}",
+            error.error()
+        );
+        assert!(io.returns.is_empty(), "{case}");
+        assert!(!io.calls.contains(&"submit"), "{case}");
+        settle(claim, Err(error));
+    }
+}
+
+#[test]
+fn draft_observation_diagnostics_carry_no_draft_text() {
+    // While TAB waits for the complete draft: the deadline on a partial draft, a read that
+    // returns the complete draft after the deadline, and a claim replaced or a session closed
+    // right after a read.
+    for case in ["partial", "late read", "claim replaced", "session ended"] {
+        let (mut io, claim, prompt) = Fake::new();
+        let before = unsent(UNSENT[0], &io.token).before;
+        let partial = before
+            .split('\n')
+            .map(|row| {
+                if row.contains("agent-bridge-codex-turn") {
+                    console_row("")
+                } else {
+                    row.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(partial.contains("neutral fixture prose"));
+        io.screens.clear();
+        io.fallback = if case == "late read" { before } else { partial };
+        io.expire_read = case == "late read";
+        io.invalidate_after_read = case == "claim replaced" || case == "session ended";
+        io.ended = case == "session ended";
+        let error = run_unsent(&mut io, &prompt).unwrap_err();
+        assert!(error.delivery_may_have_occurred());
+        assert!(!io.calls.contains(&"submit"));
+        let returned = error.error().to_string();
+        settle(claim, Err(error));
+        let stored = Reader::open_unchecked(io.root.path())
+            .status()
+            .unwrap()
+            .error
+            .unwrap_or_default();
+        assert!(
+            returned.contains("paste observation: populated"),
+            "{case}: {returned}"
+        );
+        // A replaced claim or a closed session settles nothing into the status.
+        if !io.invalidate_after_read {
+            assert!(
+                stored.contains("paste observation: populated"),
+                "{case}: {stored}"
+            );
+        }
+        for text in [returned, stored] {
+            assert!(!text.contains("neutral fixture prose"), "{case}: {text}");
+            assert!(!text.contains("agent-bridge-codex-turn"), "{case}: {text}");
+        }
+    }
 }
