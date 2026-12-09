@@ -21,7 +21,37 @@ pub(in crate::native) enum Gone {
     Reused(String),
 }
 
-pub(in crate::native) fn classify<I: PartialEq + fmt::Debug>(
+/// What the live identity of a recorded PID says about the recorded incarnation.
+#[derive(Debug)]
+pub(in crate::native) enum Comparison {
+    Same,
+    /// Another incarnation holds the PID: the recorded one is gone.
+    Another,
+    /// The identities contradict each other, so they prove neither life nor death.
+    /// Only a Windows identity (creation time and image) can.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Contradictory(&'static str),
+}
+
+/// A recorded process identity, compared with the live identity of the same PID.
+pub(in crate::native) trait Incarnation: fmt::Debug {
+    fn compare(&self, live: &Self) -> Comparison;
+}
+
+/// An identity compared by equality names one incarnation: any difference is another one.
+/// An identity whose fields can contradict each other implements `Incarnation` itself and
+/// not `PartialEq` (`WindowsIncarnation`).
+impl<I: PartialEq + fmt::Debug> Incarnation for I {
+    fn compare(&self, live: &Self) -> Comparison {
+        if self == live {
+            Comparison::Same
+        } else {
+            Comparison::Another
+        }
+    }
+}
+
+pub(in crate::native) fn classify<I: Incarnation>(
     pid: u32,
     recorded: Option<&I>,
     pid_alive: impl FnOnce() -> bool,
@@ -36,10 +66,15 @@ pub(in crate::native) fn classify<I: PartialEq + fmt::Debug>(
     };
     match live() {
         Ok(None) => ProcessObservation::Gone(Gone::Exited),
-        Ok(Some(live)) if &live == recorded => ProcessObservation::Live(Attested::Incarnation),
-        Ok(Some(live)) => ProcessObservation::Gone(Gone::Reused(format!(
-            "process {pid} was reused: recorded {recorded:?}, live {live:?}"
-        ))),
+        Ok(Some(live)) => match recorded.compare(&live) {
+            Comparison::Same => ProcessObservation::Live(Attested::Incarnation),
+            Comparison::Another => ProcessObservation::Gone(Gone::Reused(format!(
+                "process {pid} was reused: recorded {recorded:?}, live {live:?}"
+            ))),
+            Comparison::Contradictory(conflict) => ProcessObservation::Unknown(format!(
+                "process {pid} cannot be judged: {conflict}: recorded {recorded:?}, live {live:?}"
+            )),
+        },
         Err(error) => ProcessObservation::Unknown(format!("{error:#}")),
     }
 }
@@ -84,6 +119,50 @@ mod tests {
                     Some(&1),
                     || panic!("identity must not use PID fallback"),
                     || live
+                ),
+                expected
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct SelfContradicting(u8);
+
+    impl Incarnation for SelfContradicting {
+        fn compare(&self, live: &Self) -> Comparison {
+            match live.0 {
+                0 => Comparison::Same,
+                1 => Comparison::Another,
+                _ => Comparison::Contradictory("conflict"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_identity_that_contradicts_its_record_is_unknown_not_gone() {
+        for (live, expected) in [
+            (0, ProcessObservation::Live(Attested::Incarnation)),
+            (
+                1,
+                ProcessObservation::Gone(Gone::Reused(
+                    "process 42 was reused: recorded SelfContradicting(0), live SelfContradicting(1)"
+                        .into(),
+                )),
+            ),
+            (
+                2,
+                ProcessObservation::Unknown(
+                    "process 42 cannot be judged: conflict: recorded SelfContradicting(0), live SelfContradicting(2)"
+                        .into(),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                classify(
+                    42,
+                    Some(&SelfContradicting(0)),
+                    || panic!("identity must not use PID fallback"),
+                    || Ok(Some(SelfContradicting(live)))
                 ),
                 expected
             );

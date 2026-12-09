@@ -3,7 +3,8 @@
 - One rule decides whether a recorded incarnation is still the live process (`process_identity`):
   Live, Gone(Exited), Gone(Reused) or Unknown. Only the platform observer confirms absence: raw
   `ESRCH` on macOS, `ERROR_INVALID_PARAMETER` from `OpenProcess` or a signalled handle on Windows.
-  An inspection failure of a process whose identity was recorded is Unknown. Never derive a death
+  An inspection failure of a process whose identity was recorded is Unknown, and so is a live
+  identity that contradicts the record (`Comparison::Contradictory`). Never derive a death
   from the liveness bool when an identity was recorded: on Windows that bool turns every open
   failure but access denial into "dead". The bool answers only pid-only records.
 - Unknown is not conservative by itself. Prune blocks, repair fails, the wait continues and the
@@ -50,9 +51,11 @@
   and close call it under their own lock. Callers (prune, repair, wait, close resume, the
   terminal adapters, reopen, the Claude registry) map the four answers in their own vocabulary
   and keep their messages and authority.
-- Windows: the attestation compares executable paths case-insensitively; record and surface
-  handle equality stay exact. The Windows console root presence probe uses the same observer,
-  maps exit and a different creation time to absence, and treats a same-birth image conflict as unverified.
+- Windows: the creation time names the incarnation, and the executable path, compared
+  case-insensitively, must agree with it; record and surface handle equality stay exact.
+  Attestation and the console root presence probe share the observer and the comparison
+  (`WindowsIncarnation`): another creation time is reuse (absence for the probe), and the
+  recorded creation time with another image is Unknown (unverified presence), never Gone.
   The observer opens with `PROCESS_QUERY_LIMITED_INFORMATION |
   SYNCHRONIZE`, so a process that grants only query access is Unknown, never absent. The
   image-path query of an exited process fails (os error 31, GitHub runner, 2026-10-15), so an

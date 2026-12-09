@@ -3231,8 +3231,9 @@ fn surviving_provider_process_retains_the_source_marker_until_it_is_verified_gon
 }
 
 // The reopen-local observation keeps a confirmed identity mismatch (a reused pid, which
-// proves the recorded process gone) apart from a process that cannot be inspected (which
-// proves nothing and retains the marker), and from a pid that is simply dead.
+// proves the recorded process gone) apart from a process that cannot be inspected or whose
+// image contradicts its recorded creation time (which proves nothing and retains the
+// marker), and from a pid that is simply dead.
 #[test]
 fn provider_process_observation_separates_reuse_absence_and_unknown() {
     let identity = terminal::WindowsProcessIdentity {
@@ -3273,11 +3274,11 @@ fn provider_process_observation_separates_reuse_absence_and_unknown() {
         ),
         (
             Ok(Some(terminal::WindowsProcessIdentity {
+                creation_time: 2,
                 executable_path: "C:/other.exe".into(),
-                ..identity.clone()
             })),
             ProviderProcessObservation::Gone(ProviderProcessGone::IdentityMismatch(
-                "Windows console process executable identity changed".into(),
+                "Windows console process id was reused".into(),
             )),
         ),
         (
@@ -3286,6 +3287,17 @@ fn provider_process_observation_separates_reuse_absence_and_unknown() {
         ),
     ] {
         assert_eq!(observe_provider_process_with(&record, |_| live), expected);
+    }
+    let conflicting = terminal::WindowsProcessIdentity {
+        executable_path: "C:/other.exe".into(),
+        ..identity.clone()
+    };
+    match observe_provider_process_with(&record, |_| Ok(Some(conflicting))) {
+        ProviderProcessObservation::Unknown(reason) => assert!(
+            reason.contains("has the recorded creation time and another image"),
+            "{reason}"
+        ),
+        other => panic!("an image conflict at the recorded creation time was judged: {other:?}"),
     }
     record.windows_process_identity = None;
     assert_eq!(
@@ -3299,9 +3311,10 @@ fn provider_process_observation_separates_reuse_absence_and_unknown() {
     );
 }
 
-// A recorded provider pid that is alive under a different creation time or executable is a
-// reused pid: the recorded process is gone and the marker is released. The same pid with
-// its recorded identity is the surviving provider and retains it.
+// A recorded provider pid that is alive under a different creation time is a reused pid:
+// the recorded process is gone and the marker is released. The same pid with its recorded
+// identity is the surviving provider, and another image at the recorded creation time cannot
+// be judged; both retain it.
 #[cfg(windows)]
 #[test]
 fn reused_provider_pid_with_a_different_identity_releases_the_marker() {
@@ -3365,6 +3378,33 @@ fn reused_provider_pid_with_a_different_identity_releases_the_marker() {
         )
     );
 
+    record(terminal::WindowsProcessIdentity {
+        executable_path: format!("{}.other", identity.executable_path),
+        ..identity.clone()
+    });
+    let cleanup = refused_launch_cleanup(
+        &new,
+        &test_launch_refusal(ReopenGate::ReopenVerificationFailed),
+    )
+    .unwrap();
+    let pending = format!(
+        "provider process {pid} of refused session {new_id} could not be verified: process {pid} cannot be judged: the live process has the recorded creation time and another image: "
+    );
+    assert!(
+        matches!(&cleanup, RefusedLaunchCleanup::Pending(reason) if reason.starts_with(&pending)),
+        "{cleanup:?}"
+    );
+    let refused = format!(
+        "{:#}",
+        inspect_reopen_source(&source, source_id).unwrap_err()
+    );
+    assert!(
+        refused.starts_with(&format!(
+            "{already}the refused launch may still hold the conversation: {pending}"
+        )),
+        "{refused}"
+    );
+
     for (label, reused, reason) in [
         (
             "creation time",
@@ -3375,12 +3415,12 @@ fn reused_provider_pid_with_a_different_identity_releases_the_marker() {
             "Windows console process id was reused",
         ),
         (
-            "executable path",
+            "creation time and executable path",
             terminal::WindowsProcessIdentity {
+                creation_time: identity.creation_time.wrapping_add(1),
                 executable_path: format!("{}.other", identity.executable_path),
-                ..identity.clone()
             },
-            "Windows console process executable identity changed",
+            "Windows console process id was reused",
         ),
     ] {
         record(reused);
@@ -3585,6 +3625,66 @@ fn inspection_error_with_dead_provider_pid_retains_reopen_marker() {
         ProviderProcessObservation::Unknown("inspection failed".into())
     );
     assert!(cleanup.to_string().contains("inspection failed"));
+    let error = release_reopen_marker_after_refusal_with(&source, &new, Ok(()), || Ok(cleanup))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("was not released"));
+    assert_eq!(snapshot_directory(&source), before);
+}
+
+// A provider process with its recorded creation time and another image is not proven gone:
+// the refused launch keeps the reopen marker on every OS.
+#[test]
+fn image_conflict_at_the_recorded_creation_time_retains_reopen_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let source_id = "session-reopensrcb2";
+    let source = write_closed_reopen_source(
+        root.path(),
+        source_id,
+        "claude",
+        Some(REOPEN_TEST_CONVERSATION),
+        true,
+    );
+    let new_id = "session-reopennewb2";
+    let new = write_reopen_launch_session(root.path(), new_id, Path::new("/opt/claude"));
+    Reservation::claim(&source, source_id, REOPEN_TEST_CONVERSATION)
+        .unwrap()
+        .finalize(new_id)
+        .unwrap();
+    let before = snapshot_directory(&source);
+    update_status(&new, SessionState::Failed, None, Some("refused".into())).unwrap();
+    let identity = terminal::WindowsProcessIdentity {
+        creation_time: 1,
+        executable_path: "C:\\claude.exe".into(),
+    };
+    let record = ProviderProcessRecord {
+        schema: 1,
+        managed_session_id: new_id.into(),
+        pid: std::process::id(),
+        windows_process_identity: Some(identity.clone()),
+        spawned_unix_ms: 1,
+    };
+    write_json_atomic(&new.join(PROVIDER_PROCESS_FILE), &record).unwrap();
+    let observe = |record: &ProviderProcessRecord| {
+        observe_provider_process_with(record, |_| {
+            Ok(Some(terminal::WindowsProcessIdentity {
+                executable_path: "C:\\other.exe".into(),
+                ..identity.clone()
+            }))
+        })
+    };
+    let cleanup = refused_launch_cleanup_with(
+        &new,
+        &test_launch_refusal(ReopenGate::ReopenVerificationFailed),
+        observe,
+    )
+    .unwrap();
+    assert!(!cleanup.releases_marker(), "{cleanup:?}");
+    assert!(
+        cleanup
+            .to_string()
+            .contains("has the recorded creation time and another image"),
+        "{cleanup}"
+    );
     let error = release_reopen_marker_after_refusal_with(&source, &new, Ok(()), || Ok(cleanup))
         .unwrap_err();
     assert!(format!("{error:#}").contains("was not released"));

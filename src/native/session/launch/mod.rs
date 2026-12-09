@@ -1715,6 +1715,22 @@ mod tests {
     fn launch_repair_requires_process_death_not_projected_bools() {
         use crate::native::process_identity::{Attested, Gone, ProcessObservation};
         use crate::native::session::owner::{ControlAttestation, OwnerAttestation};
+        use crate::native::terminal::{WindowsIncarnation, WindowsProcessIdentity};
+        // The Windows attestation of a recorded owner whose live process has this identity.
+        let windows = |creation_time, executable_path: &str| {
+            let identity = |creation_time, executable_path: &str| {
+                WindowsIncarnation(WindowsProcessIdentity {
+                    creation_time,
+                    executable_path: executable_path.into(),
+                })
+            };
+            crate::native::process_identity::classify(
+                42,
+                Some(&identity(1, r"C:\wrapper.exe")),
+                || panic!("recorded identity"),
+                || Ok(Some(identity(creation_time, executable_path))),
+            )
+        };
         let mut failures = Vec::new();
         for pid_alive in [false, true] {
             for (case, process, control, dead, unknown) in [
@@ -1759,6 +1775,20 @@ mod tests {
                     ControlAttestation::NotRecorded,
                     true,
                     false,
+                ),
+                (
+                    "windows another creation time",
+                    windows(2, r"C:\wrapper.exe"),
+                    ControlAttestation::NotRecorded,
+                    true,
+                    false,
+                ),
+                (
+                    "windows another image at the recorded creation time",
+                    windows(1, r"C:\another.exe"),
+                    ControlAttestation::NotRecorded,
+                    false,
+                    true,
                 ),
                 (
                     "legacy",

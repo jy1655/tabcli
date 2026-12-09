@@ -150,7 +150,7 @@ enum ProviderProcessGone {
     // Its pid is no longer alive.
     Exited,
     // Its pid is alive but belongs to a different process: the pid was reused after the
-    // recorded process exited (Windows creation time or executable path differ).
+    // recorded process exited (another Windows creation time).
     IdentityMismatch(String),
 }
 
@@ -201,30 +201,21 @@ fn observe_provider_process_with(
         .windows_process_identity
         .clone()
         .map(WindowsIncarnation);
-    // Keep the published Windows mismatch vocabulary while classify owns the decision.
-    let mut mismatch = "Windows console process executable identity changed";
     let observation = process_identity::classify(
         record.pid,
         recorded.as_ref(),
         || process_is_alive(record.pid),
-        || {
-            let live = observe(record.pid)?;
-            if let (Some(recorded), Some(live)) = (&recorded, &live)
-                && recorded.0.creation_time != live.creation_time
-            {
-                mismatch = "Windows console process id was reused";
-            }
-            Ok(live.map(WindowsIncarnation))
-        },
+        || Ok(observe(record.pid)?.map(WindowsIncarnation)),
     );
     match observation {
         ProcessObservation::Live(_) => ProviderProcessObservation::Alive,
         ProcessObservation::Gone(Gone::Exited) => {
             ProviderProcessObservation::Gone(ProviderProcessGone::Exited)
         }
-        ProcessObservation::Gone(Gone::Reused(_)) => {
-            ProviderProcessObservation::Gone(ProviderProcessGone::IdentityMismatch(mismatch.into()))
-        }
+        // Keep the published Windows mismatch vocabulary while classify owns the decision.
+        ProcessObservation::Gone(Gone::Reused(_)) => ProviderProcessObservation::Gone(
+            ProviderProcessGone::IdentityMismatch("Windows console process id was reused".into()),
+        ),
         ProcessObservation::Unknown(reason) => ProviderProcessObservation::Unknown(reason),
     }
 }
