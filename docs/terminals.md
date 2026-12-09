@@ -418,15 +418,12 @@ workspace trust, look at the managed surface and decide whether to trust that di
 not treat an empty screen as proof of trust, blindly press Enter, or resend input whose receipt is
 uncertain.
 
-On native Windows a session's wrapper enters a job before it starts the provider, and every
-process that a process in the job starts is in the job too. When the wrapper ends, after its
-provider has exited or in any other way, such as a close, a crash or ending it yourself, every
-process still in the job ends, including programs the provider left running. A program that a
-process in the job asks Windows to start outside it either fails to start or still runs in the
-job. A program that another process creates at the session's request, such as a terminal of a
-Herdr core, is not in the job. Closing the session's tab gives the provider the time Windows
-allows to finish its own close handling before the wrapper ends. A session whose wrapper is from
-an earlier release has no such job.
+On native Windows a session's wrapper enters a job before it starts the provider. A process
+created by a process in the job is in the job too; one created by a process outside the job is
+not. A request to start a program outside the job fails, or leaves the program in the job. When
+the wrapper ends, after its provider has exited or in any other way, such as a close or ending
+it yourself, every process still in the job ends, including programs the provider left running.
+A session whose wrapper is from an earlier release has no such job.
 
 Agy's terminal fallback needs provider-owned readiness and a receipt (#43, #48). See the
 [Agy paste requirements](agents/agy.md). Readiness requires startup and a quiet

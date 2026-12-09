@@ -265,6 +265,8 @@ fn provision_for_wrapper(
             Ok(())
         },
         |child| {
+            // The first point at which the provider exists; a test ends the wrapper here.
+            session::primitives::fault_point("the provider process exists")?;
             record_provider_process(directory, &manifest.id, child)?;
             match initial_prompt {
                 provider::InitialPromptDisposition::AcceptedAtSpawn => {
@@ -374,3 +376,6 @@ pub(in crate::native) fn restore_stdout() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+mod production_order_tests;

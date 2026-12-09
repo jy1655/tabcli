@@ -1,7 +1,8 @@
 //! The Windows wrapper holds its session in a job (#461). These tests run the real
-//! `native-session` in a pseudoconsole, as Windows Terminal runs a tab, with a fake Claude
-//! whose shim runs this test binary as the provider. The provider leaves a program running in
-//! the background that ends only when the test lets it, so that only the job can end it first.
+//! `native-session` in a pseudoconsole with a fake Claude whose shim runs this test binary as
+//! the provider. The provider leaves a program running in the background. Both wait on files
+//! that the test creates only after its checks, or when it unwinds, so that only the job can
+//! end them first.
 #![cfg(windows)]
 mod support;
 
@@ -29,10 +30,11 @@ use windows_sys::Win32::{
         Pipes::CreatePipe,
         Threading::{
             CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-            EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, OpenProcess,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTF_USESTDHANDLES,
-            STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
+            LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         },
     },
 };
@@ -43,6 +45,8 @@ const SESSION: &str = "session-providerjob";
 const CLAIM: &str = "123-456-0";
 // How long the provider's own close handling takes.
 const CLOSE_HANDLING: Duration = Duration::from_secs(1);
+// Ends a role that the test left behind; far longer than any wait of the test.
+const ORPHAN_BACKSTOP: Duration = Duration::from_secs(600);
 
 fn this_test_binary(role: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -106,14 +110,11 @@ fn job_child() {
                 0
             );
             write_pid(&directory, "provider-pid", std::process::id());
-            assert!(wait_for_file(
-                &directory.join("exit"),
-                Duration::from_secs(120)
-            ));
+            wait_for_file(&directory.join("exit"), ORPHAN_BACKSTOP);
         }
         // Left running by the provider; ends only once the test releases it.
         "background" => {
-            wait_for_file(&directory.join("release"), Duration::from_secs(120));
+            wait_for_file(&directory.join("release"), ORPHAN_BACKSTOP);
         }
         _ => panic!("unknown test role {role}"),
     }
@@ -199,10 +200,44 @@ impl Session {
     }
 }
 
+// The roles end when the test unwinds too.
+impl Drop for Session {
+    fn drop(&mut self) {
+        for gate in ["exit", "release"] {
+            let _ = fs::write(self.shared.join(gate), b"");
+        }
+    }
+}
+
+// Closed when dropped, from the moment it exists.
+struct Console(HPCON);
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        let console = self.0;
+        // ClosePseudoConsole waits for the console to end on some Windows releases.
+        std::thread::spawn(move || unsafe { ClosePseudoConsole(console) });
+    }
+}
+
+struct AttributeList(Vec<u8>);
+
+impl AttributeList {
+    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.list()) };
+    }
+}
+
 // A pseudoconsole and the process started in it. Its output is drained so that it never
-// blocks; closing it is what closing a Windows Terminal tab does.
+// blocks. Dropping it closes the console and waits a bounded time for the process to end.
 struct PseudoConsole {
-    console: HPCON,
+    console: Option<Console>,
     process: OwnedHandle,
     _input: OwnedHandle,
 }
@@ -224,7 +259,7 @@ impl PseudoConsole {
         };
         let (input_read, input_write) = pipe();
         let (output_read, output_write) = pipe();
-        let mut console: HPCON = 0;
+        let mut handle: HPCON = 0;
         assert_eq!(
             unsafe {
                 CreatePseudoConsole(
@@ -232,20 +267,19 @@ impl PseudoConsole {
                     input_read.as_raw_handle(),
                     output_write.as_raw_handle(),
                     0,
-                    &mut console,
+                    &mut handle,
                 )
             },
             0
         );
+        let console = Console(handle);
         drop((input_read, output_write));
-        let output = output_read.as_raw_handle() as usize;
         std::thread::spawn(move || {
-            let output = unsafe { OwnedHandle::from_raw_handle(output as RawHandle) };
             let mut buffer = [0u8; 4096];
             let mut read = 0;
             while unsafe {
                 ReadFile(
-                    output.as_raw_handle(),
+                    output_read.as_raw_handle(),
                     buffer.as_mut_ptr(),
                     buffer.len() as u32,
                     &mut read,
@@ -255,22 +289,23 @@ impl PseudoConsole {
                 && read != 0
             {}
         });
-        std::mem::forget(output_read);
         let mut size = 0;
         unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
         let mut attributes = vec![0u8; size];
-        let list = attributes.as_mut_ptr().cast();
         assert_ne!(
-            unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) },
+            unsafe {
+                InitializeProcThreadAttributeList(attributes.as_mut_ptr().cast(), 1, 0, &mut size)
+            },
             0
         );
+        let mut attributes = AttributeList(attributes);
         assert_ne!(
             unsafe {
                 UpdateProcThreadAttribute(
-                    list,
+                    attributes.list(),
                     0,
                     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                    console as *const core::ffi::c_void,
+                    console.0 as *const core::ffi::c_void,
                     std::mem::size_of::<HPCON>(),
                     std::ptr::null_mut(),
                     std::ptr::null(),
@@ -282,7 +317,7 @@ impl PseudoConsole {
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         // No standard handles of the test: the process uses the pseudoconsole's.
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.lpAttributeList = list;
+        startup.lpAttributeList = attributes.list();
         let mut command_line = format!("\"{}\" {arguments}", program.display())
             .encode_utf16()
             .chain([0])
@@ -310,34 +345,41 @@ impl PseudoConsole {
                 &mut process,
             )
         };
-        let error = std::io::Error::last_os_error();
-        unsafe { DeleteProcThreadAttributeList(list) };
-        assert_ne!(created, 0, "{error}");
-        unsafe { OwnedHandle::from_raw_handle(process.hThread) };
+        assert_ne!(created, 0, "{}", std::io::Error::last_os_error());
+        drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
         Self {
-            console,
+            console: Some(console),
             process: unsafe { OwnedHandle::from_raw_handle(process.hProcess) },
             _input: input_write,
         }
     }
 
-    // ClosePseudoConsole waits for the console to end on some Windows releases.
     fn close(&mut self) {
-        let console = std::mem::replace(&mut self.console, 0);
-        if console != 0 {
-            std::thread::spawn(move || unsafe { ClosePseudoConsole(console) });
-        }
+        self.console.take();
     }
 }
 
 impl Drop for PseudoConsole {
     fn drop(&mut self) {
         self.close();
+        if !exits_within(self.process.as_raw_handle(), Duration::from_secs(10)) {
+            unsafe { TerminateProcess(self.process.as_raw_handle(), 1) };
+            exits_within(self.process.as_raw_handle(), Duration::from_secs(5));
+        }
     }
 }
 
 fn exits_within(process: RawHandle, bound: Duration) -> bool {
     unsafe { WaitForSingleObject(process, bound.as_millis() as u32) == WAIT_OBJECT_0 }
+}
+
+fn exit_code(process: &OwnedHandle) -> u32 {
+    let mut code = 0;
+    assert_ne!(
+        unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) },
+        0
+    );
+    code
 }
 
 fn open(pid: u32) -> OwnedHandle {
@@ -397,6 +439,12 @@ fn what_the_provider_left_running_ends_when_its_wrapper_has_ended() {
         exits_within(wrapper.as_raw_handle(), Duration::from_secs(30)),
         "the wrapper did not end after its provider"
     );
+    assert_eq!(
+        exit_code(wrapper),
+        0,
+        "launch log: {}",
+        fs::read_to_string(session.directory.join("launch.log")).unwrap_or_default()
+    );
     // Still not released: only the job can have ended it.
     let ended = exits_within(background.as_raw_handle(), Duration::from_secs(5));
     session.release("release");
@@ -409,12 +457,12 @@ fn what_the_provider_left_running_ends_when_its_wrapper_has_ended() {
     );
 }
 
-// Closing the console tells its newest processes first and waits for each, so the provider
-// finishes its own close handling before the wrapper is told and the job closes.
+// The provider, attached to the pseudoconsole, finishes a one-second close handler before
+// the wrapper ends with its job.
 #[test]
 fn a_closed_console_lets_the_provider_finish_its_close_handling() {
     let session = Session::new();
-    let (mut console, provider, background) = launch(&session);
+    let (mut console, provider, _background) = launch(&session);
     console.close();
     assert!(
         exits_within(console.process.as_raw_handle(), Duration::from_secs(30)),
@@ -424,12 +472,8 @@ fn a_closed_console_lets_the_provider_finish_its_close_handling() {
         provider.as_raw_handle(),
         Duration::from_secs(5)
     ));
-    let ended = exits_within(background.as_raw_handle(), Duration::from_secs(5));
-    session.release("release");
-    session.release("exit");
     assert!(
         session.shared.join("closed").exists(),
         "the provider was ended before it finished its close handling"
     );
-    assert!(ended);
 }

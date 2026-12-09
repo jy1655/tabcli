@@ -33,25 +33,23 @@
   Ending the wrapper ends every process in its job (next item), a skipped provider included.
 - Windows has no foreground process group, so the wrapper enters a job of its own before it
   starts anything (`enter_provider_job`, `provider_process.rs`), and its provider is created
-  inside it. `std::process::Command` cannot create a process inside a job, and a provider put
-  in one after its creation stays outside if the wrapper ends in between. A process created by
-  a process in the job is in the job. The job allows no breakaway: a process whose own job it
-  is cannot start a program outside it, and one in a nested job that allows breakaway leaves
-  only that nested job. Keep breakaway refused: in a job that allows it, `bash -c` (Git for
-  Windows) left the `sleep` it started in no job (measured 2026-12-09, Windows 11 26200). No
-  record names the job; its only handle is the wrapper's. Windows closes it when the wrapper
-  ends in any way (its normal exit, a close's teardown, a crash, a person ending it), which
-  ends every process in the job (owner's decision, 2026-12-09). Ending what the provider left
-  running at a normal exit is Windows-only, by that decision; the macOS and Linux wrapper ends
-  nothing when it exits. A program another process creates at the session's request, such as
-  a terminal of a Herdr core, is not in the job. The job nests in a Herdr terminal's job and
-  below a tab host's root. A wrapper of an earlier release enters no job of its own.
-- Closing a session's pseudoconsole, as closing its Windows Terminal tab does, tells the
-  console's newest process first and waits for each to end before telling the next. The
-  provider and the processes it started attached after the wrapper, so they finish their own
-  close handling before the wrapper is told and its job closes (measured 2026-12-09, Windows 11
-  26200; closing a console window was not measured). Keep the wrapper from ending before its
-  provider on a console close.
+  inside it. `std::process::Command` cannot create a process inside a job. Do not create the
+  provider first and put it in a job afterwards: a wrapper that ends in between leaves it
+  outside (measured 2026-12-09, Windows 11 26200). Membership follows the creating process: a
+  process created by a process in the job is in the job, and one created by a process outside
+  it is not. The job allows no breakaway, and a breakaway request stops at the first job up
+  the chain that refuses breakaway, at the latest this one, so the program stays in the job.
+  Keep breakaway refused: in a job that allows it, `bash -c` (Git for Windows) left the `sleep`
+  it started in no job (measured 2026-12-09, Windows 11 26200). No record names the job; its
+  only handle is the wrapper's, and Windows closes it when the wrapper's process ends, however
+  it ends, which ends every process in the job (owner's decision, 2026-12-09). Ending what the
+  provider left running at a normal exit is Windows-only, by that decision; the macOS and Linux
+  wrapper ends nothing when it exits. The job nests in a Herdr terminal's job and below a tab
+  host's root, whether the host has released the root's job or still holds it. A wrapper of an
+  earlier release enters no job of its own.
+- On a closed pseudoconsole, the provider attached to it finished a one-second close handler
+  before the wrapper ended (`a_closed_console_lets_the_provider_finish_its_close_handling`).
+  Keep the wrapper from ending before its provider on a console close.
 
 - A managed console on native Windows is a tab of Windows Terminal, and a console window
   of its own only when no tab can be had: `wt.exe` is not on an absolute `PATH` entry, the
