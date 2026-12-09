@@ -276,6 +276,50 @@ fn a_failed_host_ends_the_wait_with_the_failure_it_records() {
     assert!(turn::current_claim_token(&store).unwrap().is_none());
 }
 
+#[test]
+fn receipt_expiry_takes_precedence_over_capture_failure_on_the_first_poll() {
+    let (wall, _dir, store, token) =
+        test_support::fixed_pending_launch("session-", &std::env::temp_dir(), START_TIMEOUT);
+    let identity = host::HostIdentity {
+        pid: 123,
+        start_seconds: 456,
+        start_microseconds: 789,
+    };
+    host::initialize(&store, &token, terminal::TerminalKind::Iterm2).unwrap();
+    host::admit(&store, &token, identity).unwrap();
+    host::advance(
+        &store,
+        &token,
+        identity,
+        host::Stage::EnvironmentPreparing,
+        host::Progress::default(),
+    )
+    .unwrap();
+    wall.advance(START_TIMEOUT.as_millis());
+    host::fail(
+        &store,
+        &token,
+        Some(identity),
+        host::Failure {
+            reason: host::FailureReason::CaptureTimeout,
+            exit_code: None,
+            signal: None,
+        },
+        10,
+        Some(10_000),
+        Some(10_000),
+    )
+    .unwrap();
+    let run = run(&store, 20_000, unprobed);
+    let expected = "terminal launch host failed (binding_timeout); last recorded launch stage: environment_preparing";
+    assert_eq!(run.result.unwrap_err().to_string(), expected);
+    assert!(run.sleeps.is_empty());
+    let status = store.status().unwrap();
+    assert_eq!(status.state, SessionState::Failed);
+    assert_eq!(status.error.as_deref(), Some(expected));
+    assert!(turn::current_claim_token(&store).unwrap().is_none());
+}
+
 // Full 100 ms polls, then the remainder; no probe is due before one second.
 #[test]
 fn the_deadline_fails_the_launch_after_its_last_partial_poll() {
