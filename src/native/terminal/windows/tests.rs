@@ -323,6 +323,7 @@ fn missing_console_process_converges_to_the_standard_missing_result() {
 
 thread_local! {
     static REFUSE_IDENTITY_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENDING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -335,9 +336,11 @@ fn trigger_ending() {
 }
 
 // Asked by every image-path query: whether it is refused with access denied on this thread.
+// Each refusal is counted.
 pub(super) fn identity_reads_refused() -> bool {
     let refused = REFUSE_IDENTITY_READS.with(std::cell::Cell::get);
     if refused {
+        REFUSED_READS.with(|count| count.set(count.get() + 1));
         trigger_ending();
     }
     refused
@@ -349,15 +352,21 @@ pub(super) fn before_console_exit_wait() {
 }
 
 // While it is held, every image-path query of this thread is refused with access denied, as
-// Windows refuses one of a process that is ending, and `then` runs once, from inside the exit
-// wait (see `trigger_ending`).
+// Windows refuses one of a process that is ending, and counted, and `then` runs once, from
+// inside the exit wait (see `trigger_ending`).
 struct IdentityReadsRefused;
 
 impl IdentityReadsRefused {
     fn new(then: impl FnOnce() + 'static) -> Self {
         REFUSE_IDENTITY_READS.with(|refused| refused.set(true));
+        REFUSED_READS.with(|count| count.set(0));
         ENDING.with(|slot| *slot.borrow_mut() = Some(Box::new(then)));
         Self
+    }
+
+    // The image-path queries refused since it was taken.
+    fn refused_reads(&self) -> usize {
+        REFUSED_READS.with(std::cell::Cell::get)
     }
 }
 
@@ -381,19 +390,20 @@ fn wait_for_exit_of(
 // path, seen on the Windows CI runner, #497). The close's exit wait reads no identity: it waits
 // on the handle the close holds. The child still runs when the wait is entered and is ended from
 // inside it, at the first refused image-path query or at the start of the blocking wait,
-// whichever comes first; the wait must then succeed.
+// whichever comes first; the wait must then succeed without having queried an image path.
 #[test]
 fn the_exit_wait_reads_no_identity_of_the_process_it_waits_for() {
     let (mut exiting, _pin) = private_console_process();
     let pid = exiting.id();
     let identity = query_process_identity(pid).unwrap();
     let held = listed(pid).handle;
-    let _refused = IdentityReadsRefused::new(move || end_now(pid));
+    let refused = IdentityReadsRefused::new(move || end_now(pid));
     assert!(
         exiting.try_wait().unwrap().is_none(),
         "the child ended before the wait"
     );
     wait_for_exit_of(pid, &identity, &held).unwrap();
+    assert_eq!(refused.refused_reads(), 0, "the wait read an identity");
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
 }
 
