@@ -3672,9 +3672,10 @@ fn image_conflict_at_the_recorded_creation_time_retains_reopen_marker() {
             }))
         })
     };
-    let cleanup = refused_launch_cleanup_with(
+    let cleanup = refused_launch_cleanup_with::<()>(
         &new,
         &test_launch_refusal(ReopenGate::ReopenVerificationFailed),
+        || panic!("specific refusal did not need a lifecycle lock"),
         observe,
     )
     .unwrap();
