@@ -1,11 +1,15 @@
 use crate::native::{
     consent::{self, Evidence, Trust},
+    session::{RecordStore, record},
     terminal,
 };
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
+    io::Read,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 // Claude's home has two defaults. Without `CLAUDE_CONFIG_DIR` the trust store is
@@ -33,18 +37,9 @@ pub(super) fn workspace_trust(
     env: &consent::Environment,
     store: Option<&Path>,
 ) -> Result<Trust> {
-    workspace_trust_with(workspace, env, store, &mut ProcessGitScope)
-}
-
-fn workspace_trust_with(
-    workspace: &Path,
-    env: &consent::Environment,
-    store: Option<&Path>,
-    git: &mut impl GitScope,
-) -> Result<Trust> {
     let trust = store_trust(workspace, env, store)?;
     if matches!(trust, Trust::Trusted(_)) {
-        require_exact_scope_with(workspace, git)?;
+        require_exact_claude_trust_scope(workspace)?;
     }
     Ok(trust)
 }
@@ -98,6 +93,70 @@ pub(super) fn store_trust(
     }
 }
 
+pub(super) fn repository_is_trusted(workspace: &Path, env: &consent::Environment) -> bool {
+    // Claude Code 2.1.340 on Linux showed the dialog despite a trust entry for a literal-backslash main path.
+    let mut listed = |path: &Path| {
+        !(cfg!(unix) && path.as_os_str().as_encoded_bytes().contains(&b'\\'))
+            && matches!(store_trust(path, env, None), Ok(Trust::Trusted(_)))
+    };
+    let Ok(Some(repository)) = consent::main_worktree(workspace, &mut listed) else {
+        return false;
+    };
+    listed(&repository)
+}
+
+const DIALOG_SCOPE_FILE: &str = "claude-dialog-scope.json";
+const DIALOG_SCOPE_LIMIT: u64 = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkspaceScope {
+    GitDirectory,
+    GitFile,
+    ParentRepository,
+    NoRepository,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DialogScope {
+    schema: u32,
+    workspace: PathBuf,
+    scope: Option<WorkspaceScope>,
+}
+
+// The wrapper holds the lifecycle lock through this first write and the provider spawn.
+pub(in crate::native) fn record_dialog_scope(directory: &Path, workspace: &Path) -> Result<()> {
+    let path = directory.join(DIALOG_SCOPE_FILE);
+    match path.symlink_metadata() {
+        Ok(_) => bail!("Claude's launch dialog scope was already recorded"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    RecordStore::at(&path).write_json(&DialogScope {
+        schema: 1,
+        workspace: workspace.to_owned(),
+        scope: workspace_scope(workspace).ok(),
+    })
+}
+
+fn read_dialog_scope(directory: &Path) -> Option<DialogScope> {
+    let path = directory.join(DIALOG_SCOPE_FILE);
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || consent::is_link(&metadata) || metadata.len() > DIALOG_SCOPE_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    consent::open_regular_no_follow(&path)
+        .ok()?
+        .take(DIALOG_SCOPE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > DIALOG_SCOPE_LIMIT {
+        return None;
+    }
+    record::decode(&bytes).ok()
+}
+
 // Claude's launch-dialog policy: Claude answers its exact startup workspace dialog.
 pub(super) struct ClaudeLaunchDialog;
 
@@ -106,21 +165,45 @@ impl consent::LaunchDialogAnswerer for ClaudeLaunchDialog {
         &'a self,
         launch: consent::LaunchFacts<'a>,
     ) -> Box<dyn consent::LaunchDialogPolicy + 'a> {
-        Box::new(ClaudeDialogPolicy { launch })
+        let scope = read_dialog_scope(launch.directory)
+            .filter(|record| record.schema == 1 && record.workspace == launch.workspace)
+            .and_then(|record| record.scope)
+            .filter(|scope| {
+                matches!(
+                    scope,
+                    WorkspaceScope::GitDirectory | WorkspaceScope::NoRepository
+                )
+            });
+        Box::new(ClaudeDialogPolicy {
+            launch,
+            scope: Cell::new(scope),
+        })
     }
 }
 
 struct ClaudeDialogPolicy<'a> {
     launch: consent::LaunchFacts<'a>,
+    scope: Cell<Option<WorkspaceScope>>,
 }
 
 impl consent::LaunchDialogPolicy for ClaudeDialogPolicy<'_> {
     fn dialog_key(&self, screen: &str) -> Option<terminal::DialogKey> {
+        let recorded = self.scope.get()?;
+        // Claude can cache a scope before drawing the screen. Current filesystem facts
+        // may withdraw eligibility during this wait, including at the final key check.
+        if workspace_scope(self.launch.workspace).ok() != Some(recorded) {
+            self.scope.set(None);
+            return None;
+        }
         dialog_key(
             screen,
             self.launch.workspace,
             self.launch.bypass == consent::Bypass::On,
         )
+    }
+
+    fn repository_is_trusted(&self, env: &consent::Environment) -> bool {
+        repository_is_trusted(self.launch.workspace, env)
     }
 
     // Claude Code 2.1.302 still shows workspace trust under bypass on native Windows (#28),
@@ -174,7 +257,6 @@ pub(super) fn dialog_key(
     workspace: &Path,
     bypass: bool,
 ) -> Option<terminal::DialogKey> {
-    require_exact_claude_trust_scope(workspace).ok()?;
     let lines: Vec<_> = screen
         .lines()
         .map(str::trim)
@@ -254,71 +336,36 @@ fn permission(text: &str) -> bool {
         && (rule.is_empty() || (rule.len() > 2 && rule.ends_with(')')))
 }
 
-pub(super) fn git_workspace_command(workspace: &Path) -> Result<std::process::Command> {
-    let mut command = crate::native::process_env::helper_command("git");
-    command
-        .arg("-C")
-        .arg(consent::native_key(workspace)?)
-        .args(["rev-parse", "--show-toplevel"]);
-    Ok(command)
-}
-
 pub(in crate::native) fn require_exact_claude_trust_scope(workspace: &Path) -> Result<()> {
-    require_exact_scope_with(workspace, &mut ProcessGitScope)
-}
-
-trait GitScope {
-    fn output(&mut self, workspace: &Path) -> Result<std::process::Output>;
-}
-
-struct ProcessGitScope;
-impl GitScope for ProcessGitScope {
-    fn output(&mut self, workspace: &Path) -> Result<std::process::Output> {
-        let mut command = git_workspace_command(workspace)?;
-        crate::native::process_env::command_output_until(
-            &mut command,
-            Instant::now() + Duration::from_secs(2),
-            "Claude workspace trust scope",
-        )
-    }
-}
-
-fn require_exact_scope_with(workspace: &Path, git: &mut impl GitScope) -> Result<()> {
-    const UNVERIFIED_SCOPE: &str =
-        "cannot verify Claude's Git workspace trust scope; use its own trust dialog";
-    // Claude saves Git-subdirectory approval at the root; exact child consent cannot authorize it.
-    // A regular .git file marks the top level here. With a .git directory, an ancestor
-    // marker still requires Git to identify the root.
-    match std::fs::symlink_metadata(workspace.join(".git")) {
-        Ok(entry) if consent::is_link(&entry) => bail!(UNVERIFIED_SCOPE),
-        Ok(entry) if entry.is_file() => return Ok(()),
-        Ok(entry) if entry.is_dir() => {}
-        Ok(_) => bail!(UNVERIFIED_SCOPE),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let mut has_git_ancestor = false;
-    for parent in workspace.ancestors().skip(1) {
-        if parent.join(".git").try_exists()? {
-            has_git_ancestor = true;
-            break;
-        }
-    }
-    if !has_git_ancestor {
-        return Ok(());
-    }
-    let output = git.output(workspace)?;
-    if !output.status.success() {
-        bail!(UNVERIFIED_SCOPE);
-    }
-    let root = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim_end_matches(['\r', '\n']))
-        .canonicalize()?;
-    if root != workspace {
+    if workspace_scope(workspace)? == WorkspaceScope::ParentRepository {
         bail!(
             "Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog"
         );
     }
     Ok(())
+}
+
+fn workspace_scope(workspace: &Path) -> Result<WorkspaceScope> {
+    const UNVERIFIED_SCOPE: &str =
+        "cannot verify Claude's Git workspace trust scope; use its own trust dialog";
+    // The nearest .git entry determines scope without loading repository configuration.
+    // A local gitfile still supplies exact store evidence and never authorizes a dialog key.
+    match std::fs::symlink_metadata(workspace.join(".git")) {
+        Ok(entry) if consent::is_link(&entry) => bail!(UNVERIFIED_SCOPE),
+        Ok(entry) if entry.is_file() => return Ok(WorkspaceScope::GitFile),
+        Ok(entry) if entry.is_dir() => return Ok(WorkspaceScope::GitDirectory),
+        Ok(_) => bail!(UNVERIFIED_SCOPE),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for parent in workspace.ancestors().skip(1) {
+        match std::fs::symlink_metadata(parent.join(".git")) {
+            Ok(_) => return Ok(WorkspaceScope::ParentRepository),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(WorkspaceScope::NoRepository)
 }
 
 #[cfg(test)]

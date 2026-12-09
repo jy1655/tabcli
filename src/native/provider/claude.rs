@@ -1,6 +1,7 @@
 use super::{
-    InitialPromptDisposition, LaunchContext, LaunchPlan, NativeProviderAdapter, NoWatcher,
-    ReopenSupport, ResumeContext, ResumePlan, ResumedSessionContext,
+    ActiveWatcher, CompletionWatcher, InitialPromptDisposition, LaunchContext, LaunchPlan,
+    NativeProviderAdapter, NoWatcher, ReopenSupport, ResumeContext, ResumePlan,
+    ResumedSessionContext,
 };
 #[cfg(test)]
 use crate::native::delivery::Readiness;
@@ -17,7 +18,10 @@ use anyhow::{Context, Result, bail};
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Instant;
-use std::{ffi::OsString, path::Path};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 mod completion;
 // Tests outside the completion module write its records without spelling them.
@@ -26,6 +30,8 @@ pub(in crate::native) use completion::CompletionRecordFixture;
 mod messenger;
 mod registry;
 mod trust;
+#[cfg(test)]
+pub(in crate::native) use trust::record_dialog_scope;
 pub(in crate::native) use trust::require_exact_claude_trust_scope;
 mod turn;
 
@@ -410,6 +416,18 @@ fn policy_arguments(
     Ok(arguments)
 }
 
+#[derive(Debug)]
+struct ClaudeLaunchWatcher {
+    workspace: PathBuf,
+}
+
+impl CompletionWatcher for ClaudeLaunchWatcher {
+    fn start(self: Box<Self>, directory: &Path) -> Result<Box<dyn ActiveWatcher>> {
+        trust::record_dialog_scope(directory, &self.workspace)?;
+        Ok(Box::new(NoWatcher))
+    }
+}
+
 // Initial input must wait for the completion module's actual readiness, so argv carries no prompt.
 fn prepare_launch_for_platform(context: LaunchContext<'_>, windows: bool) -> Result<LaunchPlan> {
     let completion_arguments = completion::prepare(context.directory, windows)?;
@@ -427,7 +445,9 @@ fn prepare_launch_for_platform(context: LaunchContext<'_>, windows: bool) -> Res
         trust_grant: None,
         arguments,
         initial_prompt: InitialPromptDisposition::of(&ClaudeMessage),
-        watcher: Box::new(NoWatcher),
+        watcher: Box::new(ClaudeLaunchWatcher {
+            workspace: context.workspace.to_owned(),
+        }),
         environment_removals: launch_environment_removals(),
     })
 }
@@ -454,7 +474,9 @@ fn prepare_resume_for_platform(context: ResumeContext<'_>, windows: bool) -> Res
     Ok(ResumePlan {
         arguments,
         initial_prompt: InitialPromptDisposition::of(&ClaudeMessage),
-        watcher: Box::new(NoWatcher),
+        watcher: Box::new(ClaudeLaunchWatcher {
+            workspace: context.workspace.to_owned(),
+        }),
         environment_removals: launch_environment_removals(),
     })
 }

@@ -171,6 +171,7 @@ fn provision_for_wrapper(
                 } = provider::reopen(provider)?.prepare(provider::ResumeContext {
                     bridge_executable: &executable,
                     directory,
+                    workspace: &manifest.workspace,
                     provider_session_id: &resumed_from.provider_session_id,
                     yolo: manifest.yolo,
                     model: manifest.model.as_deref(),

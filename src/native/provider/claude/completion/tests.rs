@@ -1083,6 +1083,20 @@ fn the_readiness_timeout_names_the_trust_dialog_only_when_claudes_store_has_no_t
     )
     .unwrap();
     assert!(readiness_timeout_with(&directory, &env).ends_with(base));
+
+    let worktree = crate::native::consent::registered(&home_path);
+    let mut manifest = Reader::open_unchecked(&directory).manifest().unwrap();
+    manifest.workspace = worktree.worktree;
+    write_json_atomic(&directory.join("manifest.json"), &manifest).unwrap();
+    let key = crate::native::consent::native_key(&worktree.repository).unwrap();
+    write_json_atomic(
+        &home_path.join(".claude.json"),
+        &json!({"projects": {key: {"hasTrustDialogAccepted": true}}}),
+    )
+    .unwrap();
+    assert!(readiness_timeout_with(&directory, &env).ends_with(base));
+    std::fs::remove_file(manifest.workspace.join(".git")).unwrap();
+    assert!(readiness_timeout_with(&directory, &env).contains("may be waiting at Claude"));
 }
 
 #[path = "continuation_tests.rs"]

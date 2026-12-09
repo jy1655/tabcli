@@ -46,9 +46,8 @@ its decision, TAB does not silently choose another provider as the source.
 
 TAB reads Claude's trust store first and checks Git scope only for an accepted workspace entry.
 Applying another provider's consent to Claude also requires an exact scope.
-A regular `.git` file in the launch folder establishes that folder as its own top level without
-running Git. With a `.git` directory in the launch folder, TAB asks Git for the top level only
-when an ancestor contains a `.git` entry.
+TAB uses the nearest `.git` entry in the filesystem to decide exact scope without starting Git.
+See the [Claude boundary](agents/claude.md) for which launch dialogs qualify for a guarded key.
 
 On Windows, TAB compares Codex project keys ignoring ASCII letter case and refuses ambiguous matches.
 TAB compares the folder's path (`C:\…` or `\\server\share\…`) and, where Codex keeps it, its

@@ -1,5 +1,6 @@
 //! Non-TTY login/interactive exports. No shell output is retained. The supervisor is
 //! outside the capture group and owns its cleanup even when the calling host dies.
+use crate::native::clock::{Clock, SystemClock};
 use crate::native::session::launch::host::FailureReason;
 use std::collections::HashSet;
 use std::ffi::{CString, OsString};
@@ -21,10 +22,16 @@ const GROUP_CLEANUP_NS: u64 = (CLEANUP.as_nanos() - CLEANUP.as_nanos() / 10) as 
 const TERMINATE_GRACE_NS: u64 = (CLEANUP.as_nanos() / 5) as u64;
 const _: () = assert!(TERMINATE_GRACE_NS < GROUP_CLEANUP_NS);
 
+struct CollectPipes {
+    env_read: OwnedFd,
+    life_write: OwnedFd,
+    report_read: OwnedFd,
+}
+
 /// The supervisor's report: four native-endian `i32` words written once, after cleanup. Word 0
 /// is the outcome below; word 1 the shell's exit status or signal; word 2 the stopped background
 /// members; word 3 the outcome before cleanup, which says what word 1 holds. The supervisor
-/// writes these codes and `capture` decodes them.
+/// writes these codes and `collect` decodes them.
 mod report_code {
     /// The shell exited with status zero.
     pub(super) const EXITED_ZERO: i32 = 0;
@@ -100,17 +107,52 @@ pub(in crate::native) fn capture(
     base: impl IntoIterator<Item = (OsString, OsString)>,
     deadline: Instant,
 ) -> Result<Captured, CaptureFailure> {
-    let start = Instant::now();
+    let mut clock = SystemClock;
+    let start = clock.now();
     let budget = capture_budget(start, deadline);
-    let failure = |reason, exit_code, signal| CaptureFailure {
+    capture_with(
+        base,
+        start,
+        budget,
+        GROUP_CLEANUP_NS,
+        &mut clock,
+        |supervisor, final_deadline, clock| {
+            // A report can become readable just before _exit. Reap within the same cleanup
+            // bound so repeated captures do not accumulate supervisor zombies.
+            loop {
+                let reaped =
+                    unsafe { libc::waitpid(supervisor, std::ptr::null_mut(), libc::WNOHANG) };
+                if reaped != 0 || clock.now() >= final_deadline {
+                    break;
+                }
+                clock.sleep(Duration::from_millis(1));
+            }
+        },
+    )
+}
+
+fn capture_with(
+    base: impl IntoIterator<Item = (OsString, OsString)>,
+    start: Instant,
+    budget: Duration,
+    group_cleanup_ns: u64,
+    clock: &mut dyn Clock,
+    reap: impl FnOnce(libc::pid_t, Instant, &mut dyn Clock),
+) -> Result<Captured, CaptureFailure> {
+    let failure = |clock: &mut dyn Clock, reason, exit_code, signal| CaptureFailure {
         reason,
         exit_code,
         signal,
-        elapsed: start.elapsed(),
+        elapsed: clock.now().saturating_duration_since(start),
         budget,
     };
     if budget.is_zero() {
-        return Err(failure(FailureReason::LaunchBudgetExhausted, None, None));
+        return Err(failure(
+            clock,
+            FailureReason::LaunchBudgetExhausted,
+            None,
+            None,
+        ));
     }
     let capture_deadline = start + budget;
     let removals: HashSet<_> = crate::native::process_env::non_provider_removals().collect();
@@ -123,7 +165,8 @@ pub(in crate::native) fn capture(
         entry.push(b'=');
         entry.extend_from_slice(value.as_bytes());
         environment.push(
-            CString::new(entry).map_err(|_| failure(FailureReason::CaptureInvalid, None, None))?,
+            CString::new(entry)
+                .map_err(|_| failure(clock, FailureReason::CaptureInvalid, None, None))?,
         );
     }
     let mut envp: Vec<_> = environment.iter().map(|s| s.as_ptr()).collect();
@@ -144,7 +187,8 @@ pub(in crate::native) fn capture(
         }
         Ok(pipes)
     };
-    let pipes = setup().map_err(|_| failure(FailureReason::CaptureSpawnFailed, None, None))?;
+    let pipes =
+        setup().map_err(|_| failure(clock, FailureReason::CaptureSpawnFailed, None, None))?;
     let raw = pipes
         .each_ref()
         .map(|p| p.each_ref().map(AsRawFd::as_raw_fd));
@@ -152,19 +196,38 @@ pub(in crate::native) fn capture(
     let mut pids = vec![0i32; 65536];
     let until = monotonic_ns().saturating_add(
         capture_deadline
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(clock.now())
             .as_nanos() as u64,
     );
-    if Instant::now() >= capture_deadline {
-        return Err(failure(FailureReason::LaunchBudgetExhausted, None, None));
+    if clock.now() >= capture_deadline {
+        return Err(failure(
+            clock,
+            FailureReason::LaunchBudgetExhausted,
+            None,
+            None,
+        ));
     }
     // SAFETY: child code never returns into Rust runtime, allocates, locks or unwinds.
     let supervisor = unsafe { libc::fork() };
     if supervisor < 0 {
-        return Err(failure(FailureReason::CaptureSpawnFailed, None, None));
+        return Err(failure(
+            clock,
+            FailureReason::CaptureSpawnFailed,
+            None,
+            None,
+        ));
     }
     if supervisor == 0 {
-        unsafe { supervise(raw, argv.as_ptr(), envp.as_ptr(), until, &mut pids) }
+        unsafe {
+            supervise(
+                raw,
+                argv.as_ptr(),
+                envp.as_ptr(),
+                until,
+                group_cleanup_ns,
+                &mut pids,
+            )
+        }
     }
     let [
         [env_read, env_write],
@@ -185,12 +248,46 @@ pub(in crate::native) fn capture(
         exec_read,
         exec_write,
     ));
+    let final_deadline = capture_deadline + CLEANUP;
+    collect(
+        CollectPipes {
+            env_read,
+            life_write,
+            report_read,
+        },
+        start,
+        budget,
+        final_deadline,
+        clock,
+        |clock| reap(supervisor, final_deadline, clock),
+    )
+}
+
+fn collect(
+    pipes: CollectPipes,
+    start: Instant,
+    budget: Duration,
+    final_deadline: Instant,
+    clock: &mut dyn Clock,
+    reap: impl FnOnce(&mut dyn Clock),
+) -> Result<Captured, CaptureFailure> {
+    let CollectPipes {
+        env_read,
+        life_write,
+        report_read,
+    } = pipes;
+    let failure = |clock: &mut dyn Clock, reason, exit_code, signal| CaptureFailure {
+        reason,
+        exit_code,
+        signal,
+        elapsed: clock.now().saturating_duration_since(start),
+        budget,
+    };
     let mut lifetime = Some(life_write);
     let mut bytes = Vec::new();
     let mut report = [0u8; 16];
     let mut report_len = 0;
     let mut early_failure = None;
-    let final_deadline = capture_deadline + CLEANUP;
     loop {
         let mut chunk = [0u8; 16384];
         // A per-iteration bound prevents an endless writer from starving the clock.
@@ -220,10 +317,10 @@ pub(in crate::native) fn capture(
         if report_len == report.len() {
             break;
         }
-        if Instant::now() >= final_deadline {
+        if clock.now() >= final_deadline {
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        clock.sleep(Duration::from_millis(2));
     }
     // Supervisor completion precedes this final readable-only drain. A daemon holding
     // fd 3 cannot hold us open; no read waits for EOF and no thread is joined.
@@ -240,17 +337,9 @@ pub(in crate::native) fn capture(
         bytes.extend_from_slice(&chunk[..n as usize]);
     }
     drop(lifetime);
-    // A report can become readable just before _exit. Reap within the same cleanup
-    // bound so repeated captures do not accumulate supervisor zombies.
-    loop {
-        let reaped = unsafe { libc::waitpid(supervisor, std::ptr::null_mut(), libc::WNOHANG) };
-        if reaped != 0 || Instant::now() >= final_deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    reap(clock);
     if report_len != report.len() {
-        return Err(failure(FailureReason::CleanupFailed, None, None));
+        return Err(failure(clock, FailureReason::CleanupFailed, None, None));
     }
     let words: [i32; 4] = std::array::from_fn(|i| i32::from_ne_bytes(report.as_chunks::<4>().0[i]));
     let reason = match words[0] {
@@ -270,12 +359,12 @@ pub(in crate::native) fn capture(
         early_failure.or(reason)
     };
     if let Some(reason) = reason {
-        return Err(failure(reason, exit_code, signal));
+        return Err(failure(clock, reason, exit_code, signal));
     }
-    let variables = decode(&bytes).map_err(|r| failure(r, None, None))?;
+    let variables = decode(&bytes).map_err(|r| failure(clock, r, None, None))?;
     Ok(Captured {
         variables,
-        elapsed: start.elapsed(),
+        elapsed: clock.now().saturating_duration_since(start),
         background_children_stopped: words[2] as u32,
         budget,
     })
@@ -299,6 +388,7 @@ unsafe fn supervise(
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
     until: u64,
+    group_cleanup_ns: u64,
     pids: &mut [i32],
 ) -> ! {
     unsafe {
@@ -386,7 +476,7 @@ unsafe fn supervise(
             report[3] = report[0];
             // Keep the shell unreaped until the last signal: its PID cannot be reused
             // for an unrelated group while cleanup retains negative-PID authority.
-            let cleanup_end = monotonic_ns() + GROUP_CLEANUP_NS;
+            let cleanup_end = monotonic_ns() + group_cleanup_ns;
             let count = group_members(child, pids);
             if count < 0 {
                 report[0] = report_code::CLEANUP_FAILED;
@@ -494,15 +584,88 @@ mod tests {
         ];
         (dir, base)
     }
-    // A capture that ends by itself (an exit, a signal, too much output, or success), with
-    // the whole budget a launch has. Its time is not what these cases test: with the 1.5 s
-    // budget of a 4 s deadline, the 4 MiB output flood ran out of time under background QoS
-    // (`taskpolicy -b`, the throttling of a loaded machine), where it took 2.9-4.7 s; idle it
-    // takes about 0.3 s and every other case about 0.15 s.
+    // Keep the host's clock pinned for classification. On watchdog expiry collect
+    // closes the lifetime pipe before reaping, then the fixture reports failure.
     fn run(script: &[u8]) -> Result<Captured, CaptureFailure> {
-        use crate::native::terminal::shell_environment_budget::{HANDOFF_RESERVE, LIMIT};
+        const WATCHDOG: Duration = Duration::from_secs(60);
+
+        struct WatchdogClock {
+            start: Instant,
+            final_deadline: Instant,
+            deadline_ns: u64,
+        }
+
+        impl WatchdogClock {
+            fn expired(&self) -> bool {
+                monotonic_ns() >= self.deadline_ns
+            }
+        }
+
+        impl Clock for WatchdogClock {
+            fn now(&mut self) -> Instant {
+                if self.expired() {
+                    self.final_deadline
+                } else {
+                    self.start
+                }
+            }
+
+            fn sleep(&mut self, duration: Duration) {
+                std::thread::sleep(duration);
+            }
+        }
+
         let (_dir, base) = fixture(script);
-        capture(base, Instant::now() + LIMIT + HANDOFF_RESERVE + CLEANUP)
+        let watchdog_ns = WATCHDOG.as_nanos() as u64;
+        // Use the supervisor's time source so a clock difference cannot let its
+        // real deadline determine the classification before the watchdog fires.
+        let start = Instant::now();
+        let budget = WATCHDOG;
+        let final_deadline = start + budget + CLEANUP;
+        let mut clock = WatchdogClock {
+            deadline_ns: monotonic_ns() + watchdog_ns,
+            start,
+            final_deadline,
+        };
+        let result = capture_with(
+            base,
+            start,
+            budget,
+            watchdog_ns,
+            &mut clock,
+            |supervisor, _, _| {
+                // The supervisor can start a full group cleanup when it sees lifetime EOF.
+                reap_fixture(supervisor, WATCHDOG + Duration::from_secs(2));
+            },
+        );
+        assert!(
+            !clock.expired(),
+            "shell environment classification fixture exceeded its {WATCHDOG:?} watchdog"
+        );
+        result
+    }
+
+    fn reap_fixture(supervisor: libc::pid_t, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        loop {
+            let reaped = unsafe { libc::waitpid(supervisor, std::ptr::null_mut(), libc::WNOHANG) };
+            if reaped == supervisor {
+                return;
+            }
+            if reaped < 0 {
+                let error = io::Error::last_os_error();
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted,
+                    "could not reap fixture supervisor {supervisor}: {error}"
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture supervisor {supervisor} did not exit within {budget:?} after lifetime EOF"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     #[test]
     fn key_read_has_no_terminal_and_export_bytes_survive_exec() {
@@ -660,6 +823,137 @@ mod tests {
             Duration::from_nanos(TERMINATE_GRACE_NS),
             Duration::from_millis(100)
         );
+    }
+
+    // The preloaded stream has no writer to schedule. Release simulated time and
+    // any report only after observing the lifetime EOF caused by oversize detection.
+    fn collect_oversize_with_report(
+        budget: Duration,
+        report_words: Option<[i32; 4]>,
+    ) -> CaptureFailure {
+        use crate::native::clock::FakeClock;
+        use std::io::{Read, Write};
+
+        struct ReportClock {
+            clock: FakeClock,
+            lifetime: fs::File,
+            report: fs::File,
+            words: Option<[i32; 4]>,
+            polls_before_eof: usize,
+            final_budget: Duration,
+        }
+
+        impl Clock for ReportClock {
+            fn now(&mut self) -> Instant {
+                self.clock.now()
+            }
+
+            fn sleep(&mut self, duration: Duration) {
+                assert!(
+                    self.clock.slept < self.final_budget,
+                    "collector kept polling after the simulated report deadline"
+                );
+                if self.clock.slept.is_zero() {
+                    match self.lifetime.read(&mut [0]) {
+                        Ok(0) => {
+                            if let Some(words) = self.words.take() {
+                                let bytes = words.map(i32::to_ne_bytes);
+                                self.report.write_all(bytes.as_flattened()).unwrap();
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(
+                                self.polls_before_eof > 0,
+                                "collector did not close the lifetime pipe after oversize input"
+                            );
+                            self.polls_before_eof -= 1;
+                            return;
+                        }
+                        result => panic!("unexpected lifetime pipe read: {result:?}"),
+                    }
+                }
+                self.clock.sleep(duration);
+            }
+        }
+
+        let env = tempfile::tempfile().unwrap();
+        env.set_len((CAP + 1) as u64).unwrap();
+        let [life_read, life_write] = pipe().unwrap();
+        let [report_read, report_write] = pipe().unwrap();
+        nonblocking(life_read.as_raw_fd()).unwrap();
+        nonblocking(report_read.as_raw_fd()).unwrap();
+        nonblocking(report_write.as_raw_fd()).unwrap();
+
+        let start = Instant::now();
+        let final_budget = budget + CLEANUP;
+        let mut clock = ReportClock {
+            clock: FakeClock::new(start),
+            lifetime: life_read.into(),
+            report: report_write.into(),
+            words: report_words,
+            // Allow one poll per 16 KiB chunk even though collect can read 16 at once.
+            polls_before_eof: CAP / 16384 + 1,
+            final_budget,
+        };
+        let failure = collect(
+            CollectPipes {
+                env_read: env.into(),
+                life_write,
+                report_read,
+            },
+            start,
+            budget,
+            start + final_budget,
+            &mut clock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            !clock.clock.slept.is_zero(),
+            "collector skipped lifetime EOF"
+        );
+        failure
+    }
+
+    #[test]
+    fn oversize_yields_to_late_or_failed_cleanup() {
+        let budget = Duration::from_millis(20);
+        let final_budget = budget + CLEANUP;
+
+        let oversized = collect_oversize_with_report(
+            budget,
+            Some([report_code::TIMEOUT, 0, 0, report_code::TIMEOUT]),
+        );
+        assert_eq!(oversized.reason, FailureReason::CaptureOversized);
+        assert_eq!((oversized.exit_code, oversized.signal), (None, None));
+        assert!(oversized.elapsed < final_budget, "{oversized:?}");
+
+        let failed = collect_oversize_with_report(
+            budget,
+            Some([report_code::CLEANUP_FAILED, 0, 0, report_code::TIMEOUT]),
+        );
+        assert_eq!(failed.reason, FailureReason::CleanupFailed);
+        assert_eq!((failed.exit_code, failed.signal), (None, None));
+        assert!(failed.elapsed < final_budget, "{failed:?}");
+
+        let failed_with_exit = collect_oversize_with_report(
+            budget,
+            Some([report_code::CLEANUP_FAILED, 3, 0, report_code::EXIT_NONZERO]),
+        );
+        assert_eq!(failed_with_exit.reason, FailureReason::CleanupFailed);
+        assert_eq!(
+            (failed_with_exit.exit_code, failed_with_exit.signal),
+            (Some(3), None)
+        );
+        assert!(
+            failed_with_exit.elapsed < final_budget,
+            "{failed_with_exit:?}"
+        );
+
+        let late = collect_oversize_with_report(budget, None);
+        assert_eq!(late.reason, FailureReason::CleanupFailed);
+        assert_eq!((late.exit_code, late.signal), (None, None));
+        assert!(late.elapsed >= final_budget, "{late:?}");
     }
 }
 

@@ -126,10 +126,11 @@ pub(super) fn while_capture_eligible<T>(
     store: &Store,
     token: &str,
     identity: launch::host::HostIdentity,
+    elapsed: std::time::Duration,
     act: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let _lock = store.lock()?;
-    launch::host::eligible_incarnation(store, token, identity)?;
+    let lock = store.lock()?;
+    launch::host::eligible_incarnation(store, &lock, token, identity, elapsed.as_millis() as u64)?;
     act()
 }
 

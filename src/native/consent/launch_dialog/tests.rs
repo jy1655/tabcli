@@ -55,6 +55,9 @@ impl LaunchDialogPolicy for FakeLaunch<'_> {
     fn dialog_key(&self, screen: &str) -> Option<terminal::DialogKey> {
         (screen == DIALOG).then_some(terminal::DialogKey::Enter)
     }
+    fn repository_is_trusted(&self, _env: &Environment) -> bool {
+        false
+    }
     fn bypass_start(&self) -> Option<&dyn BypassStart> {
         self.0.start.as_ref().map(|_| self as &dyn BypassStart)
     }
@@ -168,6 +171,9 @@ fn consented(provider: FirstPartyCli, yolo: bool) -> Consented {
     manifest.provider = provider.as_str().into();
     manifest.yolo = yolo;
     write_json_atomic(&directory.join("manifest.json"), &manifest).unwrap();
+    if provider == FirstPartyCli::Claude {
+        provider::claude::record_dialog_scope(&directory, &workspace).unwrap();
+    }
     Consented {
         _home: home,
         _root: root,
@@ -182,7 +188,7 @@ impl Consented {
         &self,
         target: FirstPartyCli,
         support: LaunchDialogSupport<'_>,
-        clock: &mut FakeClock,
+        clock: &mut impl Clock,
         surface: &mut dyn DialogSurface,
     ) -> Result<()> {
         LaunchDialog {
@@ -205,7 +211,6 @@ impl Consented {
     }
 }
 
-#[cfg(not(windows))]
 fn claude_dialog(workspace: &Path, notice: &str) -> String {
     format!(
         "Accessing workspace:\n{}\nQuick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.\nClaude Code'll be able to read, edit, and execute files here.\n{notice}Security guide\n❯ No, exit\nYes, I trust this folder\nEnter to confirm · Esc to cancel\n",
@@ -1031,6 +1036,9 @@ impl LaunchDialogPolicy for StartMarker<'_> {
     fn dialog_key(&self, screen: &str) -> Option<terminal::DialogKey> {
         self.claude.dialog_key(screen)
     }
+    fn repository_is_trusted(&self, env: &Environment) -> bool {
+        self.claude.repository_is_trusted(env)
+    }
     fn bypass_start(&self) -> Option<&dyn BypassStart> {
         Some(self)
     }
@@ -1261,13 +1269,14 @@ impl Clock for Jumping<'_> {
 }
 
 // Every path that proves the key unsent after the pending write returns the
-// record to what the step assessed: the deadline passing inside the dispatch callback, the
+// record to what the step assessed: the deadline passing at either check in the dispatch callback, the
 // authority failing to read there, the surface reporting a changed screen (`Ok(false)`) and a
 // stale claim. Only a dispatch that may have sent the key keeps the pending value.
 #[test]
 fn every_proven_unsent_path_restores_the_assessed_record() {
     for path in [
         "expired",
+        "expired after recheck",
         "authority error",
         "screen changed",
         "stale claim",
@@ -1288,17 +1297,17 @@ fn every_proven_unsent_path_restores_the_assessed_record() {
             };
             let armed = Cell::new(false);
             let manifest = c.directory.join("manifest.json");
-            // Reading 3 is the deadline check inside the dispatch callback.
+            // The dispatch callback reads the clock before and after rechecking consent.
             let mut clock = Jumping {
                 clock: FakeClock::new(Instant::now()),
                 armed: &armed,
                 readings: 0,
-                at: if matches!(path, "expired" | "authority error") {
-                    3
-                } else {
-                    usize::MAX
+                at: match path {
+                    "expired" | "authority error" => 3,
+                    "expired after recheck" => 4,
+                    _ => usize::MAX,
                 },
-                jump: if path == "expired" {
+                jump: if path.starts_with("expired") {
                     Duration::from_secs(3600)
                 } else {
                     Duration::ZERO
@@ -1574,13 +1583,13 @@ impl Clock for Advancing<'_> {
 fn a_confirmation_observed_after_the_deadline_is_not_recorded() {
     let c = consented(FirstPartyCli::Claude, false);
     let armed = Cell::new(false);
-    // Readings after the screen: 1 observed, 2 before the pending write, 3 in the dispatch, 4 the
-    // wait after it, which passes the deadline before the next trust read.
+    // The fifth read after the screen begins the wait after dispatch, which passes
+    // the deadline before the next trust read.
     let mut clock = Advancing {
         clock: FakeClock::new(Instant::now()),
         armed: &armed,
         readings: 0,
-        at: 4,
+        at: 5,
     };
     let deadline = clock.clock.now() + Duration::from_secs(3);
     let policy = FakePolicy::default();
@@ -1669,9 +1678,9 @@ fn a_restore_that_finds_another_writers_value_keeps_it_and_stops() {
 }
 
 // A clock for the recording of a provider confirmation. Readings after the screen: 1 observed,
-// 2 before the pending write, 3 in the dispatch, 4 the wait after it, 5 the check before the
-// record is changed, 6 the check once the record's lock is held. Reading 5 is within the
-// deadline; reading 6 is `late`. With `real_wait`, reading 5 also waits until the system's
+// 2 before the pending write, 3 and 4 in the dispatch, 5 the wait after it, and 6 the
+// observation of the confirmation, before recording it. Reading 6 is within the
+// deadline and the lock-held check at reading 7 is late. With `real_wait`, reading 6 also waits until the system's
 // clock has passed the deadline, for a lock-held check that reads the system's clock.
 struct RecordingLate<'a> {
     clock: FakeClock,
@@ -1687,7 +1696,7 @@ impl Clock for RecordingLate<'_> {
         if self.armed.get() {
             self.readings += 1;
             match self.readings {
-                5 if self.real_wait => {
+                6 if self.real_wait => {
                     while Instant::now() <= self.deadline {
                         std::thread::sleep(
                             self.deadline.saturating_duration_since(Instant::now())
@@ -1695,7 +1704,7 @@ impl Clock for RecordingLate<'_> {
                         );
                     }
                 }
-                6 => return self.late,
+                7 => return self.late,
                 _ => {}
             }
         }
@@ -1869,4 +1878,287 @@ fn a_liveness_check_that_crosses_the_deadline_does_not_make_the_observation_late
         observe(&c.directory).applied_marker(),
         Some(RESPONSE_PENDING)
     );
+}
+
+struct WorktreeDialogFixture {
+    _home: tempfile::TempDir,
+    _root: tempfile::TempDir,
+    directory: PathBuf,
+    stores: Fixture,
+    repository: String,
+    launch_path_screen: String,
+    screen: String,
+}
+
+fn worktree_dialog_fixture(main_consented: bool) -> WorktreeDialogFixture {
+    let (home, _, stores) = setup();
+    let fixture = crate::native::consent::registered(&home.path().canonicalize().unwrap());
+    let (root, directory) = session(&fixture.worktree, "launching");
+    let mut manifest = Reader::open_unchecked(&directory).manifest().unwrap();
+    manifest.provider = FirstPartyCli::Claude.as_str().into();
+    write_json_atomic(&directory.join("manifest.json"), &manifest).unwrap();
+    let worktree = native_key(&fixture.worktree).unwrap();
+    let repository = native_key(&fixture.repository).unwrap();
+    if main_consented {
+        write_json_atomic(
+            &stores.pi,
+            &serde_json::json!({&worktree: true, &repository: true}),
+        )
+        .unwrap();
+        assess_with(root.path(), &fixture.repository, &stores.env).unwrap();
+    } else {
+        write_json_atomic(&stores.pi, &serde_json::json!({&worktree: true})).unwrap();
+    }
+    let assessment = assess_with(root.path(), &fixture.worktree, &stores.env).unwrap();
+    assert_eq!(assessment.state, "verified");
+    assert!(assessment.repository_root.is_none());
+    record(&directory, &assessment).unwrap();
+    let launch_path_screen = claude_dialog(&fixture.worktree, "");
+    let screen = launch_path_screen.replace(
+        "Security guide\n❯ No, exit\nYes, I trust this folder",
+        &format!(
+            "Security guide\nThis folder is part of the repository at:\n{repository}\nSaying yes trusts that whole repository, including anything added there later, and its settings can run commands.\n❯ No, exit\nYes, I trust this folder and its repository"
+        ),
+    );
+    WorktreeDialogFixture {
+        _home: home,
+        _root: root,
+        directory,
+        stores,
+        repository,
+        launch_path_screen,
+        screen,
+    }
+}
+
+#[test]
+fn claude_uses_existing_repository_trust_without_answering() {
+    let r = worktree_dialog_fixture(false);
+    write_json_atomic(
+        &r.stores.claude,
+        &serde_json::json!({"projects": {&r.repository: {"hasTrustDialogAccepted": true}}}),
+    )
+    .unwrap();
+    let mut clock = FakeClock::new(Instant::now());
+    let result = LaunchDialog {
+        directory: &r.directory,
+        target: FirstPartyCli::Claude,
+        expected_claim: "1-2-3",
+        deadline: clock.now() + Duration::from_secs(3),
+    }
+    .complete(
+        provider::launch_dialog(FirstPartyCli::Claude),
+        &r.stores.env,
+        &mut clock,
+        &mut scripted(
+            GuardedKey::Taken,
+            || panic!("no screen read"),
+            || panic!("no key"),
+        ),
+    );
+    result.unwrap();
+    assert_eq!(observe(&r.directory).applied_marker(), None);
+}
+
+#[test]
+fn claude_wait_observes_a_manual_worktree_answer_without_marking_an_applied_response() {
+    let r = worktree_dialog_fixture(false);
+    let reads = Cell::new(0);
+    let mut clock = FakeClock::new(Instant::now());
+    let result = LaunchDialog {
+        directory: &r.directory,
+        target: FirstPartyCli::Claude,
+        expected_claim: "1-2-3",
+        deadline: clock.now() + Duration::from_secs(3),
+    }
+    .complete(
+        provider::launch_dialog(FirstPartyCli::Claude),
+        &r.stores.env,
+        &mut clock,
+        &mut scripted(
+            GuardedKey::NotTaken { surface: "tmux" },
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 3 {
+                    write_json_atomic(
+                        &r.stores.claude,
+                        &serde_json::json!({"projects": {&r.repository: {"hasTrustDialogAccepted": true}}}),
+                    )?;
+                }
+                Ok(if reads.get() < 3 { r.screen.clone() } else { "> \n".to_owned() })
+            },
+            || panic!("no key"),
+        ),
+    );
+    result.unwrap();
+    assert_eq!(observe(&r.directory).applied_marker(), None);
+}
+
+#[test]
+fn claude_leaves_a_worktree_repository_dialog_to_the_user() {
+    assert_worktree_dialog_stays_manual(|fixture| &fixture.screen);
+}
+
+#[test]
+fn claude_leaves_a_launch_path_only_worktree_dialog_to_the_user() {
+    assert_worktree_dialog_stays_manual(|fixture| &fixture.launch_path_screen);
+}
+
+fn assert_worktree_dialog_stays_manual(screen: impl Fn(&WorktreeDialogFixture) -> &str) {
+    let mut answer_counts = Vec::new();
+    for yolo in [false, true] {
+        let r = worktree_dialog_fixture(true);
+        let mut manifest = Reader::open_unchecked(&r.directory).manifest().unwrap();
+        manifest.yolo = yolo;
+        write_json_atomic(&r.directory.join("manifest.json"), &manifest).unwrap();
+        provider::claude::record_dialog_scope(&r.directory, &manifest.workspace).unwrap();
+        crate::native::provider::ClaudeCompletionRecordFixture::NATIVE_MODE.write(&r.directory);
+
+        let mut clock = FakeClock::new(Instant::now());
+        let reads = Cell::new(0);
+        let answers = Cell::new(0);
+        let result = LaunchDialog {
+            directory: &r.directory,
+            target: FirstPartyCli::Claude,
+            expected_claim: "1-2-3",
+            deadline: clock.now() + Duration::from_secs(3),
+        }
+        .complete(
+            provider::launch_dialog(FirstPartyCli::Claude),
+            &r.stores.env,
+            &mut clock,
+            &mut scripted(
+                GuardedKey::Taken,
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(screen(&r).to_owned())
+                },
+                || {
+                    answers.set(answers.get() + 1);
+                    Ok(true)
+                },
+            ),
+        );
+        assert!(reads.get() > 0, "bypass={yolo}");
+        answer_counts.push((
+            answers.get(),
+            observe(&r.directory).applied_marker().map(str::to_owned),
+        ));
+        assert!(result.is_err(), "the user has not answered, bypass={yolo}");
+    }
+    assert_eq!(answer_counts, [(0, None), (0, None)], "bypass off, then on");
+}
+
+#[test]
+fn claude_sends_no_key_if_a_git_file_appears_at_dispatch() {
+    let c = consented(FirstPartyCli::Claude, false);
+    let armed = std::rc::Rc::new(Cell::new(false));
+    let dispatch = armed.clone();
+    let directory = c.directory.clone();
+    during_liveness_check(Some(Box::new(move |_| {
+        if observe(&directory).applied_marker() == Some(RESPONSE_PENDING) {
+            dispatch.set(true);
+        }
+    })));
+    let pointer = c.workspace.join(".git");
+    let gitdir = c.workspace.join("git-metadata");
+    let mut clock = Hooked {
+        clock: FakeClock::new(Instant::now()),
+        armed: &armed,
+        readings: 0,
+        at: 1,
+        hook: Some(Box::new(move || {
+            fs::write(&pointer, format!("gitdir: {}\n", gitdir.display())).unwrap();
+        })),
+    };
+    let answers = Cell::new(0);
+    let result = c.complete(
+        FirstPartyCli::Claude,
+        provider::launch_dialog(FirstPartyCli::Claude),
+        &mut clock,
+        &mut scripted(
+            GuardedKey::Taken,
+            || Ok(claude_dialog(&c.workspace, "")),
+            || {
+                answers.set(answers.get() + 1);
+                Ok(true)
+            },
+        ),
+    );
+    during_liveness_check(None);
+    assert!(c.workspace.join(".git").is_file());
+    assert_eq!(answers.get(), 0, "a Git file appeared before dispatch");
+    assert_eq!(
+        format!("{:#}", result.unwrap_err()),
+        "workspace consent changed before trust dialog response; no response sent"
+    );
+    assert_eq!(observe(&c.directory).applied_marker(), None);
+}
+
+#[test]
+fn claude_sends_no_key_if_the_worktree_git_file_disappears_after_launch() {
+    let r = worktree_dialog_fixture(false);
+    let reader = Reader::open_unchecked(&r.directory);
+    let mut manifest = reader.manifest().unwrap();
+    manifest.provider_version = "2.1.332 (Claude Code)".into();
+    write_json_atomic(&r.directory.join("manifest.json"), &manifest).unwrap();
+    let plan = provider::prepare_launch(
+        FirstPartyCli::Claude,
+        provider::LaunchContext {
+            bridge_executable: Path::new("tabcli"),
+            directory: &r.directory,
+            workspace: &manifest.workspace,
+            title: &manifest.title,
+            prompt: "fixture",
+            yolo: false,
+            model: None,
+            effort: None,
+            provider_version: &manifest.provider_version,
+        },
+    )
+    .unwrap();
+    let watcher = plan.watcher.start(&r.directory).unwrap();
+    let pointer = manifest.workspace.join(".git");
+    assert!(pointer.is_file());
+
+    let answers = Cell::new(0);
+    let mut clock = FakeClock::new(Instant::now());
+    let result = LaunchDialog {
+        directory: &r.directory,
+        target: FirstPartyCli::Claude,
+        expected_claim: "1-2-3",
+        deadline: clock.now() + Duration::from_secs(3),
+    }
+    .complete(
+        provider::launch_dialog(FirstPartyCli::Claude),
+        &r.stores.env,
+        &mut clock,
+        &mut scripted(
+            GuardedKey::Taken,
+            || {
+                if pointer.exists() {
+                    fs::remove_file(&pointer)?;
+                }
+                Ok(r.launch_path_screen.clone())
+            },
+            || {
+                answers.set(answers.get() + 1);
+                Ok(true)
+            },
+        ),
+    );
+    watcher.stop().unwrap();
+    assert!(!pointer.exists());
+    assert_eq!(
+        answers.get(),
+        0,
+        "the launched Claude may have cached the repository scope"
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .ends_with("no response sent")
+    );
+    assert_eq!(observe(&r.directory).applied_marker(), None);
 }
