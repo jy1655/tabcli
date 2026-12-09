@@ -2417,6 +2417,19 @@ end run
         .0
     }
 
+    fn fixed_launch_fixture() -> (
+        crate::native::session::launch::test_support::FixedWall,
+        tempfile::TempDir,
+    ) {
+        let (wall, directory, _, _) =
+            crate::native::session::launch::test_support::fixed_pending_launch(
+                "session-terminal-",
+                &std::env::temp_dir(),
+                std::time::Duration::from_secs(20),
+            );
+        (wall, directory)
+    }
+
     fn binding(directory: &std::path::Path, tty: &str) -> serde_json::Value {
         serde_json::json!({
             "terminal": "apple-terminal", "session_id": tty, "window_id": WINDOW,
@@ -2453,7 +2466,7 @@ end run
             "released claim",
             "spawn attempted",
         ] {
-            let directory = launch_fixture();
+            let (_wall, directory) = fixed_launch_fixture();
             let directory = directory.path();
             let id = directory.file_name().unwrap().to_str().unwrap();
             let mut handle = binding(directory, TTY);
@@ -2491,8 +2504,13 @@ end run
                 _ => {}
             }
             assert_eq!(
-                super::wait_for_binding(directory, id, TTY, &mut crate::native::clock::SystemClock)
-                    .is_ok(),
+                super::wait_for_binding(
+                    directory,
+                    id,
+                    TTY,
+                    &mut crate::native::clock::FakeClock::new(std::time::Instant::now()),
+                )
+                .is_ok(),
                 case == "bound",
                 "{case}"
             );
@@ -2510,13 +2528,13 @@ end run
             assert!(error.contains(reason), "{}: {error}", directory.display());
         };
 
-        let shared = launch_fixture();
+        let (_shared_wall, shared) = fixed_launch_fixture();
         bind(shared.path(), &binding(shared.path(), TTY));
         let log = std::fs::read(shared.path().join(crate::native::session::launch::LOG)).unwrap();
         std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
         refused(shared.path(), "not private");
 
-        let private = launch_fixture();
+        let (_private_wall, private) = fixed_launch_fixture();
         let link = root.path().join("session-link");
         std::os::unix::fs::symlink(private.path(), &link).unwrap();
         refused(&link, "refusing non-directory Terminal.app launch path");

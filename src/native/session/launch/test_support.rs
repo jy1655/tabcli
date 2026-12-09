@@ -13,6 +13,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The pinned wall clock used by in-process launch-admission fixtures.
+pub(in crate::native) const FIXED_WALL_UNIX_MS: u128 = 1_000_000;
+
+/// Pins `unix_ms()` on the current thread for its lifetime and restores the previous test
+/// clock on drop. Spawned threads do not inherit the pin and must pin their own clock.
+#[must_use = "hold the guard to keep the test wall clock pinned"]
+pub(in crate::native) struct FixedWall(Option<u128>);
+
+impl FixedWall {
+    pub(in crate::native) fn at(now_unix_ms: u128) -> Self {
+        Self(crate::native::session::tests::FIXED_UNIX_MS.replace(Some(now_unix_ms)))
+    }
+
+    /// Advances the current thread's active pin by `delta_ms`; panics if nothing is pinned.
+    pub(in crate::native) fn advance(&self, delta_ms: u128) {
+        let now = crate::native::session::tests::FIXED_UNIX_MS
+            .get()
+            .expect("pinned wall clock must be active");
+        crate::native::session::tests::FIXED_UNIX_MS.set(Some(now.saturating_add(delta_ms)));
+    }
+}
+
+impl Drop for FixedWall {
+    fn drop(&mut self) {
+        crate::native::session::tests::FIXED_UNIX_MS.set(self.0);
+    }
+}
+
 /// A session directory as the launcher leaves it before it opens the surface: private to
 /// the current user, launching, claimed, with a pending launch receipt for that Claim.
 pub(in crate::native) fn pending_launch(
@@ -37,6 +65,23 @@ pub(in crate::native) fn pending_launch(
     claim.retain();
     super::begin(&store, &token, Instant::now() + timeout).unwrap();
     (directory, store, token)
+}
+
+/// A pending launch on a pinned current-thread wall clock with an explicit future receipt
+/// deadline, so a slow run cannot expire the receipt before an admission check runs. Only
+/// for in-process checks on the current thread (spawned threads must pin their own clock);
+/// PTY and subprocess tests need the real clock.
+pub(in crate::native) fn fixed_pending_launch(
+    prefix: &str,
+    parent: &Path,
+    timeout: Duration,
+) -> (FixedWall, tempfile::TempDir, Store, String) {
+    let wall = FixedWall::at(FIXED_WALL_UNIX_MS);
+    let (directory, store, token) = pending_launch(prefix, parent, timeout);
+    receipt(&store, |record| {
+        record.deadline_unix_ms = FIXED_WALL_UNIX_MS + timeout.as_millis();
+    });
+    (wall, directory, store, token)
 }
 
 /// One record change that makes one fact of the pending-launch judgment fail, or damages

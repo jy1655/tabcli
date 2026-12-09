@@ -1031,12 +1031,16 @@ pub(in crate::native::terminal) fn binding_names_this_host(surface: &TerminalSes
 // Wait for the receipt/claim/status to bind the pane and socket supplied by the mux itself.
 // Failure or timeout never falls back to typed input; see docs/verification/2026-10-03-v0.1.0-focus.md.
 pub(in crate::native) fn run_host(directory: &Path) -> Result<()> {
+    run_host_with_clock(directory, &mut SystemClock)
+}
+
+pub(super) fn run_host_with_clock(directory: &Path, clock: &mut dyn Clock) -> Result<()> {
     super::bound_host::run_tty_bound_host(
         directory,
         TerminalKind::WezTerm,
         this_host_pane,
         |directory, id, (pane, socket)| {
-            wait_for_binding(directory, id, pane, Path::new(socket), &mut SystemClock)
+            wait_for_binding(directory, id, pane, Path::new(socket), clock)
         },
         None,
     )

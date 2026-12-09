@@ -1481,6 +1481,19 @@ fn launch_fixture() -> tempfile::TempDir {
     .0
 }
 
+fn fixed_launch_fixture() -> (
+    crate::native::session::launch::test_support::FixedWall,
+    tempfile::TempDir,
+) {
+    let (wall, directory, _, _) =
+        crate::native::session::launch::test_support::fixed_pending_launch(
+            "session-wezterm-",
+            &std::env::temp_dir(),
+            std::time::Duration::from_secs(20),
+        );
+    (wall, directory)
+}
+
 // What the launcher's bind does with the created surface.
 fn bind(directory: &Path, session: &TerminalSession) {
     let mut session = session.clone();
@@ -1691,11 +1704,18 @@ fn the_launch_host_starts_only_for_the_bound_pane_of_a_pending_launch() {
     };
     // The same socket in another spelling is the same socket.
     for socket in [SOCKET, "/Users/tester//.local/share/wezterm/gui-sock-4242"] {
-        let fixture = launch_fixture();
+        let (_wall, fixture) = fixed_launch_fixture();
         let directory = fixture.path();
         let id = directory.file_name().unwrap().to_str().unwrap();
         write_json_atomic(&directory.join(TERMINAL_HANDLE_FILE), &binding(directory)).unwrap();
-        wait_for_binding(directory, id, "8", Path::new(socket), &mut SystemClock).unwrap();
+        wait_for_binding(
+            directory,
+            id,
+            "8",
+            Path::new(socket),
+            &mut crate::native::clock::FakeClock::new(Instant::now()),
+        )
+        .unwrap();
     }
     for case in [
         "another pane",
@@ -1708,7 +1728,7 @@ fn the_launch_host_starts_only_for_the_bound_pane_of_a_pending_launch() {
         "expired",
         "another claim",
     ] {
-        let fixture = launch_fixture();
+        let (_wall, fixture) = fixed_launch_fixture();
         let directory = fixture.path();
         let id = directory.file_name().unwrap().to_str().unwrap();
         let mut bound = binding(directory);
@@ -1751,14 +1771,21 @@ fn the_launch_host_starts_only_for_the_bound_pane_of_a_pending_launch() {
             _ => {}
         }
         assert!(
-            wait_for_binding(directory, id, "8", Path::new(SOCKET), &mut SystemClock).is_err(),
+            wait_for_binding(
+                directory,
+                id,
+                "8",
+                Path::new(SOCKET),
+                &mut crate::native::clock::FakeClock::new(Instant::now()),
+            )
+            .is_err(),
             "{case}"
         );
     }
 
     // A directory that another account can enter is not a launch of this user.
     use std::os::unix::fs::PermissionsExt;
-    let fixture = launch_fixture();
+    let (_wall, fixture) = fixed_launch_fixture();
     fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let error = run_host(fixture.path()).unwrap_err();
     assert!(format!("{error:#}").contains("not private"), "{error:#}");
@@ -1844,7 +1871,7 @@ fn wezterm_host_binding_names_its_pane_or_refuses_with_one_text() {
         ("no GUI", Some(REFUSAL)),
         ("another terminal", Some(REFUSAL)),
     ] {
-        let fixture = launch_fixture();
+        let (_wall, fixture) = fixed_launch_fixture();
         let directory = fixture.path();
         let id = directory.file_name().unwrap().to_str().unwrap();
         let mut bound = serde_json::json!({
@@ -1868,9 +1895,15 @@ fn wezterm_host_binding_names_its_pane_or_refuses_with_one_text() {
             _ => {}
         }
         write_json_atomic(&directory.join(TERMINAL_HANDLE_FILE), &bound).unwrap();
-        let actual = wait_for_binding(directory, id, "8", Path::new(SOCKET), &mut SystemClock)
-            .err()
-            .map(|error| format!("{error:#}"));
+        let actual = wait_for_binding(
+            directory,
+            id,
+            "8",
+            Path::new(SOCKET),
+            &mut crate::native::clock::FakeClock::new(Instant::now()),
+        )
+        .err()
+        .map(|error| format!("{error:#}"));
         assert_eq!(actual.as_deref(), expected, "{case}");
     }
 }

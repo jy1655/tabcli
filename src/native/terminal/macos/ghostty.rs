@@ -1708,7 +1708,7 @@ mod tests {
             launch,
             session::{Store, close},
         };
-        let directory = launch_fixture();
+        let (_wall, directory) = fixed_launch_fixture();
         let store = Store::open_unchecked(directory.path());
         let mut f = existing();
         f.init_failure = true;
@@ -1770,7 +1770,7 @@ mod tests {
             launch,
             session::{CoreRecord, Store, close},
         };
-        let directory = launch_fixture();
+        let (_wall, directory) = fixed_launch_fixture();
         let store = Store::open_unchecked(directory.path());
         let before = std::fs::read(store.record(CoreRecord::Status).path()).unwrap();
         let claim = std::fs::read(store.record(CoreRecord::TurnClaim).path()).unwrap();
@@ -1844,7 +1844,7 @@ mod tests {
             (launch::Phase::Spawning, false, Some("earlier close reason")),
             (launch::Phase::Spawned, false, Some("earlier close reason")),
         ] {
-            let directory = launch_fixture();
+            let (_wall, directory) = fixed_launch_fixture();
             let store = Store::open_unchecked(directory.path());
             let mut pending = launch::read(&store).unwrap().unwrap();
             pending.phase = phase;
@@ -1921,7 +1921,7 @@ mod tests {
             session::{Store, close},
         };
         for state in [SessionState::Launching, SessionState::Failed] {
-            let directory = launch_fixture();
+            let (wall, directory) = fixed_launch_fixture();
             let store = Store::open_unchecked(directory.path());
             store.record(CoreRecord::TurnClaim).remove().unwrap();
             let mut before = store.status().unwrap();
@@ -1932,6 +1932,7 @@ mod tests {
             f.init_failure = true;
             f.close_timeout = true;
             let error = create_with_runner(&mut f, false, soon()).unwrap_err();
+            wall.advance(1);
             let report = launch::terminal_failed(&store, &error).unwrap_err();
             assert!(format!("{report:#}").contains("surface may remain"));
             assert!(!store.record(CoreRecord::Terminal).path().exists());
@@ -2097,6 +2098,18 @@ mod tests {
             std::time::Duration::from_secs(8),
         )
         .0
+    }
+    pub(super) fn fixed_launch_fixture() -> (
+        crate::native::session::launch::test_support::FixedWall,
+        tempfile::TempDir,
+    ) {
+        let (wall, directory, _, _) =
+            crate::native::session::launch::test_support::fixed_pending_launch(
+                "session-ghostty-",
+                &std::env::temp_dir(),
+                std::time::Duration::from_secs(8),
+            );
+        (wall, directory)
     }
     // The launcher's atomic binding of the surface that the creation returned.
     pub(super) fn bind_fixture(directory: &Path, handle: &TerminalSession) {

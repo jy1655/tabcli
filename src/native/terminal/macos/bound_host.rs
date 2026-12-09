@@ -228,6 +228,7 @@ fn failure_probe() {
             std::env::set_var("WEZTERM_PANE", "");
         }
     }
+    let mut _wall = None;
     let expected = match mode.as_str() {
         "terminal-identity" => format!("{:#}", super::process::current_terminal_tty().unwrap_err()),
         "iterm-missing" => {
@@ -240,17 +241,26 @@ fn failure_probe() {
         "wezterm-socket" => "WezTerm did not name the GUI of this host".into(),
         _ if mode.ends_with("bind") => format!("missing {name} launch receipt"),
         _ => {
-            use crate::native::session::{SessionState, Store, turn};
+            use crate::native::session::{CoreRecord, SessionState, Store, launch, turn};
+            _wall = Some(launch::test_support::FixedWall::at(
+                launch::test_support::FIXED_WALL_UNIX_MS,
+            ));
             let store = Store::open_unchecked(&directory);
             crate::native::session::update_status(&directory, SessionState::Launching, None, None)
                 .unwrap();
             let claim = turn::claim(&store, &[]).unwrap();
-            crate::native::session::launch::begin(
+            launch::begin(
                 &store,
                 claim.token(),
                 std::time::Instant::now() + std::time::Duration::from_secs(10),
             )
             .unwrap();
+            let mut receipt = launch::read(&store).unwrap().unwrap();
+            receipt.deadline_unix_ms = launch::test_support::FIXED_WALL_UNIX_MS + 10_000;
+            store
+                .record(CoreRecord::Launch)
+                .write_json(&receipt)
+                .unwrap();
             claim.retain();
             let mut surface = serde_json::json!({
                 "terminal": if is_iterm { "iterm2" } else { "wezterm" },
@@ -275,12 +285,15 @@ fn failure_probe() {
             )
         }
     };
-    let run = hosts()
-        .into_iter()
-        .find(|(host, _)| *host == name)
-        .unwrap()
-        .1;
-    let error = format!("{:#}", run(&directory).unwrap_err());
+    let mut clock = crate::native::clock::FakeClock::new(std::time::Instant::now());
+    let result = if is_terminal {
+        apple_terminal::run_host(&directory)
+    } else if is_iterm {
+        iterm2::run_host_with_clock(&directory, &mut clock)
+    } else {
+        wezterm::run_host_with_clock(&directory, &mut clock)
+    };
+    let error = format!("{:#}", result.unwrap_err());
     assert_eq!(error, expected, "{mode}");
     let prefix = if is_terminal {
         "terminal_host_"

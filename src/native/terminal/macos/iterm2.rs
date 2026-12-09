@@ -397,11 +397,15 @@ pub(in crate::native::terminal) fn binding_names_this_host(surface: &TerminalSes
 // Wait for restored selection and the exact returned UUID in the receipt and surface binding.
 // Failure or timeout never falls back to typed shell input.
 pub(in crate::native) fn run_host(directory: &Path) -> Result<()> {
+    run_host_with_clock(directory, &mut SystemClock)
+}
+
+pub(super) fn run_host_with_clock(directory: &Path, clock: &mut dyn Clock) -> Result<()> {
     super::bound_host::run_tty_bound_host(
         directory,
         TerminalKind::Iterm2,
         this_host_session,
-        |directory, id, iterm_id| wait_for_binding(directory, id, iterm_id, &mut SystemClock),
+        |directory, id, iterm_id| wait_for_binding(directory, id, iterm_id, clock),
         None,
     )
 }
@@ -2284,8 +2288,17 @@ end run
         );
     }
 
-    fn launch_fixture() -> tempfile::TempDir {
-        launch_fixture_in(&std::env::temp_dir())
+    fn fixed_launch_fixture() -> (
+        crate::native::session::launch::test_support::FixedWall,
+        tempfile::TempDir,
+    ) {
+        let (wall, directory, _, _) =
+            crate::native::session::launch::test_support::fixed_pending_launch(
+                "session-iterm-",
+                &std::env::temp_dir(),
+                std::time::Duration::from_secs(5),
+            );
+        (wall, directory)
     }
 
     fn launch_fixture_in(parent: &Path) -> tempfile::TempDir {
@@ -2365,7 +2378,7 @@ end run
             ("other id", Some(REFUSAL)),
             ("other terminal", Some(REFUSAL)),
         ] {
-            let directory = launch_fixture();
+            let (_wall, directory) = fixed_launch_fixture();
             let directory = directory.path();
             let id = directory.file_name().unwrap().to_str().unwrap();
             match mode {
@@ -2380,9 +2393,14 @@ end run
                 )
                 .unwrap(),
             }
-            let actual = wait_for_binding(directory, id, "owned-id", &mut SystemClock)
-                .err()
-                .map(|error| format!("{error:#}"));
+            let actual = wait_for_binding(
+                directory,
+                id,
+                "owned-id",
+                &mut crate::native::clock::FakeClock::new(Instant::now()),
+            )
+            .err()
+            .map(|error| format!("{error:#}"));
             assert_eq!(actual.as_deref(), expected, "{mode}");
         }
     }
@@ -2397,7 +2415,7 @@ end run
             "changed-claim",
             "invalid-binding",
         ] {
-            let directory = launch_fixture();
+            let (_wall, directory) = fixed_launch_fixture();
             let directory = directory.path();
             let id = directory.file_name().unwrap().to_str().unwrap();
             bind_fixture(
@@ -2421,7 +2439,13 @@ end run
                 _ => {}
             }
             assert!(
-                wait_for_binding(directory, id, "owned-id", &mut SystemClock).is_err(),
+                wait_for_binding(
+                    directory,
+                    id,
+                    "owned-id",
+                    &mut crate::native::clock::FakeClock::new(Instant::now()),
+                )
+                .is_err(),
                 "{mode}"
             );
         }
