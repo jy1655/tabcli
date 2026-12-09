@@ -240,13 +240,16 @@ mod tests {
             .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
             .spawn()
             .unwrap();
-        let exited = NativeSessionOwner {
-            pid: child.id(),
-            windows_process_identity: Some(query_process_identity(child.id()).unwrap()),
-            ..owner()
-        };
+        // The child is ended before the query's result is unwrapped, so that a failed query
+        // leaves no suspended process behind.
+        let queried = query_process_identity(child.id());
         child.kill().unwrap();
         child.wait().unwrap();
+        let exited = NativeSessionOwner {
+            pid: child.id(),
+            windows_process_identity: Some(queried.unwrap()),
+            ..owner()
+        };
         store.write_owner(&exited).unwrap();
         ended("exited");
         // No process has the PID: the owner has ended, whatever the record holds.

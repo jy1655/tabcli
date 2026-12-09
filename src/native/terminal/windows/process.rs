@@ -65,7 +65,7 @@ pub(super) fn terminate_or_see_exit(
     wait: std::time::Duration,
 ) -> std::result::Result<bool, std::io::Error> {
     // A test build can have Windows' refusal stand in for the request
-    // (`tests::refuse_terminations`), for a caller that opens its own handle.
+    // (`tests::termination_refused`), for a caller that opens its own handle.
     #[cfg(test)]
     let refused = super::tests::termination_refused();
     #[cfg(not(test))]
@@ -86,12 +86,20 @@ pub(super) fn terminate_or_see_exit(
     }
 }
 
-// Whether the process exits within `millis`. Test builds observe each wait and its bound
-// (`tests::refused_termination_wait`) before it starts.
+// Whether the process exits within `millis`.
 fn wait_for_refused_exit(handle: windows_sys::Win32::Foundation::HANDLE, millis: u32) -> bool {
-    #[cfg(test)]
+    unsafe { refused_exit_wait(handle, millis) == WAIT_OBJECT_0 }
+}
+
+// The native wait after a refused termination. A test build observes the bound in the call
+// that hands it to Windows (`tests::refused_termination_wait`), before the wait starts.
+#[cfg(not(test))]
+use windows_sys::Win32::System::Threading::WaitForSingleObject as refused_exit_wait;
+
+#[cfg(test)]
+unsafe fn refused_exit_wait(handle: windows_sys::Win32::Foundation::HANDLE, millis: u32) -> u32 {
     super::tests::refused_termination_wait(millis);
-    unsafe { WaitForSingleObject(handle, millis) == WAIT_OBJECT_0 }
+    unsafe { WaitForSingleObject(handle, millis) }
 }
 
 /// A process held open for limited query, so that every read of its token is of the process

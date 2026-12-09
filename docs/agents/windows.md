@@ -110,10 +110,11 @@
 - Once the root has ended, an owned close attaches by the session's owner while a bound owner
   record attests its live incarnation: the wrapper is attached to the console the root created
   (#460). A root (or owner) has ended when no process has its PID, or when the process that
-  has it was created at another time than a complete recorded identity says. A recorded
-  identity without its creation time or image, or the recorded creation time with another
-  image, proves neither: for the root the close refuses, and an owner recorded so is one that
-  cannot be verified. The console window and the tab take the same path. An owner that has
+  has it was created at another time than a complete recorded identity says. When a process
+  has the PID, a recorded identity without its creation time or image, or the recorded
+  creation time with another image, proves neither: for the root the close refuses, and an
+  owner recorded so is one that cannot be verified. The console window and the tab take the
+  same path. An owner that has
   ended, or no bound owner record (none, or one bound to no or another session), leaves the
   session ended with its root. An owner record that has become unreadable or undecodable since
   the close decision, or a bound owner that may run but cannot be verified, ends nothing, the
