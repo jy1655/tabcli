@@ -865,16 +865,10 @@ pub(in crate::native) fn close_windows_owned_surface_with(
             )
             .map(|outcome| terminal::CloseResult::keeping_diagnosis(outcome, generated));
         }
-        // Retained adapter mapping. No current decision selects SurfaceOnly for Herdr.
+        // Kept as a refusal: falling through would run the live-owner close
+        // (`close_session_until`), which can end a running terminal.
         TerminalCloseAuthority::SurfaceOnly if owner_exit::core_retains_finished(session.kind) => {
-            return windows_dispatch::close_created_surface(
-                adapters,
-                directory,
-                session,
-                CreationEvidence::surface_only(),
-                deadline,
-            )
-            .map(Into::into);
+            return Err(owner_exit::surface_only_refusal(session.kind));
         }
         _ => {
             return windows_dispatch::close_session_until(adapters, directory, session, deadline)

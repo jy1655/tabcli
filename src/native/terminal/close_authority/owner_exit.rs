@@ -54,36 +54,23 @@ pub(in crate::native) fn core_retains_finished(kind: TerminalKind) -> bool {
 }
 
 /// The decision's evidence for a close on a terminal's creation record. Its fields are private
-/// to this module. `core_kept` constructs the decision's evidence. The adapter also has a
-/// retained `surface_only` mapping, and tests can supply `scripted` evidence. A close on the creation record
-/// removes a finished terminal and settles an absent one, and never ends a running one (the
-/// owner's decision of 2026-11-26): nothing here permits that, and nothing about the owner
-/// permits or refuses anything on this path. The evidence says why the close runs, and, for
-/// messages only: the PID of this session's owner when the OS reported its recorded process
-/// gone (the closed record's diagnosis), and why a live owner could not be verified when the
-/// owner record or its process could not be read (the refusal of a running terminal).
+/// to this module. Only `core_kept` constructs the decision's evidence; tests can supply
+/// `scripted` evidence. A close on the creation record removes a finished terminal and settles
+/// an absent one, and never ends a running one (the owner's decision of 2026-11-26): nothing
+/// here permits that, and nothing about the owner permits or refuses anything on this path.
+/// The evidence says why the close runs, and, for messages only: the PID of this session's
+/// owner when the OS reported its recorded process gone (the closed record's diagnosis), and
+/// why a live owner could not be verified when the owner record or its process could not be
+/// read (the refusal of a running terminal).
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", windows)),
     allow(dead_code)
 )]
 pub(in crate::native) struct CreationEvidence {
-    source: Source,
+    cause: super::CloseCause,
     gone_owner: Option<u32>,
     unverified: Option<String>,
-}
-
-/// Which decision sent the close to the creation record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", windows)),
-    allow(dead_code)
-)]
-enum Source {
-    /// `core_kept`, for a close run for this cause.
-    Decided(super::CloseCause),
-    /// The adapter was given a `SurfaceOnly` authority.
-    SurfaceOnly,
 }
 
 #[cfg_attr(
@@ -91,24 +78,10 @@ enum Source {
     allow(dead_code)
 )]
 impl CreationEvidence {
-    /// The retained adapter mapping admits `SurfaceOnly` for either close cause.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(in crate::native::terminal) fn surface_only() -> Self {
-        Self {
-            source: Source::SurfaceOnly,
-            gone_owner: None,
-            unverified: None,
-        }
-    }
-
-    /// Whether `close-session --explicit` asked for this close, as `core_kept` found it.
+    /// Whether `close-session --explicit` asked for this close, as `core_kept` found it. Only
+    /// such a close is admitted on the creation record.
     pub(in crate::native::terminal) fn explicit(&self) -> bool {
-        self.source == Source::Decided(super::CloseCause::Explicit)
-    }
-
-    /// Admission for an explicit close or the retained `SurfaceOnly` mapping.
-    pub(in crate::native::terminal) fn admitted(&self) -> bool {
-        self.explicit() || self.source == Source::SurfaceOnly
+        self.cause == super::CloseCause::Explicit
     }
 
     /// The reason the closed record carries when the session stored none: the end of this
@@ -128,11 +101,22 @@ impl CreationEvidence {
     #[cfg(test)]
     pub(in crate::native) fn scripted(cause: super::CloseCause) -> Self {
         Self {
-            source: Source::Decided(cause),
+            cause,
             gone_owner: None,
             unverified: None,
         }
     }
+}
+
+/// The refusal of `SurfaceOnly` for a kind whose core keeps its terminals. The decision gives
+/// such a kind only the close on the creation record or the close with a live owner
+/// (`core_kept`), so nothing is sent under this authority.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(in crate::native::terminal) fn surface_only_refusal(kind: TerminalKind) -> anyhow::Error {
+    anyhow::anyhow!(
+        "a {} close was given the surface-only authority, which the close decision never selects for a terminal its core keeps; no close was sent and the handle is retained",
+        kind.display_name()
+    )
 }
 
 /// What the decision found for a kind whose core keeps its terminals.
@@ -178,7 +162,7 @@ pub(super) fn core_kept(
     let cause = observation.cause();
     let created = |gone_owner: Option<u32>, unverified: Option<String>| {
         Ok(CoreKept::Created(CreationEvidence {
-            source: Source::Decided(cause),
+            cause,
             gone_owner,
             unverified,
         }))

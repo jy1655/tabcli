@@ -795,11 +795,11 @@ fn close_owned(
 
 /// With no live owner of this session to close with, on every OS: the terminal's creation
 /// record decides, through `authority::grant`, which removes a finished terminal and never ends
-/// a running one. A cleanup that `core_kept` sent here gets nothing; the adapter also admits its retained
-/// `SurfaceOnly` mapping (`authority::admit`). The handle's creation record is validated
-/// before its core is asked, so only a whole record can be settled as absent by `not_found`. A
-/// running terminal, one set to keep, or one that is not this session's, is left alone with its
-/// handle retained.
+/// a running one. Only an explicit close is admitted (`authority::admit`); a cleanup that
+/// `core_kept` sent here gets nothing. The handle's creation record is validated before its
+/// core is asked, so only a whole record can be settled as absent by `not_found`. A running
+/// terminal, one set to keep, or one that is not this session's, is left alone with its handle
+/// retained.
 fn close_created(
     core: &dyn Core,
     session: &TerminalSession,
@@ -1288,12 +1288,10 @@ mod posix_adapter {
                     record_live_owner_intent(directory, id, session, deadline)?;
                     self.close(directory, session, deadline)
                 }
-                // The adapter retains this mapping, although no Herdr decision selects it.
-                OwnedSurfaceClose::SurfaceOnly => self.close_created(
-                    directory,
-                    session,
-                    crate::native::terminal::close_authority::CreationEvidence::surface_only(),
-                    deadline,
+                OwnedSurfaceClose::SurfaceOnly => Err(
+                    crate::native::terminal::close_authority::owner_exit::surface_only_refusal(
+                        session.kind,
+                    ),
                 ),
             }
         }
