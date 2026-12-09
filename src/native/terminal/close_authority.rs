@@ -1147,8 +1147,7 @@ mod projected_authority_tests {
         Bound,
         /// Bound, with another platform's birth beside its own: attestation answers Unknown.
         Conflicting,
-        /// Bound, with a third platform's incarnation fields beside its own, which this
-        /// platform's attestation does not read: a matching live incarnation can be attested.
+        /// Bound, with a third platform's incarnation fields beside its own.
         ConflictingUnread,
         /// Bound, with another platform's identity nested in the record: on Windows and Linux a
         /// Terminal.app incarnation, on macOS a shell recorded with a Linux birth.
