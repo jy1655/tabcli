@@ -136,6 +136,7 @@ pub(super) struct LaunchPlan {
 pub(super) struct ResumeContext<'a> {
     pub(super) bridge_executable: &'a Path,
     pub(super) directory: &'a Path,
+    pub(super) workspace: &'a Path,
     pub(super) provider_session_id: &'a str,
     pub(super) yolo: bool,
     pub(super) model: Option<&'a str>,

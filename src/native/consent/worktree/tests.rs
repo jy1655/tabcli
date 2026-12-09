@@ -565,7 +565,11 @@ fn a_fifo_in_place_of_a_pointer_file_does_not_block_its_open() {
     let (sent, received) = std::sync::mpsc::channel();
     let path = fifo.clone();
     std::thread::spawn(move || {
-        let _ = sent.send(open_pointer(&path).map(drop).map_err(|e| e.to_string()));
+        let _ = sent.send(
+            open_regular_no_follow(&path)
+                .map(drop)
+                .map_err(|e| e.to_string()),
+        );
     });
     let outcome = received
         .recv_timeout(std::time::Duration::from_secs(5))

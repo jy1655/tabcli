@@ -134,6 +134,10 @@ impl crate::native::consent::LaunchDialogPolicy for AgyDialogPolicy<'_> {
         agy_trust_prompt_key(screen, self.workspace)
     }
 
+    fn repository_is_trusted(&self, _env: &crate::native::consent::Environment) -> bool {
+        false
+    }
+
     fn bypass_start(&self) -> Option<&dyn crate::native::consent::BypassStart> {
         None
     }

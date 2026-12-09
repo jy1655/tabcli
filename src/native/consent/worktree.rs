@@ -47,7 +47,7 @@ const POINTER_LIMIT: u64 = 64 * 1024;
 /// An `Err` is a `.git` file whose registration does not verify, or whose claimed main working
 /// tree the screen `trusted` refuses. `trusted` is asked with the main working tree's lexical
 /// path before any I/O on it, and must itself do none. `workspace` is canonical.
-pub(super) fn main_worktree(
+pub(in crate::native) fn main_worktree(
     workspace: &Path,
     trusted: &mut dyn FnMut(&Path) -> bool,
 ) -> Result<Option<PathBuf>> {
@@ -355,7 +355,7 @@ fn read_git_file(path: &Path) -> Result<String> {
         "{} is not a regular file",
         path.display()
     );
-    let file = open_pointer(path)?;
+    let file = open_regular_no_follow(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -376,10 +376,9 @@ fn read_git_file(path: &Path) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
-// Opens one of Git's pointer files without following a link and, on Unix, without blocking
-// on a FIFO put there after it was inspected, then checks the handle it
-// opened: a regular file. A regular file reads the same with `O_NONBLOCK`.
-fn open_pointer(path: &Path) -> Result<fs::File> {
+// Opens a file without following a link and, on Unix, without blocking on a FIFO
+// put there after inspection. The opened handle must name a regular file.
+pub(in crate::native) fn open_regular_no_follow(path: &Path) -> Result<fs::File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

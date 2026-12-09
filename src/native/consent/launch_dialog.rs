@@ -45,6 +45,9 @@ pub(in crate::native) trait LaunchDialogPolicy {
     /// policy may recognize a dialog variant only under bypass; it never widens what a
     /// variant asks.
     fn dialog_key(&self, screen: &str) -> Option<terminal::DialogKey>;
+    /// Whether this provider already trusts the workspace through its own repository entry.
+    /// This evidence can stop the wait and grants no dialog response.
+    fn repository_is_trusted(&self, env: &Environment) -> bool;
     /// How a launch under bypass learns that the provider started without the dialog.
     /// `None` when the bypass option does not change whether the provider shows it.
     fn bypass_start(&self) -> Option<&dyn BypassStart>;
@@ -253,8 +256,7 @@ impl LaunchDialog<'_> {
         // One typed answer decides the step. A key only for exact consent that the launch did
         // not already apply through the target's own launch option: then the provider was told
         // to trust the workspace and its adapter's input gate waits for its own evidence. Never
-        // for inherited consent: "Yes" would have the provider save the worktree as exact
-        // trust, and TAB writes no provider store.
+        // for inherited consent: it never grants a key that saves provider trust.
         let authority = authority(directory, target, env)?;
         match dialog_consent(&authority, target)
             .map_err(|error| launch_dialog_error(error, false))?
@@ -336,7 +338,7 @@ impl LaunchDialog<'_> {
                 provider::workspace_trust(target, &manifest.workspace, env, None)
                     .map_err(|error| launch_dialog_error(error, responded))?,
                 Trust::Trusted(_)
-            );
+            ) || (!responded && policy.repository_is_trusted(env));
             // The time of a confirmation is the time of the store read that shows it, taken before
             // the liveness check that follows.
             let confirmed_at = (trusted && responded).then(|| clock.now());
@@ -473,13 +475,20 @@ impl LaunchDialog<'_> {
                             }
                             // The authority's yes is consumed here, after the pending write and
                             // immediately before the key: exact consent with this step's own
-                            // pending record. Otherwise the key is proven unsent.
+                            // pending record. The policy also checks that the captured dialog
+                            // still qualifies under the provider's workspace scope rules.
                             let now = authority(directory, target, env).map_err(unsent)?;
                             if now.verdict != Ok(Consented::Exact)
                                 || now.applied.as_deref() != Some(RESPONSE_PENDING)
+                                || policy.dialog_key(&input.screen) != Some(key)
                             {
                                 return Err(unsent(anyhow::anyhow!(
                                     "workspace consent changed before trust dialog response"
+                                )));
+                            }
+                            if clock.now() >= deadline {
+                                return Err(unsent(anyhow::anyhow!(
+                                    "workspace trust response deadline expired before dispatch"
                                 )));
                             }
                             attempted = true;
