@@ -712,31 +712,15 @@ const IDENTITY: host::HostIdentity = host::HostIdentity {
     start_microseconds: 5,
 };
 
-const WALL: u128 = 1_000_000;
-
-struct FixedWall(Option<u128>);
-
-impl Drop for FixedWall {
-    fn drop(&mut self) {
-        FIXED_UNIX_MS.set(self.0);
-    }
-}
+use crate::native::session::launch::test_support::{FIXED_WALL_UNIX_MS as WALL, FixedWall};
 
 // The ordering tests decide which fact fails. Only the test advances the receipt clock.
 fn fixed_pending_launch() -> (FixedWall, tempfile::TempDir, Store, String) {
-    let wall = FixedWall(FIXED_UNIX_MS.replace(Some(WALL)));
-    let (directory, store, token) = launch::test_support::pending_launch(
+    launch::test_support::fixed_pending_launch(
         "session-",
         &std::env::temp_dir(),
         Duration::from_secs(10),
-    );
-    let mut receipt = launch::read(&store).unwrap().unwrap();
-    receipt.deadline_unix_ms = WALL + 10_000;
-    store
-        .record(CoreRecord::Launch)
-        .write_json(&receipt)
-        .unwrap();
-    (wall, directory, store, token)
+    )
 }
 
 // A host admitted for a pending launch, preparing its environment.

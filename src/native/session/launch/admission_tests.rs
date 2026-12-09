@@ -3,16 +3,16 @@
 //! together, and for each damaged record.
 use super::test_support::{
     Change::{self, *},
-    Expect, apply, pending_launch,
+    Expect, FixedWall, apply, fixed_pending_launch,
 };
 use super::*;
 use std::{fs, time::Duration};
 
-fn directory(changes: &[Change]) -> (tempfile::TempDir, Store) {
-    let (directory, store, _) =
-        pending_launch("session-", &std::env::temp_dir(), Duration::from_secs(30));
+fn directory(changes: &[Change]) -> (FixedWall, tempfile::TempDir, Store) {
+    let (wall, directory, store, _) =
+        fixed_pending_launch("session-", &std::env::temp_dir(), Duration::from_secs(30));
     apply(&store, changes);
-    (directory, store)
+    (wall, directory, store)
 }
 
 const CANCELLED_LAUNCHING: &str = "provider launch cancelled: session is launching";
@@ -145,7 +145,7 @@ fn spawn_fence_reports_the_first_failing_fact_in_one_order() {
     ]);
     let mut failures = Vec::new();
     for (case, changes, expect) in cases {
-        let (_directory, store) = directory(&changes);
+        let (_wall, _directory, store) = directory(&changes);
         let expected = expect.error(&store);
         // As `spawn` reads: the receipt first, then the fence under the lifecycle lock.
         let actual = read(&store)
@@ -247,7 +247,7 @@ fn wrapper_admission_reports_the_first_failing_fact_without_logging() {
     cases.push(("tombstone link", vec![TombstoneLink], Expect::Tombstone));
     let mut failures = Vec::new();
     for (case, changes, expect) in cases {
-        let (_directory, store) = directory(&changes);
+        let (_wall, _directory, store) = directory(&changes);
         let expected = expect.error(&store);
         let before_log = fs::read(store.directory().join(LOG)).unwrap();
         let actual = admit_wrapper(&store)
@@ -294,7 +294,7 @@ fn launch_files(store: &Store) -> [Vec<u8>; 4] {
 #[test]
 fn registration_after_a_spawn_attempt_preserves_launch_files() {
     for phase in [Phase::Spawning, Phase::Spawned] {
-        let (_directory, store) = directory(&[]);
+        let (_wall, _directory, store) = directory(&[]);
         register_wrapper(&store, || Ok(wrapper_owner(&store, 10))).unwrap();
         let mut receipt = read(&store).unwrap().unwrap();
         receipt.phase = phase;
@@ -312,7 +312,7 @@ fn registration_after_a_spawn_attempt_preserves_launch_files() {
 
 #[test]
 fn spawn_fence_selects_the_wrapper_and_only_it_settles() {
-    let (_directory, store) = directory(&[]);
+    let (_wall, _directory, store) = directory(&[]);
     let spawner = wrapper_owner(&store, 10);
     let other = wrapper_owner(&store, 20);
     register_wrapper(&store, || Ok(spawner.clone())).unwrap();
@@ -356,8 +356,8 @@ fn spawn_fence_selects_the_wrapper_and_only_it_settles() {
     assert!(turn::current_claim_token(&store).unwrap().is_none());
 }
 
-fn version_check_fixture() -> (tempfile::TempDir, Store) {
-    let (directory, store) = directory(&[]);
+fn version_check_fixture() -> (FixedWall, tempfile::TempDir, Store) {
+    let (wall, directory, store) = directory(&[]);
     store
         .record(CoreRecord::Manifest)
         .write_json(&serde_json::json!({
@@ -372,12 +372,12 @@ fn version_check_fixture() -> (tempfile::TempDir, Store) {
             "created_unix_ms": 1,
         }))
         .unwrap();
-    (directory, store)
+    (wall, directory, store)
 }
 
 #[test]
 fn version_failure_of_an_unrecorded_wrapper_preserves_the_spawned_launch() {
-    let (_directory, store) = version_check_fixture();
+    let (_wall, _directory, store) = version_check_fixture();
     let spawner = wrapper_owner(&store, 10);
     let other = wrapper_owner(&store, 20);
     let mut before = None;
@@ -408,7 +408,7 @@ fn version_failure_of_an_unrecorded_wrapper_preserves_the_spawned_launch() {
 
 #[test]
 fn owner_is_available_for_exit_repair_during_the_version_check() {
-    let (_directory, store) = version_check_fixture();
+    let (_wall, _directory, store) = version_check_fixture();
     let owner = wrapper_owner(&store, 10);
     let error = wrapper::run_registered(
         &store,
@@ -430,7 +430,7 @@ fn owner_is_available_for_exit_repair_during_the_version_check() {
 
 #[test]
 fn definitive_spawn_failure_settles_before_another_registration() {
-    let (directory, store) = directory(&[]);
+    let (_wall, directory, store) = directory(&[]);
     let spawner = wrapper_owner(&store, 10);
     register_wrapper(&store, || Ok(spawner.clone())).unwrap();
     let mut command = Command::new(directory.path().join("missing-provider"));
@@ -454,7 +454,7 @@ fn definitive_spawn_failure_settles_before_another_registration() {
 
 #[test]
 fn watcher_start_failure_observes_pending_and_settles_under_the_fence() {
-    let (directory, store) = directory(&[]);
+    let (_wall, directory, store) = directory(&[]);
     let owner = wrapper_owner(&store, 10);
     register_wrapper(&store, || Ok(owner.clone())).unwrap();
     let mut command = Command::new(directory.path().join("unused"));
@@ -482,7 +482,7 @@ fn watcher_start_failure_observes_pending_and_settles_under_the_fence() {
 
 #[test]
 fn registration_identifies_without_the_lock_and_rechecks_admission() {
-    let (_directory, store) = directory(&[]);
+    let (_wall, _directory, store) = directory(&[]);
     let original = wrapper_owner(&store, 10);
     register_wrapper(&store, || Ok(original.clone())).unwrap();
     let error = register_wrapper(&store, || {
@@ -497,7 +497,7 @@ fn registration_identifies_without_the_lock_and_rechecks_admission() {
 
 #[test]
 fn reopen_refusal_is_recorded_only_for_the_registered_owner() {
-    let (_directory, store) = directory(&[]);
+    let (_wall, _directory, store) = directory(&[]);
     let owner = wrapper_owner(&store, 10);
     store.write_owner(&owner).unwrap();
     let refusal = || anyhow::anyhow!("conversation already held");
@@ -514,7 +514,7 @@ fn reopen_refusal_is_recorded_only_for_the_registered_owner() {
 #[test]
 fn recorded_wrapper_settlement_errors_keep_the_bootstrap_stderr() {
     for damaged in [CoreRecord::Owner, CoreRecord::Completion] {
-        let (_directory, store) = version_check_fixture();
+        let (_wall, _directory, store) = version_check_fixture();
         let error = wrapper::run_registered(
             &store,
             || Ok(wrapper_owner(&store, 10)),
@@ -545,7 +545,7 @@ fn registration_write_fault_settles_according_to_the_visible_owner() {
         (BEFORE_RENAME, true),
         (BEFORE_RENAME, false),
     ] {
-        let (_directory, store) = directory(&[]);
+        let (_wall, _directory, store) = directory(&[]);
         let wrapper = wrapper_owner(&store, 10);
         let other = wrapper_owner(&store, 20);
         if previous {
@@ -592,7 +592,7 @@ fn spawning_write_fault_settles_before_the_fence_returns() {
         (BEFORE_RENAME, Phase::Pending),
         (AFTER_RENAME, Phase::Spawning),
     ] {
-        let (directory, store) = directory(&[]);
+        let (_wall, directory, store) = directory(&[]);
         let owner = wrapper_owner(&store, 10);
         register_wrapper(&store, || Ok(owner.clone())).unwrap();
         let error = crate::native::session::primitives::with_fault_at(fault, || {
@@ -626,7 +626,7 @@ fn pending_reset_write_fault_preserves_the_spawn_error_and_settles_under_lock() 
         (AFTER_RENAME, Phase::Pending),
         (BEFORE_RENAME, Phase::Spawning),
     ] {
-        let (_directory, store) = directory(&[]);
+        let (_wall, _directory, store) = directory(&[]);
         let owner = wrapper_owner(&store, 10);
         register_wrapper(&store, || Ok(owner.clone())).unwrap();
         let _lock = store.lock().unwrap();
@@ -665,7 +665,7 @@ fn pending_reset_write_fault_preserves_the_spawn_error_and_settles_under_lock() 
 #[test]
 fn fence_owner_write_fault_settles_only_if_the_spawner_is_recorded() {
     for fault in [AFTER_RENAME, BEFORE_RENAME] {
-        let (directory, store) = directory(&[]);
+        let (_wall, directory, store) = directory(&[]);
         let spawner = wrapper_owner(&store, 10);
         let other = wrapper_owner(&store, 20);
         register_wrapper(&store, || Ok(other.clone())).unwrap();

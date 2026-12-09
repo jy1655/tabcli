@@ -2,7 +2,7 @@ use super::*;
 use crate::native::session::Store;
 use crate::native::session::launch::test_support::{
     Change::{self, *},
-    apply, claim_error, pending_launch, status_error, tombstone_error,
+    FixedWall, apply, claim_error, fixed_pending_launch, status_error, tombstone_error,
 };
 use std::{cell::Cell, time::Duration};
 
@@ -22,9 +22,9 @@ enum Outcome {
     ClaimError,
 }
 
-fn directory(changes: &[Change]) -> (tempfile::TempDir, Store, String) {
-    let fixture = pending_launch("session-", &std::env::temp_dir(), Duration::from_secs(30));
-    apply(&fixture.1, changes);
+fn directory(changes: &[Change]) -> (FixedWall, tempfile::TempDir, Store, String) {
+    let fixture = fixed_pending_launch("session-", &std::env::temp_dir(), Duration::from_secs(30));
+    apply(&fixture.2, changes);
     fixture
 }
 
@@ -263,7 +263,7 @@ fn judgment_returns_the_first_failing_fact_in_one_order() {
     let mut failures = Vec::new();
     for (case, changes, own, outcomes) in cases {
         for (policy, outcome) in outcomes {
-            let (_directory, store, token) = directory(&changes);
+            let (_wall, _directory, store, token) = directory(&changes);
             let token = if own { token } else { "another".to_owned() };
             let budget_reads = Cell::new(0);
             let expected = expected(&store, &outcome);
@@ -327,7 +327,7 @@ fn a_launch_without_a_receipt_is_judged_on_status_and_tombstone_alone() {
         Outcome::TombstoneError,
     ));
     for (case, changes, outcome) in cases {
-        let (_directory, store, _) = directory(&changes);
+        let (_wall, _directory, store, _) = directory(&changes);
         let actual = match launching(&store) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(not_pending)) => Err(format!("{not_pending:?}")),
@@ -339,7 +339,7 @@ fn a_launch_without_a_receipt_is_judged_on_status_and_tombstone_alone() {
 
 #[test]
 fn the_bound_surface_names_this_session_or_is_absent() {
-    let (_directory, store, _) = directory(&[]);
+    let (_wall, _directory, store, _) = directory(&[]);
     let id = store
         .directory()
         .file_name()

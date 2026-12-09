@@ -516,8 +516,13 @@ mod tests {
     use super::*;
     use crate::native::session::SessionState;
     use std::time::Duration;
-    fn fixture() -> (tempfile::TempDir, Store, String) {
-        super::super::test_support::pending_launch(
+    fn fixture() -> (
+        super::super::test_support::FixedWall,
+        tempfile::TempDir,
+        Store,
+        String,
+    ) {
+        super::super::test_support::fixed_pending_launch(
             "session-",
             &std::env::temp_dir(),
             Duration::from_secs(30),
@@ -538,7 +543,7 @@ mod tests {
     }
     #[test]
     fn a_herdr_launch_initializes_stages_only_for_the_capture_handoff() {
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         initialize_for_launch(&store, &token, TerminalKind::Herdr).unwrap();
         let observed = observe(&store, super::super::read(&store).unwrap().as_ref());
         // Only the macOS host captures a shell; the Linux bash and Windows PowerShell
@@ -552,7 +557,7 @@ mod tests {
 
     #[test]
     fn admission_forward_progress_and_failure_are_immutable() {
-        let (_dir, store, token) = fixture();
+        let (wall, _dir, store, token) = fixture();
         assert!(matches!(
             observe(&store, None),
             HostObservation::NotRecorded
@@ -562,6 +567,7 @@ mod tests {
         assert_eq!(read(&store).stage, Stage::AwaitingHost);
         admit(&store, &token, identity()).unwrap();
         let before = store.record(CoreRecord::LaunchHost).bytes().unwrap();
+        wall.advance(1);
         assert!(admit(&store, &token, identity()).is_err());
         assert!(admit(&store, "another", identity()).is_err());
         assert_eq!(
@@ -618,7 +624,7 @@ mod tests {
             "spawned",
             "incarnation",
         ] {
-            let (_dir, store, token) = fixture();
+            let (wall, _dir, store, token) = fixture();
             initialize(&store, &token, TerminalKind::WezTerm).unwrap();
             admit(&store, &token, identity()).unwrap();
             let mut id = identity();
@@ -650,6 +656,7 @@ mod tests {
                 _ => unreachable!(),
             }
             let bytes = store.record(CoreRecord::LaunchHost).bytes().unwrap();
+            wall.advance(1);
             assert!(
                 advance(
                     &store,
@@ -684,7 +691,7 @@ mod tests {
     }
     #[test]
     fn historical_observation_uses_receipt_and_session_identity() {
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         initialize(&store, &token, TerminalKind::Iterm2).unwrap();
         std::fs::write(store.record(CoreRecord::TurnClaim).path(), b"later").unwrap();
         assert_eq!(read(&store).claim_token, token);
@@ -711,7 +718,7 @@ mod tests {
     }
     #[test]
     fn decoder_is_bounded_typed_and_reports_future_schema() {
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         initialize(&store, &token, TerminalKind::Iterm2).unwrap();
         let host = read(&store);
         for (key, value) in [
@@ -750,7 +757,7 @@ mod tests {
     }
     #[test]
     fn expired_current_launch_can_record_failure_but_cannot_advance() {
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         initialize(&store, &token, TerminalKind::Iterm2).unwrap();
         admit(&store, &token, identity()).unwrap();
         let mut receipt = super::super::read(&store).unwrap().unwrap();
@@ -922,7 +929,7 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for (case, changes, require_time, expect) in cases {
-            let (_dir, store, token) = fixture();
+            let (_wall, _dir, store, token) = fixture();
             apply(&store, &changes);
             let expected = expect.error(&store);
             let actual = eligible(&store, &token, require_time)
@@ -948,7 +955,7 @@ mod tests {
                 Some("launch host is no longer eligible"),
             ),
         ] {
-            let (_dir, store, token) = fixture();
+            let (_wall, _dir, store, token) = fixture();
             if initialized {
                 initialize(&store, &token, TerminalKind::Iterm2).unwrap();
             }
@@ -964,7 +971,7 @@ mod tests {
     }
     #[test]
     fn concurrent_admission_has_exactly_one_winner() {
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         initialize(&store, &token, TerminalKind::Iterm2).unwrap();
         let barrier = std::sync::Barrier::new(2);
         let wins = std::thread::scope(|scope| {
@@ -974,6 +981,9 @@ mod tests {
                     let store = &store;
                     let token = &token;
                     scope.spawn(move || {
+                        let _wall = super::super::test_support::FixedWall::at(
+                            super::super::test_support::FIXED_WALL_UNIX_MS,
+                        );
                         let mut id = identity();
                         id.pid += n;
                         barrier.wait();
@@ -995,7 +1005,7 @@ mod tests {
     #[test]
     fn record_accepts_exactly_the_registered_launch_host_kinds() {
         assert_eq!(LAUNCH_HOST_NAMES, ["iterm2", "wezterm", "herdr"]);
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         initialize(&store, &token, TerminalKind::Iterm2).unwrap();
         let mut host = serde_json::to_value(read(&store)).unwrap();
         for kind in TerminalKind::ALL {
@@ -1018,7 +1028,7 @@ mod tests {
                 }
             }
         }
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         let error = initialize(&store, &token, TerminalKind::Ghostty).unwrap_err();
         assert!(
             format!("{error:#}").starts_with(
@@ -1043,7 +1053,7 @@ mod tests {
             (TerminalKind::WezTerm, "wezterm"),
             (TerminalKind::Herdr, "herdr"),
         ] {
-            let (_dir, store, token) = fixture();
+            let (_wall, _dir, store, token) = fixture();
             initialize(&store, &token, terminal).unwrap();
             let bytes = store
                 .record(CoreRecord::LaunchHost)
@@ -1065,7 +1075,7 @@ mod tests {
     // own wording, which `observe` and doctor report unchanged.
     #[test]
     fn decoder_refuses_a_terminal_without_a_launch_host_in_serde_wording() {
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         initialize(&store, &token, TerminalKind::Iterm2).unwrap();
         let text = String::from_utf8(
             store
@@ -1163,7 +1173,7 @@ mod tests {
     fn timeline_names_each_launch_host_terminal_and_reports_others_unreadable() {
         let mut actual = Vec::new();
         for case in ["iterm2", "wezterm", "ghostty"] {
-            let (dir, store, token) = fixture();
+            let (_wall, dir, store, token) = fixture();
             crate::native::session::test_support::write_test_manifest(dir.path(), "codex");
             initialize(
                 &store,
@@ -1270,7 +1280,7 @@ mod tests {
     // Only a capture timeout adds a detail to its reason: the budget its record holds.
     #[test]
     fn only_a_capture_timeout_has_a_failure_detail() {
-        let (_dir, store, token) = fixture();
+        let (_wall, _dir, store, token) = fixture();
         initialize(&store, &token, TerminalKind::Iterm2).unwrap();
         let mut host = read(&store);
         host.capture_budget_ms = 9996;
@@ -1296,7 +1306,7 @@ mod tests {
     // entry's time, and the detail holds every other field the doctor evidence holds.
     #[test]
     fn timeline_entry_of_a_failed_record_carries_its_time_and_fields() {
-        let (dir, store, token) = fixture();
+        let (_wall, dir, store, token) = fixture();
         crate::native::session::test_support::write_test_manifest(dir.path(), "codex");
         initialize(&store, &token, TerminalKind::WezTerm).unwrap();
         admit(&store, &token, identity()).unwrap();

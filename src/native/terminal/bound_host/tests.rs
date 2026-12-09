@@ -1,11 +1,11 @@
 use super::super::HerdrSurface;
 use super::*;
 use crate::native::{
-    clock::SystemClock,
+    clock::FakeClock,
     session::{CoreRecord, SessionState, update_status},
 };
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::{cell::Cell, os::unix::fs::PermissionsExt};
 
@@ -18,8 +18,15 @@ fn refusal_log(store: &Store) -> String {
     fs::read_to_string(store.directory().join(launch::LOG)).unwrap()
 }
 
-fn bound_fixture(kind: TerminalKind) -> (tempfile::TempDir, Store, TerminalSession) {
-    let (root, store, _) = launch::test_support::pending_launch(
+fn bound_fixture(
+    kind: TerminalKind,
+) -> (
+    launch::test_support::FixedWall,
+    tempfile::TempDir,
+    Store,
+    TerminalSession,
+) {
+    let (wall, root, store, _) = launch::test_support::fixed_pending_launch(
         "session-host-",
         &std::env::temp_dir(),
         Duration::from_secs(30),
@@ -46,7 +53,7 @@ fn bound_fixture(kind: TerminalKind) -> (tempfile::TempDir, Store, TerminalSessi
         .record(CoreRecord::Terminal)
         .write_json(&surface)
         .unwrap();
-    (root, store, surface)
+    (wall, root, store, surface)
 }
 
 #[test]
@@ -58,11 +65,11 @@ fn a_reused_herdr_host_pid_cannot_record_a_failure() {
         }),
         None,
     ] {
-        let (_root, store, surface) = bound_fixture(TerminalKind::Herdr);
+        let (_wall, _root, store, surface) = bound_fixture(TerminalKind::Herdr);
         let error = run_handoff_with(
             store.directory(),
             TerminalKind::Herdr,
-            &mut SystemClock,
+            &mut FakeClock::new(Instant::now()),
             |bound| {
                 assert_eq!(bound, &surface);
                 assert_eq!(bound.herdr_core().unwrap().host_pid, std::process::id());
@@ -152,11 +159,11 @@ fn refused_directory_stays_empty() {
 
 #[test]
 fn a_bound_herdr_input_failure_settles_while_the_launch_is_still_pending() {
-    let (_root, store, surface) = bound_fixture(TerminalKind::Herdr);
+    let (_wall, _root, store, surface) = bound_fixture(TerminalKind::Herdr);
     let error = run_handoff_with(
         store.directory(),
         TerminalKind::Herdr,
-        &mut SystemClock,
+        &mut FakeClock::new(Instant::now()),
         |bound| {
             assert_eq!(bound, &surface);
             Ok(())
@@ -199,13 +206,13 @@ fn a_late_herdr_handoff_failure_cannot_retire_a_changed_launch() {
         "binding",
         "already recorded",
     ] {
-        let (_root, store, surface) = bound_fixture(TerminalKind::Herdr);
+        let (wall, _root, store, surface) = bound_fixture(TerminalKind::Herdr);
         let receipt = launch::read(&store).unwrap().unwrap();
         let fail = || {
             run_handoff_with(
                 store.directory(),
                 TerminalKind::Herdr,
-                &mut SystemClock,
+                &mut FakeClock::new(Instant::now()),
                 |_| Ok(()),
                 || Ok(()),
                 || -> Result<()> {
@@ -245,6 +252,7 @@ fn a_late_herdr_handoff_failure_cannot_retire_a_changed_launch() {
                 launch::host::HostObservation::Recorded(host)
                 if host.failure.as_ref().is_some_and(|failure| failure.reason == FailureReason::LaunchShellExecFailed)));
             let first = record.bytes().unwrap();
+            wall.advance(1);
             assert_eq!(fail().to_string(), "fixture could not start shell");
             assert_eq!(record.bytes().unwrap(), first);
         } else {
@@ -291,12 +299,12 @@ fn handoff_rechecks_pending_claim_and_exact_binding_before_input_flush() {
         "environment",
         "expired",
     ] {
-        let (_root, store, surface) = bound_fixture(TerminalKind::Herdr);
+        let (_wall, _root, store, surface) = bound_fixture(TerminalKind::Herdr);
         let steps = std::cell::RefCell::new(Vec::new());
         let result = run_handoff_with(
             store.directory(),
             TerminalKind::Herdr,
-            &mut SystemClock,
+            &mut FakeClock::new(Instant::now()),
             |bound| {
                 assert_eq!(bound, &surface);
                 steps.borrow_mut().push("validate");
@@ -355,11 +363,11 @@ fn handoff_rechecks_pending_claim_and_exact_binding_before_input_flush() {
 #[cfg(unix)]
 #[test]
 fn a_tmux_handoff_failure_is_logged_without_a_host_record() {
-    let (_root, store, _) = bound_fixture(TerminalKind::Tmux);
+    let (_wall, _root, store, _) = bound_fixture(TerminalKind::Tmux);
     let error = run_handoff_with(
         store.directory(),
         TerminalKind::Tmux,
-        &mut SystemClock,
+        &mut FakeClock::new(Instant::now()),
         |_| Ok(()),
         || Ok(()),
         || -> Result<()> { bail!("fixture could not start bash") },

@@ -1,4 +1,6 @@
-use super::super::tests::{Pty, bind_fixture, existing, launch_fixture, soon};
+use super::super::tests::{
+    Pty, bind_fixture, existing, fixed_launch_fixture, launch_fixture, soon,
+};
 use super::super::{CREATE_SURFACE_SCRIPT, CreatedSurface, create_with_runner, handle};
 use super::*;
 use crate::native::session::SessionState;
@@ -13,7 +15,7 @@ fn launch_context_does_not_depend_on_terminal_environment() {
         return;
     }
 
-    let directory = launch_fixture();
+    let (_wall, directory) = fixed_launch_fixture();
     let surface = handle(&CreatedSurface {
         tab_id: "t2".into(),
         window_id: "w1".into(),
@@ -197,7 +199,7 @@ fn ghostty_host_probe() {
 }
 #[test]
 fn creation_runs_only_the_host_and_the_start_writes_one_frame_and_no_enter() {
-    let directory = launch_fixture();
+    let (_wall, directory) = fixed_launch_fixture();
     let token = crate::native::session::launch::read(
         &crate::native::session::Reader::open_unchecked(directory.path()),
     )
@@ -261,7 +263,7 @@ fn host_takes_a_frame_from_among_typed_keys_and_only_for_its_pending_bound_launc
         terminal_id: "u2".into(),
     });
     let prepared = || {
-        let directory = launch_fixture();
+        let (wall, directory) = fixed_launch_fixture();
         bind_fixture(directory.path(), &surface);
         launch_command(directory.path(), ". '/launch.sh'", None).unwrap();
         let token = crate::native::session::launch::read(
@@ -270,9 +272,9 @@ fn host_takes_a_frame_from_among_typed_keys_and_only_for_its_pending_bound_launc
         .unwrap()
         .unwrap()
         .claim_token;
-        (directory, token)
+        (wall, directory, token)
     };
-    let (directory, token) = prepared();
+    let (_wall, directory, token) = prepared();
     let path = directory.path();
     // Keys before and after the frame are somebody else's; a frame that has not
     // arrived completely is waited for.
@@ -310,7 +312,7 @@ fn host_takes_a_frame_from_among_typed_keys_and_only_for_its_pending_bound_launc
     use crate::native::session::test_support::TERMINAL_HANDLE_FILE;
     use crate::native::session::{launch, update_status};
     use std::os::unix::fs::PermissionsExt;
-    let (readable_directory, readable_token) = prepared();
+    let (_readable_wall, readable_directory, readable_token) = prepared();
     let script = readable_directory.path().join("ghostty-start.sh");
     assert!(std::fs::symlink_metadata(&script).unwrap().is_file());
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -335,7 +337,7 @@ fn host_takes_a_frame_from_among_typed_keys_and_only_for_its_pending_bound_launc
         "start script is a link",
         "relative directory",
     ] {
-        let (directory, token) = prepared();
+        let (_case_wall, directory, token) = prepared();
         let path = directory.path();
         let binding = path.join(TERMINAL_HANDLE_FILE);
         let mut receipt = launch::read(&crate::native::session::Reader::open_unchecked(path))
@@ -586,7 +588,7 @@ fn verification_reports_the_first_failing_fact_then_the_binding() {
     ];
     let mut failures = Vec::new();
     for (case, changes, binding, expect) in cases {
-        let directory = launch_fixture();
+        let (_wall, directory) = fixed_launch_fixture();
         let path = directory.path();
         let id = path.file_name().unwrap().to_str().unwrap().to_owned();
         bind_fixture(path, &surface);
