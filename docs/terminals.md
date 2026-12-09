@@ -173,10 +173,9 @@ tabcli ask claude --terminal herdr --workspace /path/to/project --prompt "Explai
 When you launch from a verified Herdr terminal that has a pane in a Herdr tab, the app lists the
 new session as a sub-agent under that tab. This also works with an explicit `--terminal herdr`.
 A caller without a pane, such as another TAB session's terminal, has no tab to list it under.
-Open the sub-agent
-to watch the session or answer a provider dialog. From outside Herdr, an explicit launch
-creates a parentless terminal. The returned `attach_command` opens that exact session from a
-shell in either case. Herdr displays a generated `tabcli-<24 hex digits>` name.
+Open the sub-agent to watch the session or answer a provider dialog. From outside Herdr, an
+explicit launch creates a parentless terminal. The returned `attach_command` opens that exact
+session from a shell in either case. Herdr displays a generated `tabcli-<24 hex digits>` name.
 `macos-open-mode` does not affect this layout.
 
 For a temporary tab, run `herdr-app do terminal.keep --terminal <address>` using the local
@@ -270,9 +269,9 @@ tabcli ask pi --terminal herdr --workspace C:\path\to\project --prompt "Explain 
 Launched from a verified Herdr terminal, TAB names the caller as the new terminal's parent, as
 on [macOS and Linux](#herdr-core-on-macos-and-linux): when the caller has a pane in a Herdr tab,
 the app lists the session as a sub-agent under that tab, and the same limits apply when that
-tab closes or the app's `terminal.kill` ends the caller. From outside Herdr, or when TAB cannot verify
-that the command runs inside the caller's terminal, an explicit launch creates a parentless
-terminal.
+tab closes or the app's `terminal.kill` ends the caller. From outside Herdr, or when TAB cannot
+verify that the command runs inside the caller's terminal, an explicit launch creates a
+parentless terminal.
 The terminal runs TAB's launch host, which waits for its binding and then starts the same
 PowerShell 7 root that a managed console runs, so PowerShell 7 must be on the core's `PATH`.
 Pi and Agy keep their Windows input rules (a one-line prompt, their startup checks and
