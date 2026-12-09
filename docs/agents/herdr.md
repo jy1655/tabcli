@@ -32,7 +32,10 @@
   marker, live terminal and program ancestry before setting `parent` and `outlive_parent`.
   With no verified caller, use `no_parent`. A parented terminal appears under its caller in
   the app and counts in hc child waits. hc stores `die_with_parent: false` and `notify: false`
-  in its terminal registry. The created terminal
+  in its terminal registry. Read from Herdr's source, not measured: the app's `terminal.kill`
+  of the caller also ends such a terminal unless it has a pane or a `herdr.space` label
+  (herdr-app 0.1.21 `commands.rs`, `scripts/test-terminal-lifetime`), and closing the caller's
+  tab keeps it only from herdr-app 0.1.18 (its changelog). The created terminal
   is read back on the same connection (argv, launch label, name, live, not kept) with its
   program's PID and birth: `Terminal.pid` is the program's own PID and stays after
   it finishes (measured 2026-11-18). Linux verifies the socket peer with `SO_PEERCRED` and

@@ -192,7 +192,10 @@ TAB pins the local socket, core identity and the created terminal. Later command
 binding even when the caller's `HC_SESSION` or `HC_SOCKET` changes. A replaced or unreachable
 core is not evidence that a terminal is gone. Queries connect without starting a service.
 A parented session counts in the caller's `hc wait --children`. The core does not type child
-notifications into the caller, and the session continues when the caller ends.
+notifications into the caller. Closing the caller's tab keeps the session only with Herdr app
+0.1.18 or newer. Ending the caller with the app's `terminal.kill` command
+(`herdr-app do terminal.kill`) also ends the session, unless the session is shown in a pane.
+Both limits are read from Herdr's source, not measured.
 
 Codex requires stable 0.169.0 or newer here: `--terminal herdr` refuses an older Codex, and
 inside an hc terminal the automatic choice gives it Ghostty (macOS) or tmux (Linux) instead.
@@ -262,7 +265,8 @@ tabcli ask pi --terminal herdr --workspace C:\path\to\project --prompt "Explain 
 
 Launched from a verified Herdr terminal, TAB names the caller as the new terminal's parent, so
 the session is listed as a sub-agent under the caller's tab, as on
-[macOS and Linux](#herdr-core-on-macos-and-linux). From outside Herdr, or when TAB cannot verify
+[macOS and Linux](#herdr-core-on-macos-and-linux), with the same limits when the caller's tab
+closes or the caller is killed. From outside Herdr, or when TAB cannot verify
 that the command runs inside the caller's terminal, an explicit launch creates a parentless
 terminal.
 The terminal runs TAB's launch host, which waits for its binding and then starts the same
