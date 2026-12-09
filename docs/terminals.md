@@ -226,9 +226,8 @@ keeps its handle and a later close finishes it.
 If the recorded core reports the local terminal address absent while the owner is still live,
 explicit close on macOS and Linux can end the attested owner's foreground process group.
 On Windows, TAB can end the session's recorded provider process and wrapper after verifying
-their identities. Ending the wrapper ends every process that is then in its job: the provider,
-a provider behind a shim and, by default, the processes they start (see
-[the session's job](#requirements-and-first-run-prompts)).
+their identities. Ending the wrapper ends every process that is then in the session's job (see
+[Current Windows Surface Boundary](agents/windows.md)).
 
 If TAB cannot verify a live owner and refuses to close a running terminal, wait for it to
 finish or end it on the recorded core, then run `tabcli close-session <session> --explicit`.
@@ -418,13 +417,15 @@ workspace trust, look at the managed surface and decide whether to trust that di
 not treat an empty screen as proof of trust, blindly press Enter, or resend input whose receipt is
 uncertain.
 
-On native Windows a session's wrapper enters a job before it starts the provider, so the
-provider is in the job, and by default so is a process that a process in the job starts
-([job objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)). A breakaway
+On native Windows a session's wrapper enters a job before it starts the provider. A breakaway
 request from a process in the job fails, or leaves the program in the job. When the wrapper
 ends, after its provider has exited or in any other way, such as a close or ending it yourself,
-Windows ends every process that is then in the job, including programs the provider left
-running. A session whose wrapper is from an earlier release has no such job.
+Windows ends every process that is then in the job (see
+[Current Windows Surface Boundary](agents/windows.md)). Measured on 2026-12-09 (Windows 11
+26200): a TAB session that a managed session's shell started in the console window form was in
+the outer session's job and ended with it; started as a Windows Terminal tab or as a Herdr
+terminal, it was outside that job and kept running. A session whose wrapper is from an earlier
+release has no such job.
 
 Agy's terminal fallback needs provider-owned readiness and a receipt (#43, #48). See the
 [Agy paste requirements](agents/agy.md). Readiness requires startup and a quiet

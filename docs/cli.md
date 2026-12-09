@@ -1842,8 +1842,8 @@ recorded provider could still be running and cannot be verified, close refuses b
 either process and keeps the terminal handle.
 If wrapper exit cannot be confirmed, the refusal reports any confirmed provider stop and the
 handle stays available for a retry. On Windows, ending the wrapper also ends every process that
-is then in the job it entered before starting the provider: the provider and, by default, the
-processes it starts. With a wrapper of an earlier release they may survive.
+is then in the session's job (see [Current Windows Surface Boundary](agents/windows.md)); a
+wrapper of an earlier release enters no such job.
 
 While a native session is `launching` with no surface handle and a pending launch deadline still in the
 future, close refuses without changing the session or its claim:

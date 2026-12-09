@@ -11,14 +11,14 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::SYNCHRONIZE,
     System::Threading::{
-        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, OpenProcess,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess,
         PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW,
         TerminateProcess, WaitForSingleObject,
     },
@@ -37,11 +37,12 @@ const ORPHAN_BACKSTOP: Duration = Duration::from_secs(600);
 // holds it, lets them go.
 const HOLD: &str = "hold";
 
-// The provider the wrapper spawned, published by its spawn callback while it holds the `Child`.
-static PROVIDER: AtomicU32 = AtomicU32::new(0);
+// The wrapper's own handle to the provider it spawned, published by its spawn callback while it
+// holds the `Child`. The test takes the process through it, so that it ends no other process.
+static PROVIDER: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn provider_spawned(child: &std::process::Child) {
-    PROVIDER.store(child.id(), Ordering::SeqCst);
+    PROVIDER.store(child.as_raw_handle() as usize, Ordering::SeqCst);
 }
 
 fn test_name() -> &'static str {
@@ -253,21 +254,31 @@ fn a_wrapper_ended_at_the_first_point_its_provider_exists_takes_the_provider_wit
         "the wrapper did not reach its provider; launch log: {}",
         fs::read_to_string(directory.join("launch.log")).unwrap_or_default()
     );
-    // The wrapper still holds the provider's `Child`, so no other process can have its PID.
-    let pid = fs::read_to_string(shared.join("started"))
+    // The provider, taken through the wrapper's own handle to it: a wrapper that has ended has no
+    // handle table, and the duplication fails instead of naming another process.
+    let published = fs::read_to_string(shared.join("started"))
         .unwrap()
         .trim()
-        .parse::<u32>()
+        .parse::<usize>()
         .unwrap();
-    assert_ne!(pid, 0, "the wrapper published no provider");
-    let handle = unsafe {
-        OpenProcess(
-            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-            0,
-            pid,
-        )
-    };
-    assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+    assert_ne!(published, 0, "the wrapper published no provider");
+    let mut handle: HANDLE = std::ptr::null_mut();
+    assert_ne!(
+        unsafe {
+            DuplicateHandle(
+                wrapper.0.as_raw_handle(),
+                published as HANDLE,
+                GetCurrentProcess(),
+                &mut handle,
+                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                0,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
     let provider = held
         .provider
         .insert(unsafe { OwnedHandle::from_raw_handle(handle) });

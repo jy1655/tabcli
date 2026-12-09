@@ -32,9 +32,8 @@ use windows_sys::Win32::{
             CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
             EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
             LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-            WaitForSingleObject,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
@@ -396,14 +395,9 @@ fn exit_code(process: &OwnedHandle) -> u32 {
     code
 }
 
+// Opened only to wait for its end: the test terminates no process it did not create.
 fn open(pid: u32) -> OwnedHandle {
-    let handle = unsafe {
-        OpenProcess(
-            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-            0,
-            pid,
-        )
-    };
+    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
     unsafe { OwnedHandle::from_raw_handle(handle) }
 }
@@ -459,12 +453,9 @@ fn what_the_provider_left_running_ends_when_its_wrapper_has_ended() {
         "launch log: {}",
         fs::read_to_string(session.directory.join("launch.log")).unwrap_or_default()
     );
-    // Still not released: only the job can have ended it.
+    // Still not released: only the job can have ended it. Releasing it lets it go otherwise.
     let ended = exits_within(background.as_raw_handle(), Duration::from_secs(5));
     session.release(BACKGROUND_HOLD);
-    if !ended {
-        unsafe { TerminateProcess(background.as_raw_handle(), 1) };
-    }
     assert!(
         ended,
         "the program the provider left running outlived its wrapper"
