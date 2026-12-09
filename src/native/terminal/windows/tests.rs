@@ -2,7 +2,7 @@ use super::security::private_sddl;
 use super::{
     build_console_input_records, console_command_line, console_creation_flags,
     open_recorded_incarnation, query_process_identity, query_process_identity_from_handle,
-    resolve_executable_from_path, verify_control_process_identity, verify_process_identity,
+    resolve_executable_from_path, verify_process_identity,
 };
 use crate::native::clock::FakeClock;
 use crate::native::console_control;
@@ -275,13 +275,11 @@ fn verified_control_handle_retains_the_exact_process_object_after_exit() {
 }
 
 #[test]
-fn invalid_console_pid_is_an_error_for_verify_retain_terminate_and_wait() {
+fn invalid_console_pid_is_an_error_for_retain_and_terminate() {
     let identity = query_process_identity(std::process::id()).unwrap();
     for error in [
-        verify_control_process_identity(0, &identity).unwrap_err(),
         open_recorded_incarnation(0, &identity).unwrap_err(),
         super::terminate_by_identity(0, &identity, Instant::now()).unwrap_err(),
-        super::wait_for_console_process_exit(0, &identity).unwrap_err(),
     ] {
         assert_eq!(
             error.root_cause().to_string(),
@@ -291,15 +289,13 @@ fn invalid_console_pid_is_an_error_for_verify_retain_terminate_and_wait() {
 }
 
 #[test]
-fn conflicting_console_image_fails_verify_retain_terminate_and_wait() {
+fn conflicting_console_image_fails_retain_and_terminate() {
     let (mut root, _pinned) = private_console_process();
     let mut identity = query_process_identity(root.id()).unwrap();
     identity.executable_path.push_str(".different");
     for error in [
-        verify_control_process_identity(root.id(), &identity).unwrap_err(),
         open_recorded_incarnation(root.id(), &identity).unwrap_err(),
         super::terminate_by_identity(root.id(), &identity, Instant::now()).unwrap_err(),
-        super::wait_for_console_process_exit(root.id(), &identity).unwrap_err(),
     ] {
         assert_eq!(
             error.root_cause().to_string(),
@@ -321,10 +317,108 @@ fn missing_console_process_converges_to_the_standard_missing_result() {
         creation_time: 0,
         executable_path: String::new(),
     };
-    assert!(!verify_control_process_identity(pid, &identity).unwrap());
     assert!(open_recorded_incarnation(pid, &identity).unwrap().is_none());
     super::terminate_by_identity(pid, &identity, Instant::now()).unwrap();
-    super::wait_for_console_process_exit(pid, &identity).unwrap();
+}
+
+thread_local! {
+    static REFUSE_IDENTITY_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENDING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+// Runs the armed trigger once, at whichever the exit wait reaches first: a refused image-path
+// query or the start of the blocking wait.
+fn trigger_ending() {
+    if let Some(trigger) = ENDING.with(|slot| slot.borrow_mut().take()) {
+        trigger();
+    }
+}
+
+// Asked by every image-path query: whether it is refused with access denied on this thread.
+// Each refusal is counted.
+pub(super) fn identity_reads_refused() -> bool {
+    let refused = REFUSE_IDENTITY_READS.with(std::cell::Cell::get);
+    if refused {
+        REFUSED_READS.with(|count| count.set(count.get() + 1));
+        trigger_ending();
+    }
+    refused
+}
+
+// Raised by the close's exit wait just before it starts.
+pub(super) fn before_console_exit_wait() {
+    trigger_ending();
+}
+
+// While it is held, every image-path query of this thread is refused with access denied, as
+// Windows refuses one of a process that is ending, and counted, and `then` runs once, from
+// inside the exit wait (see `trigger_ending`).
+struct IdentityReadsRefused;
+
+impl IdentityReadsRefused {
+    fn new(then: impl FnOnce() + 'static) -> Self {
+        REFUSE_IDENTITY_READS.with(|refused| refused.set(true));
+        REFUSED_READS.with(|count| count.set(0));
+        ENDING.with(|slot| *slot.borrow_mut() = Some(Box::new(then)));
+        Self
+    }
+
+    // The image-path queries refused since it was taken.
+    fn refused_reads(&self) -> usize {
+        REFUSED_READS.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for IdentityReadsRefused {
+    fn drop(&mut self) {
+        REFUSE_IDENTITY_READS.with(|refused| refused.set(false));
+        ENDING.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+// The exit wait of this revision for a process held open, with its PID and recorded identity.
+fn wait_for_exit_of(
+    _pid: u32,
+    _identity: &super::WindowsProcessIdentity,
+    held: &OwnedHandle,
+) -> anyhow::Result<()> {
+    super::wait_for_console_process_exit(held)
+}
+
+// Windows can refuse the identity read of a process that is ending (access denied for its image
+// path, seen on the Windows CI runner, #497). The close's exit wait reads no identity: it waits
+// on the handle the close holds. The child still runs when the wait is entered and is ended from
+// inside it, at the first refused image-path query or at the start of the blocking wait,
+// whichever comes first; the wait must then succeed without having queried an image path.
+#[test]
+fn the_exit_wait_reads_no_identity_of_the_process_it_waits_for() {
+    let (mut exiting, _pin) = private_console_process();
+    let pid = exiting.id();
+    let identity = query_process_identity(pid).unwrap();
+    let held = listed(pid).handle;
+    let refused = IdentityReadsRefused::new(move || end_now(pid));
+    assert!(
+        exiting.try_wait().unwrap().is_none(),
+        "the child ended before the wait"
+    );
+    wait_for_exit_of(pid, &identity, &held).unwrap();
+    assert_eq!(refused.refused_reads(), 0, "the wait read an identity");
+    assert_eq!(exiting.wait().unwrap().code(), Some(7));
+}
+
+// A held process that does not exit within five seconds times out, with nothing about an
+// identity read in the failure.
+#[test]
+fn the_exit_wait_times_out_on_a_held_process_that_does_not_exit() {
+    let (running, _pin) = private_console_process();
+    let held = listed(running.id()).handle;
+    let _refused = IdentityReadsRefused::new(|| {});
+    let error = super::wait_for_console_process_exit(&held).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "managed Windows console did not close within 5 seconds"
+    );
 }
 
 // A PID that names a process created at another time is a reused PID: the recorded
@@ -976,7 +1070,6 @@ fn listed(pid: u32) -> super::ConsoleProcess {
 fn anchor(pid: u32, owner: bool) -> super::ConsoleAnchor {
     super::ConsoleAnchor {
         pid,
-        identity: query_process_identity(pid).unwrap(),
         process: listed(pid).handle,
         owner,
     }

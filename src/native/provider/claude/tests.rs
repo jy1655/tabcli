@@ -5,28 +5,30 @@ use crate::native::session::{Store, turn};
 use crate::native::terminal;
 use std::{path::PathBuf, time::Duration};
 
-#[test]
-fn git_probe_drops_caller_session_environment() {
-    crate::native::process_env::tests::assert_helper_environment(
-        &super::trust::git_workspace_command(std::path::Path::new("/workspace")).unwrap(),
-        &[],
-    );
-}
-
-// The key Claude's launch-dialog policy gives a screen for a launch without bypass.
-#[cfg(windows)]
-fn launch_dialog_key(screen: &str, workspace: &std::path::Path) -> Option<terminal::DialogKey> {
+// The key Claude's launch-dialog policy gives a screen after recording its launch scope.
+pub(super) fn scoped_dialog_key(
+    screen: &str,
+    workspace: &std::path::Path,
+    bypass: bool,
+) -> Option<terminal::DialogKey> {
     use crate::native::consent::{Bypass, LaunchDialogSupport, LaunchFacts};
+    let session = tempfile::tempdir().unwrap();
+    trust::record_dialog_scope(session.path(), workspace).unwrap();
     let LaunchDialogSupport::Answered(answerer) = ADAPTER.launch_dialog() else {
         panic!("Claude answers its launch dialog");
     };
     answerer
         .policy(LaunchFacts {
-            directory: std::path::Path::new("unused"),
+            directory: session.path(),
             workspace,
-            bypass: Bypass::Off,
+            bypass: if bypass { Bypass::On } else { Bypass::Off },
         })
         .dialog_key(screen)
+}
+
+#[cfg(windows)]
+fn launch_dialog_key(screen: &str, workspace: &std::path::Path) -> Option<terminal::DialogKey> {
+    scoped_dialog_key(screen, workspace, false)
 }
 
 #[cfg(windows)]
@@ -178,15 +180,15 @@ fn workspace_trust_and_dialog_require_the_exact_workspace() {
         "Accessing workspace:\n{key}\nQuick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.\nClaude Code'll be able to read, edit, and execute files here.\nSecurity guide\n❯ No, exit\nYes, I trust this folder\nEnter to confirm · Esc to cancel"
     );
     assert_eq!(
-        trust::dialog_key(&screen, &workspace, false),
+        scoped_dialog_key(&screen, &workspace, false),
         Some(terminal::DialogKey::DownEnter)
     );
     assert_eq!(
-        trust::dialog_key(&screen, &workspace.join("child"), false),
+        scoped_dialog_key(&screen, &workspace.join("child"), false),
         None
     );
     assert_eq!(
-        trust::dialog_key(&(screen.clone() + "\nAllow Bash?"), &workspace, false),
+        scoped_dialog_key(&(screen.clone() + "\nAllow Bash?"), &workspace, false),
         None
     );
     // Claude 2.1.322: a folder whose settings pre-approve tool permissions adds a paragraph.
@@ -195,18 +197,18 @@ fn workspace_trust_and_dialog_require_the_exact_workspace() {
     let with_notice =
         |notice: &str| screen.replace("Security guide", &format!("{notice}Security guide"));
     let pre_approved = with_notice(notice);
-    assert_eq!(trust::dialog_key(&pre_approved, &workspace, false), None);
+    assert_eq!(scoped_dialog_key(&pre_approved, &workspace, false), None);
     assert_eq!(
-        trust::dialog_key(&pre_approved, &workspace, true),
+        scoped_dialog_key(&pre_approved, &workspace, true),
         Some(terminal::DialogKey::DownEnter)
     );
     assert_eq!(
-        trust::dialog_key(&screen, &workspace, true),
+        scoped_dialog_key(&screen, &workspace, true),
         Some(terminal::DialogKey::DownEnter)
     );
     // A bare tool name is a permission too.
     assert_eq!(
-        trust::dialog_key(
+        scoped_dialog_key(
             &with_notice(&notice.replace("Read(//Users/example/.tool/pending/**)", "WebSearch")),
             &workspace,
             true
@@ -214,7 +216,7 @@ fn workspace_trust_and_dialog_require_the_exact_workspace() {
         Some(terminal::DialogKey::DownEnter)
     );
     assert_eq!(
-        trust::dialog_key(&pre_approved, &workspace.join("child"), true),
+        scoped_dialog_key(&pre_approved, &workspace.join("child"), true),
         None
     );
     for changed in [
@@ -239,7 +241,7 @@ fn workspace_trust_and_dialog_require_the_exact_workspace() {
         notice.replace("Read(//Users/example/.tool/pending/code/**)", "(x)"),
     ] {
         assert_eq!(
-            trust::dialog_key(&with_notice(&changed), &workspace, true),
+            scoped_dialog_key(&with_notice(&changed), &workspace, true),
             None,
             "{changed}"
         );
@@ -263,7 +265,7 @@ fn workspace_trust_and_dialog_require_the_exact_workspace() {
         child_key
     };
     let child_screen = screen.replace(&key, &child_key);
-    assert_eq!(trust::dialog_key(&child_screen, &child, false), None);
+    assert_eq!(scoped_dialog_key(&child_screen, &child, false), None);
     assert_eq!(
         ADAPTER.workspace_trust(&child, &env, None).unwrap(),
         Trust::Absent
@@ -297,7 +299,7 @@ fn workspace_trust_and_dialog_require_the_exact_workspace() {
             .success()
     );
     assert_eq!(
-        trust::dialog_key(&child_screen, &child, false),
+        scoped_dialog_key(&child_screen, &child, false),
         Some(terminal::DialogKey::DownEnter)
     );
     std::fs::write(&store, b"{\"projects\":[]}").unwrap();
@@ -709,16 +711,42 @@ fn input_admission_refuses_before_messaging_and_journals_not_sent() {
     }
 }
 
-// The watcher of a plan whose completion arrives through the hook alone: starting it on a
-// directory that does not exist succeeds, stopping it succeeds, and the directory is left
-// as it was, so nothing ran.
-fn assert_no_op_watcher(watcher: Box<dyn crate::native::provider::CompletionWatcher>) {
-    assert_eq!(format!("{watcher:?}"), "NoWatcher");
-    let root = tempfile::tempdir().unwrap();
-    let absent = root.path().join("absent-session");
-    let active = watcher.start(&absent).unwrap();
+fn assert_pre_spawn_scope(
+    watcher: Box<dyn crate::native::provider::CompletionWatcher>,
+    directory: &Path,
+    replace_manifest: impl FnOnce(&Path),
+) {
+    let reader = Reader::open_unchecked(directory);
+    let record = reader.private("claude-dialog-scope.json");
+    let workspace = reader.manifest().unwrap().workspace;
+    assert!(record.bytes().unwrap().is_none());
+    replace_manifest(reader.record(CoreRecord::Manifest).path());
+    let active = watcher.start(directory).unwrap();
     active.stop().unwrap();
-    assert!(!absent.exists());
+    assert_eq!(
+        record.json::<serde_json::Value>().unwrap(),
+        serde_json::json!({
+            "schema": 1,
+            "workspace": workspace,
+            "scope": "no_repository"
+        })
+    );
+}
+
+fn replace_manifest_with_symlink(path: &Path) {
+    let target = path.with_extension("original");
+    std::fs::rename(path, &target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, path).unwrap();
+}
+
+fn replace_manifest_with_fifo(path: &Path) {
+    std::fs::remove_file(path).unwrap();
+    #[cfg(unix)]
+    {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
 }
 
 #[test]
@@ -1498,6 +1526,7 @@ fn resume_plan_uses_the_official_resume_with_private_settings_and_managed_name_o
         ResumeContext {
             bridge_executable: Path::new("/opt/agent-bridge"),
             directory: &session,
+            workspace: &session,
             provider_session_id: REOPEN_TEST_CONVERSATION,
             yolo: false,
             model: None,
@@ -1522,7 +1551,7 @@ fn resume_plan_uses_the_official_resume_with_private_settings_and_managed_name_o
             session.join("claude-question-mod").into_os_string(),
         ]
     );
-    assert_no_op_watcher(plan.watcher);
+    assert_pre_spawn_scope(plan.watcher, &session, replace_manifest_with_fifo);
     assert_eq!(plan.environment_removals, claude_launch_removals());
     for forbidden in [
         "--dangerously-skip-permissions",
@@ -1552,6 +1581,7 @@ fn resume_is_refused_off_native_windows_and_for_non_uuid_identity() {
         ResumeContext {
             bridge_executable: Path::new("/opt/agent-bridge"),
             directory: &session,
+            workspace: &session,
             provider_session_id: REOPEN_TEST_CONVERSATION,
             yolo: false,
             model: None,
@@ -1687,7 +1717,7 @@ fn launch_plan_is_the_complete_command_for_every_policy_and_platform() {
                         LaunchContext {
                             bridge_executable: Path::new("/opt/agent-bridge"),
                             directory: &directory,
-                            workspace: root.path(),
+                            workspace: &directory,
                             title: "Claude test",
                             prompt: "claude prompt",
                             yolo,
@@ -1723,7 +1753,7 @@ fn launch_plan_is_the_complete_command_for_every_policy_and_platform() {
                         InitialPromptDisposition::AwaitingDelivery,
                         "{label}"
                     );
-                    assert_no_op_watcher(plan.watcher);
+                    assert_pre_spawn_scope(plan.watcher, &directory, replace_manifest_with_symlink);
                     assert_eq!(plan.environment_removals, claude_launch_removals());
                     // Claude puts no trust-bearing option in its command: its spawn reads no
                     // consent, as 0.4.49 admitted it.
@@ -1755,6 +1785,7 @@ fn resume_plan_is_the_complete_command_for_every_policy() {
                     ResumeContext {
                         bridge_executable: Path::new("/opt/agent-bridge"),
                         directory: &session,
+                        workspace: &session,
                         provider_session_id: REOPEN_TEST_CONVERSATION,
                         yolo,
                         model,

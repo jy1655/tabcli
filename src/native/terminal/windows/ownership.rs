@@ -44,7 +44,6 @@ pub(in crate::native) enum OwnerAtClose {
     /// handle is dropped.
     Live {
         pid: u32,
-        identity: super::WindowsProcessIdentity,
         process: std::os::windows::io::OwnedHandle,
     },
 }
@@ -95,11 +94,7 @@ fn owner_at_close_with(
     // identity without its creation time or image as another creation, and the owner can
     // end, and its PID be reused, after the attestation.
     match super::open_recorded_incarnation(pid, &identity) {
-        Ok(Some(process)) => OwnerAtClose::Live {
-            pid,
-            identity,
-            process,
-        },
+        Ok(Some(process)) => OwnerAtClose::Live { pid, process },
         Ok(None) => OwnerAtClose::Ended,
         Err(error) => unverified(format!("{error:#}")),
     }
@@ -213,15 +208,10 @@ mod tests {
             ended(&format!("bound to {session:?}"));
         }
         store.write_owner(&bound).unwrap();
-        let OwnerAtClose::Live {
-            pid: live,
-            identity: verified,
-            ..
-        } = owner_at_close(&directory)
-        else {
+        let OwnerAtClose::Live { pid: live, .. } = owner_at_close(&directory) else {
             panic!("the verified live owner was not found");
         };
-        assert_eq!((live, verified), (pid, identity.clone()));
+        assert_eq!(live, pid);
 
         let mut reused = identity.clone();
         reused.creation_time += 1;

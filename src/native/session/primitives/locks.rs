@@ -69,6 +69,41 @@ pub(in crate::native) struct TurnClaimLock {
     _file: File,
 }
 
+#[cfg(test)]
+type ReleaseHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_TURN_CLAIM_RELEASE: std::cell::RefCell<Option<ReleaseHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::native) fn with_turn_claim_release_hook<T>(
+    hook: impl FnOnce() + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<ReleaseHook>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AFTER_TURN_CLAIM_RELEASE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(AFTER_TURN_CLAIM_RELEASE.with(|slot| slot.replace(Some(Box::new(hook)))));
+    run()
+}
+
+#[cfg(test)]
+impl Drop for TurnClaimLock {
+    fn drop(&mut self) {
+        let hook = AFTER_TURN_CLAIM_RELEASE.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            self._file.unlock().expect("release the lifecycle lock");
+            hook();
+        }
+    }
+}
+
 impl TurnClaimLock {
     pub(in crate::native) fn for_reopen(directory: &Path, end: std::time::Instant) -> Result<Self> {
         use crate::native::session_start::deadline;

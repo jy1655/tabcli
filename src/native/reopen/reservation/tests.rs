@@ -677,6 +677,7 @@ fn non_claude_sources_are_refused_with_each_adapters_own_reason() {
                 support.prepare(provider::ResumeContext {
                     bridge_executable: Path::new("/opt/agent-bridge"),
                     directory: root.path(),
+                    workspace: root.path(),
                     provider_session_id: REOPEN_TEST_CONVERSATION,
                     yolo: false,
                     model: None,

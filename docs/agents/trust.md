@@ -42,11 +42,16 @@
   "Trust and continue".
 - Claude's trust store supplies an exact source only for an accepted workspace entry whose
   scope TAB then verifies. Granting another provider's consent to Claude also requires exact
-  scope. A regular `.git` file makes the launch folder its own top level without a Git
-  process. TAB does not read Git configuration for this rule, so `core.worktree` does not
-  move the top level it uses. For a `.git` directory, an ancestor's `.git` entry requires Git
-  to identify the top level. TAB refuses scope if the launch folder's `.git` is a link or
-  another special file.
+  scope. A launch folder with its own `.git` directory or regular `.git` file has exact scope
+  for store evidence. With no local `.git` entry, the nearest ancestor with one sets the scope.
+  A folder with no such ancestor has exact scope. TAB refuses scope if the launch folder's
+  `.git` is a link or another special file. Scope depends on filesystem entries alone. TAB
+  runs no Git process and uses neither ambient `GIT_*` variables nor repository configuration.
+- TAB records Claude's launch-dialog scope once before spawning Claude, and later scope
+  observations can only withdraw eligibility for an automatic answer for the rest of that wait.
+  TAB does not see a change to a `.git` entry in the launch folder or one of its ancestors
+  that occurs after the record is written and is undone before the next scope observation,
+  and these checks do not defend against a writer in those folders during launch.
 - On Windows, a Codex grant requires a project key matching the folder spelling up to ASCII letter case.
   A folder has a second spelling where Codex keeps the verbatim form of its canonical path:
   `\\?\UNC\server\share\…` for every share (`\\server\share\…`), and `\\?\C:\…` for a drive path

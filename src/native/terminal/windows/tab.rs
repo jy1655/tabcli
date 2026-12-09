@@ -626,6 +626,48 @@ impl RootHold {
     }
 }
 
+// For tests of what runs below a tab's root: the job the host creates its root in, holding a
+// process that has not started anything yet. The caller keeps it for as long as the root runs.
+#[cfg(test)]
+pub(in crate::native::terminal) struct TestRootHold(RootHold);
+
+#[cfg(test)]
+impl TestRootHold {
+    pub(in crate::native::terminal) fn hold(root: &std::process::Child) -> Result<Self> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        let hold = RootHold::new()?;
+        if unsafe { AssignProcessToJobObject(hold.job.as_raw_handle(), root.as_raw_handle()) } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to put the root in the job that holds it");
+        }
+        Ok(Self(hold))
+    }
+
+    // What the host does once its root runs.
+    pub(in crate::native::terminal) fn release(&self) -> Result<()> {
+        self.0.release()
+    }
+
+    pub(in crate::native::terminal) fn holds(&self, process: &impl AsRawHandle) -> bool {
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        let mut member = 0;
+        assert_ne!(
+            unsafe {
+                IsProcessInJob(
+                    process.as_raw_handle(),
+                    self.0.job.as_raw_handle(),
+                    &mut member,
+                )
+            },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        member != 0
+    }
+}
+
 // Creates the root suspended, offers it, and starts it once the launcher has accepted the
 // offer. `None` when the attempt was cancelled or ran out of time. The root is ended
 // before it ran in that case and in every error.

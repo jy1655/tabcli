@@ -625,30 +625,24 @@ fn a_main_working_tree_that_only_claude_trusts_still_gives_inheritance() {
     );
 }
 
-// The screen is a necessary condition only, never consent. Claude's store lists the main working
-// tree, but Claude's own reader refuses it as an exact folder: a repository above it makes the
-// reader ask Git, which cannot read this repository's format. The worktree inherits nothing and
-// nothing is recorded for the main working tree; once the reader accepts it, the same store
-// gives inheritance.
+// The screen is a necessary condition only. If the main tree loses its .git directory
+// after the registration check, its enclosing repository prevents an exact Claude grant.
 #[test]
 fn a_main_working_tree_that_a_store_lists_but_its_reader_refuses_gives_nothing() {
     let (temp, fixture, git) = worktree_setup();
     let root = temp.path().canonicalize().unwrap();
     trust(&fixture, FirstPartyCli::Claude, &git.repository);
-    let config = git.repository.join(".git/config");
-    let mut text = fs::read_to_string(&config).unwrap();
-    text.push_str("[core]\n\trepositoryformatversion = 99\n");
-    fs::write(&config, text).unwrap();
     fs::create_dir(root.join(".git")).unwrap();
-    assert!(
-        provider::workspace_trust(FirstPartyCli::Claude, &git.repository, &fixture.env, None)
-            .is_err()
-    );
+    after_main_identified(|main| fs::rename(main.join(".git"), main.join("git-saved")).unwrap());
     let assessment = assess_with(temp.path(), &git.worktree, &fixture.env).unwrap();
     assert_eq!(assessment.state, "unverified");
     assert_eq!(assessment.repository_root, None);
     assert!(!record_path(temp.path(), &git.repository).exists());
-    fs::remove_dir(root.join(".git")).unwrap();
+    fs::rename(
+        git.repository.join("git-saved"),
+        git.repository.join(".git"),
+    )
+    .unwrap();
     let assessment = assess_with(temp.path(), &git.worktree, &fixture.env).unwrap();
     assert_eq!(assessment.state, "verified");
     assert_eq!(assessment.detail, INHERITED_DETAIL);

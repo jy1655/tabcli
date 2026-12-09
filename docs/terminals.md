@@ -226,8 +226,8 @@ keeps its handle and a later close finishes it.
 If the recorded core reports the local terminal address absent while the owner is still live,
 explicit close on macOS and Linux can end the attested owner's foreground process group.
 On Windows, TAB can end the session's recorded provider process and wrapper after verifying
-their identities. Windows has no foreground process group and TAB places the interactive
-provider in no job object, so descendants can keep running, including a provider behind a shim.
+their identities. Ending the wrapper ends every process that is then in the session's job (see
+[Current Windows Surface Boundary](agents/windows.md)).
 
 If TAB cannot verify a live owner and refuses to close a running terminal, wait for it to
 finish or end it on the recorded core, then run `tabcli close-session <session> --explicit`.
@@ -417,6 +417,16 @@ workspace trust, look at the managed surface and decide whether to trust that di
 not treat an empty screen as proof of trust, blindly press Enter, or resend input whose receipt is
 uncertain.
 
+On native Windows a session's wrapper enters a job before it starts the provider. A breakaway
+request from a process in the job fails, or leaves the program in the job. When the wrapper
+ends, after its provider has exited or in any other way, such as a close or ending it yourself,
+Windows ends every process that is then in the job (see
+[Current Windows Surface Boundary](agents/windows.md)). Measured on 2026-12-09 (Windows 11
+26200): a TAB session that a managed session's shell started in the console window form was in
+the outer session's job and ended with it; started as a Windows Terminal tab or as a Herdr
+terminal, it was outside that job and kept running. A session whose wrapper is from an earlier
+release has no such job.
+
 Agy's terminal fallback needs provider-owned readiness and a receipt (#43, #48). See the
 [Agy paste requirements](agents/agy.md). Readiness requires startup and a quiet
 period, plus redraw on Windows; there is no additional reload window. If input is withheld because
@@ -589,7 +599,8 @@ window, so it does not bring the closed empty object back. See the
 
 On Windows, an owned close ends the processes it finds in the managed console. It ends a remaining attested
 tab host last, with a successful exit, so Windows Terminal does not retain a failed tab. A process
-started during close can escape that enumeration; this limit applies to both surface forms. TAB
+started during close can escape that enumeration; this limit applies to both surface forms, and
+one in the session's job still ends when the wrapper ends. TAB
 ends an unattached root directly only when its records show that the wrapper never ran and its
 process identity still matches. The records must have no owner and no recorded spawn attempt;
 unreadable launch evidence does not qualify. Failure to attach alone is insufficient.

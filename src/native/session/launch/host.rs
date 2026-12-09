@@ -2,6 +2,8 @@
 //! attribute history to the receipt, never to a later live claim.
 use super::Record;
 use super::pending::{self, Expiry};
+#[cfg(any(target_os = "macos", test))]
+use crate::native::session::TurnClaimLock;
 use crate::native::session::primitives::unix_ms;
 use crate::native::session::{CoreRecord, Reader, Store, record};
 use crate::native::terminal::TerminalKind;
@@ -295,6 +297,36 @@ impl std::fmt::Display for ReceiptExpired {
 
 impl std::error::Error for ReceiptExpired {}
 
+/// A known host diagnosis whose record write could not be confirmed.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+pub(in crate::native) struct FailureWrite {
+    pub(in crate::native) reason: FailureReason,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl std::fmt::Display for FailureWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recording launch host failure ({})", self.reason.word())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl std::error::Error for FailureWrite {}
+
+#[cfg(any(target_os = "macos", test))]
+const FAILURE_WRITE_LOG: &str = "launch_host_failure_write_failed ";
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Serialize)]
+struct FailureWriteLog {
+    terminal: TerminalKind,
+    stage: Stage,
+    reason: FailureReason,
+    host_updated_unix_ms: u128,
+    error: String,
+}
+
 // The Pending launch of `token`; `require_time` adds the receipt's deadline.
 fn eligible(store: &Store, token: &str, require_time: bool) -> Result<Record> {
     let receipt = super::read(store)?.context("missing launch receipt")?;
@@ -400,39 +432,70 @@ pub(in crate::native) fn fail_bound_herdr(
 
 // `current` and the stage writers below serve the macOS capture host.
 #[cfg(any(target_os = "macos", test))]
-fn current(store: &Store, token: &str, require_time: bool) -> Result<HostRecord> {
+fn current(store: &Store, token: &str, require_time: bool) -> Result<(Record, HostRecord)> {
     let receipt = eligible(store, token, require_time)?;
     match observe(store, Some(&receipt)) {
-        HostObservation::Recorded(host) if host.failure.is_none() => Ok(host),
+        HostObservation::Recorded(host) if host.failure.is_none() => Ok((receipt, host)),
         _ => bail!("launch host record is unavailable or terminal"),
     }
 }
 
-/// The admitted host `identity` may still act for the Pending launch of `token`: the launch
-/// is pending before its deadline, and the host record names that incarnation and no
-/// failure. The terminal host checks this under the lifecycle lock before each act.
+// The caller holds the lifecycle lock through the expiry check and its failure write.
+#[cfg(any(target_os = "macos", test))]
+fn current_incarnation(
+    store: &Store,
+    lock: &TurnClaimLock,
+    token: &str,
+    identity: HostIdentity,
+    elapsed_ms: u64,
+) -> Result<HostRecord> {
+    let (receipt, expired) = match eligible(store, token, true) {
+        Ok(receipt) => (receipt, false),
+        Err(error) if error.is::<ReceiptExpired>() => {
+            // The deadline check comes before the Claim check. Recheck without the
+            // deadline to establish the authority to record this failure.
+            (eligible(store, token, false)?, true)
+        }
+        Err(error) => return Err(error),
+    };
+    let HostObservation::Recorded(mut host) = observe(store, Some(&receipt)) else {
+        bail!("launch host is no longer eligible");
+    };
+    if host.host != Some(identity) || host.failure.is_some() {
+        bail!("launch host is no longer eligible");
+    }
+    if expired {
+        let reason = FailureReason::BindingTimeout;
+        host.failure = Some(Failure {
+            reason,
+            exit_code: None,
+            signal: None,
+        });
+        host.elapsed_ms = elapsed_ms;
+        host.updated_unix_ms = unix_ms();
+        publish_failure_locked(store, lock, &receipt, &host, reason).context(ReceiptExpired)?;
+        return Err(ReceiptExpired.into());
+    }
+    Ok(host)
+}
+
+/// Checks and records receipt expiry under the lifecycle lock held by the caller.
 #[cfg(target_os = "macos")]
 pub(in crate::native) fn eligible_incarnation(
     store: &Store,
+    lock: &TurnClaimLock,
     token: &str,
     identity: HostIdentity,
+    elapsed_ms: u64,
 ) -> Result<()> {
-    let receipt = eligible(store, token, true)?;
-    match observe(store, Some(&receipt)) {
-        HostObservation::Recorded(host)
-            if host.host == Some(identity) && host.failure.is_none() =>
-        {
-            Ok(())
-        }
-        _ => bail!("launch host is no longer eligible"),
-    }
+    current_incarnation(store, lock, token, identity, elapsed_ms).map(|_| ())
 }
 
 /// Even the same incarnation cannot admit twice. Callers must retain the first result.
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::native) fn admit(store: &Store, token: &str, identity: HostIdentity) -> Result<()> {
     let _lock = store.lock()?;
-    let mut host = current(store, token, true)?;
+    let (_, mut host) = current(store, token, true)?;
     if host.host.is_some() || host.stage != Stage::AwaitingHost {
         bail!("duplicate launch host");
     }
@@ -462,9 +525,9 @@ pub(in crate::native) fn advance(
     stage: Stage,
     progress: Progress,
 ) -> Result<()> {
-    let _lock = store.lock()?;
-    let mut host = current(store, token, true)?;
-    if host.host != Some(identity) || stage <= host.stage {
+    let lock = store.lock()?;
+    let mut host = current_incarnation(store, &lock, token, identity, progress.elapsed_ms)?;
+    if stage <= host.stage {
         bail!("stale launch host transition");
     }
     host.stage = stage;
@@ -481,6 +544,9 @@ pub(in crate::native) fn advance(
 /// over an admitted incarnation. Failure is final and preserves the last stage.
 /// Expiry withholds launch authority but does not discard its failure diagnosis;
 /// the current pending claim and unsettled, unclosed session are still required.
+/// While capture is preparing the environment, the receipt deadline takes precedence
+/// over a capture failure reported with elapsed capture time. Returns the recorded reason.
+/// A write error carries the diagnosed reason and the underlying error.
 /// The capture's elapsed time and budget, when given, replace the recorded ones; otherwise
 /// the record keeps them as the last stage wrote them.
 #[cfg(any(target_os = "macos", test))]
@@ -488,16 +554,28 @@ pub(in crate::native) fn fail(
     store: &Store,
     token: &str,
     identity: Option<HostIdentity>,
-    failure: Failure,
+    mut failure: Failure,
     elapsed_ms: u64,
     capture_elapsed_ms: Option<u64>,
     capture_budget_ms: Option<u64>,
-) -> Result<()> {
-    let _lock = store.lock()?;
-    let mut host = current(store, token, false)?;
+) -> Result<FailureReason> {
+    let lock = store.lock()?;
+    let (receipt, mut host) = current(store, token, false)?;
     if host.host != identity {
         bail!("stale launch host failure");
     }
+    let now = unix_ms();
+    if host.stage == Stage::EnvironmentPreparing
+        && capture_elapsed_ms.is_some()
+        && now >= receipt.deadline_unix_ms
+    {
+        failure = Failure {
+            reason: FailureReason::BindingTimeout,
+            exit_code: None,
+            signal: None,
+        };
+    }
+    let reason = failure.reason;
     host.failure = Some(failure);
     host.elapsed_ms = elapsed_ms;
     if capture_elapsed_ms.is_some() {
@@ -506,8 +584,47 @@ pub(in crate::native) fn fail(
     if let Some(budget_ms) = capture_budget_ms {
         host.capture_budget_ms = budget_ms;
     }
-    host.updated_unix_ms = unix_ms();
-    write(store, &host)
+    host.updated_unix_ms = now;
+    publish_failure_locked(store, &lock, &receipt, &host, reason)?;
+    Ok(reason)
+}
+
+/// The same lock guards the diagnosis, the initial write and the visibility check for retry.
+#[cfg(any(target_os = "macos", test))]
+fn publish_failure_locked(
+    store: &Store,
+    _lock: &TurnClaimLock,
+    receipt: &Record,
+    host: &HostRecord,
+    reason: FailureReason,
+) -> Result<()> {
+    let Err(mut error) = write(store, host) else {
+        return Ok(());
+    };
+    // A sync error can leave the failure visible. Retry only when the admitted host's
+    // record still shows the same stage without a failure.
+    if reason == FailureReason::BindingTimeout
+        && matches!(observe(store, Some(receipt)), HostObservation::Recorded(current)
+            if current.host == host.host
+                && current.stage == host.stage
+                && current.failure.is_none())
+        && let Err(retry_error) = write(store, host)
+    {
+        error = error.context(format!(
+            "retrying the launch host failure write: {retry_error:#}"
+        ));
+    }
+    let entry = FailureWriteLog {
+        terminal: host.terminal,
+        stage: host.stage,
+        reason,
+        host_updated_unix_ms: host.updated_unix_ms,
+        error: format!("{error:#}"),
+    };
+    if let Ok(entry) = serde_json::to_string(&entry) {
+        super::log(store, &format!("{FAILURE_WRITE_LOG}{entry}"));
+    }
+    Err(error.context(FailureWrite { reason }))
 }
 
 #[cfg(test)]
@@ -755,41 +872,350 @@ mod tests {
             HostObservation::SchemaUnsupported(2)
         ));
     }
-    #[test]
-    fn expired_current_launch_can_record_failure_but_cannot_advance() {
-        let (_wall, _dir, store, token) = fixture();
+    fn assert_expiry_diagnosis_survives_write_error(fault: &str, final_syncs: usize) {
+        use crate::native::session::primitives::{
+            SyncRecord, injected_fault, with_fault_at, with_sync_log,
+        };
+        let (wall, _dir, store, token) = fixture();
+        let id = identity();
         initialize(&store, &token, TerminalKind::Iterm2).unwrap();
-        admit(&store, &token, identity()).unwrap();
-        let mut receipt = super::super::read(&store).unwrap().unwrap();
-        receipt.deadline_unix_ms = 0;
-        store
-            .record(CoreRecord::Launch)
-            .write_json(&receipt)
-            .unwrap();
+        admit(&store, &token, id).unwrap();
+        wall.advance(30_000);
+        let (error, syncs) = with_sync_log(|| {
+            with_fault_at(fault, || {
+                let lock = store.lock().unwrap();
+                current_incarnation(&store, &lock, &token, id, 1).unwrap_err()
+            })
+        });
+        assert!(injected_fault(&error), "{error:#}");
+        assert_eq!(
+            read(&store).failure.map(|failure| failure.reason),
+            Some(FailureReason::BindingTimeout)
+        );
+        let host_sync = SyncRecord::File(store.record(CoreRecord::LaunchHost).path().to_owned());
+        assert_eq!(
+            syncs.iter().filter(|sync| **sync == host_sync).count(),
+            final_syncs
+        );
+        assert!(error.is::<ReceiptExpired>(), "{fault}: {error:#}");
+        assert_eq!(
+            error.downcast_ref::<FailureWrite>().unwrap().reason,
+            FailureReason::BindingTimeout
+        );
+    }
+
+    #[test]
+    fn expiry_diagnosis_survives_a_temporary_record_creation_error() {
+        assert_expiry_diagnosis_survives_write_error("creating a temporary record file", 1);
+    }
+
+    #[test]
+    fn expiry_diagnosis_survives_a_renamed_record_sync_error() {
+        assert_expiry_diagnosis_survives_write_error("syncing a renamed record", 0);
+    }
+
+    #[test]
+    fn an_expired_capture_timeout_keeps_the_diagnosis_if_record_sync_fails() {
+        use crate::native::session::primitives::{
+            SyncRecord, injected_fault, with_fault_at, with_sync_log,
+        };
+        let (wall, _dir, store, token) = fixture();
+        let id = identity();
+        initialize(&store, &token, TerminalKind::Iterm2).unwrap();
+        admit(&store, &token, id).unwrap();
+        advance(
+            &store,
+            &token,
+            id,
+            Stage::EnvironmentPreparing,
+            Progress::default(),
+        )
+        .unwrap();
+        wall.advance(30_000);
+        let failure = Failure {
+            reason: FailureReason::CaptureTimeout,
+            exit_code: None,
+            signal: None,
+        };
+        let (error, syncs) = with_sync_log(|| {
+            with_fault_at("syncing a renamed record", || {
+                fail(&store, &token, Some(id), failure, 2, Some(2), Some(10_000)).unwrap_err()
+            })
+        });
+        assert!(injected_fault(&error), "{error:#}");
+        assert!(!syncs.contains(&SyncRecord::File(
+            store.record(CoreRecord::LaunchHost).path().to_owned()
+        )));
+        assert_eq!(
+            read(&store).failure.unwrap().reason,
+            FailureReason::BindingTimeout
+        );
         assert!(
-            advance(
+            format!("{error:#}").contains("binding_timeout"),
+            "{error:#}"
+        );
+        assert_eq!(
+            error.downcast_ref::<FailureWrite>().unwrap().reason,
+            FailureReason::BindingTimeout
+        );
+    }
+
+    #[test]
+    fn a_binding_mismatch_observed_before_expiry_keeps_its_reason() {
+        let (wall, _dir, store, token) = fixture();
+        let id = identity();
+        initialize(&store, &token, TerminalKind::Iterm2).unwrap();
+        admit(&store, &token, id).unwrap();
+        advance(
+            &store,
+            &token,
+            id,
+            Stage::EnvironmentPreparing,
+            Progress::default(),
+        )
+        .unwrap();
+        {
+            let lock = store.lock().unwrap();
+            current_incarnation(&store, &lock, &token, id, 1).unwrap();
+        }
+        wall.advance(30_000);
+        let failure = Failure {
+            reason: FailureReason::BindingMismatch,
+            exit_code: None,
+            signal: None,
+        };
+        let reason = fail(&store, &token, Some(id), failure.clone(), 2, None, None).unwrap();
+        assert_eq!(reason, FailureReason::BindingMismatch);
+        assert_eq!(read(&store).failure, Some(failure));
+    }
+
+    fn assert_expiry_visible_at_first_release(capture_failed: bool) {
+        use crate::native::session::primitives::{
+            injected_fault, with_fault_at, with_step_at, with_turn_claim_release_hook,
+        };
+        use std::{cell::Cell, rc::Rc};
+        let (wall, _dir, store, token) = fixture();
+        let id = identity();
+        initialize(&store, &token, TerminalKind::Iterm2).unwrap();
+        admit(&store, &token, id).unwrap();
+        advance(
+            &store,
+            &token,
+            id,
+            Stage::EnvironmentPreparing,
+            Progress::default(),
+        )
+        .unwrap();
+        wall.advance(30_000);
+        let observing_store = Store::open_unchecked(store.directory());
+        let first_write = Rc::new(Cell::new(false));
+        let saw_release = Rc::new(Cell::new(false));
+        let observe_release = {
+            let first_write = Rc::clone(&first_write);
+            let saw_release = Rc::clone(&saw_release);
+            move || {
+                assert!(
+                    first_write.get(),
+                    "lifecycle lock released before the injected write error"
+                );
+                let _lock = observing_store
+                    .try_lock()
+                    .unwrap()
+                    .expect("a second opener can take the lifecycle lock at the first release");
+                assert_eq!(
+                    read(&observing_store).failure.map(|failure| failure.reason),
+                    Some(FailureReason::BindingTimeout),
+                    "the expiry diagnosis must be visible at the first lifecycle-lock release, capture failure: {capture_failed}"
+                );
+                saw_release.set(true);
+            }
+        };
+        let error = with_turn_claim_release_hook(observe_release, || {
+            let failed_write = Rc::clone(&first_write);
+            with_step_at(
+                "creating a temporary record file",
+                move || failed_write.set(true),
+                || {
+                    with_fault_at("creating a temporary record file", || {
+                        if capture_failed {
+                            fail(
+                                &store,
+                                &token,
+                                Some(id),
+                                Failure {
+                                    reason: FailureReason::CaptureTimeout,
+                                    exit_code: None,
+                                    signal: None,
+                                },
+                                2,
+                                Some(2),
+                                Some(10_000),
+                            )
+                            .unwrap_err()
+                        } else {
+                            advance(
+                                &store,
+                                &token,
+                                id,
+                                Stage::EnvironmentReady,
+                                Progress::default(),
+                            )
+                            .unwrap_err()
+                        }
+                    })
+                },
+            )
+        });
+        assert!(injected_fault(&error), "{error:#}");
+
+        assert!(saw_release.get(), "capture failure: {capture_failed}");
+        // Repair can now settle the recorded diagnosis before the caller handles the error.
+        assert!(super::super::repair(&store).unwrap());
+        assert_eq!(
+            store.status().unwrap().error.as_deref(),
+            Some(
+                "terminal launch host failed (binding_timeout); last recorded launch stage: environment_preparing"
+            ),
+            "capture failure: {capture_failed}"
+        );
+        assert!(
+            crate::native::session::turn::current_claim_token(&store)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failed_expiry_write_during_handoff_is_retried_before_releasing_the_lock() {
+        assert_expiry_visible_at_first_release(false);
+    }
+
+    #[test]
+    fn failed_expiry_write_during_capture_is_retried_before_releasing_the_lock() {
+        assert_expiry_visible_at_first_release(true);
+    }
+
+    #[test]
+    fn repair_immediately_after_expired_handoff_uses_the_hosts_deadline() {
+        let (wall, _dir, store, token) = fixture();
+        let id = identity();
+        initialize(&store, &token, TerminalKind::Iterm2).unwrap();
+        admit(&store, &token, id).unwrap();
+        advance(
+            &store,
+            &token,
+            id,
+            Stage::EnvironmentPreparing,
+            Progress::default(),
+        )
+        .unwrap();
+        wall.advance(30_000);
+        let error = advance(
+            &store,
+            &token,
+            id,
+            Stage::EnvironmentReady,
+            Progress {
+                elapsed_ms: 12,
+                ..Progress::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.is::<ReceiptExpired>());
+
+        // Repair acquires the lock before the host can respond to the error.
+        assert!(super::super::repair(&store).unwrap());
+        assert_eq!(
+            store.status().unwrap().error.as_deref(),
+            Some(
+                "terminal launch host failed (binding_timeout); last recorded launch stage: environment_preparing"
+            )
+        );
+        assert_eq!(read(&store).elapsed_ms, 12);
+        assert!(
+            crate::native::session::turn::current_claim_token(&store)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_expired_handoff_cannot_publish_for_another_incarnation_or_claim() {
+        use super::super::test_support::{Change, apply};
+        for (change, other_incarnation) in [
+            (None, true),
+            (Some(Change::ClaimOther), false),
+            (Some(Change::Tombstone), false),
+        ] {
+            let (wall, _dir, store, token) = fixture();
+            let id = identity();
+            initialize(&store, &token, TerminalKind::Iterm2).unwrap();
+            admit(&store, &token, id).unwrap();
+            let before = store.record(CoreRecord::LaunchHost).bytes().unwrap();
+            wall.advance(30_000);
+            if let Some(change) = change {
+                apply(&store, &[change]);
+            }
+            let caller = if other_incarnation {
+                HostIdentity {
+                    pid: id.pid + 1,
+                    ..id
+                }
+            } else {
+                id
+            };
+            let error = advance(
                 &store,
                 &token,
-                identity(),
-                Stage::EnvironmentPreparing,
-                Progress::default()
+                caller,
+                Stage::EnvironmentReady,
+                Progress::default(),
+            )
+            .unwrap_err();
+            assert!(!error.is::<ReceiptExpired>());
+            assert_eq!(
+                store.record(CoreRecord::LaunchHost).bytes().unwrap(),
+                before
+            );
+        }
+    }
+
+    #[test]
+    fn expired_current_launch_records_deadline_and_cannot_advance_or_change_it() {
+        let (wall, _dir, store, token) = fixture();
+        initialize(&store, &token, TerminalKind::Iterm2).unwrap();
+        admit(&store, &token, identity()).unwrap();
+        wall.advance(30_000);
+        let error = advance(
+            &store,
+            &token,
+            identity(),
+            Stage::EnvironmentPreparing,
+            Progress::default(),
+        )
+        .unwrap_err();
+        assert!(error.is::<ReceiptExpired>());
+        let before = store.record(CoreRecord::LaunchHost).bytes().unwrap();
+        assert!(
+            fail(
+                &store,
+                &token,
+                Some(identity()),
+                Failure {
+                    reason: FailureReason::CaptureTimeout,
+                    exit_code: None,
+                    signal: None,
+                },
+                30000,
+                None,
+                None,
             )
             .is_err()
         );
-        fail(
-            &store,
-            &token,
-            Some(identity()),
-            Failure {
-                reason: FailureReason::BindingTimeout,
-                exit_code: None,
-                signal: None,
-            },
-            30000,
-            None,
-            None,
-        )
-        .unwrap();
+        assert_eq!(
+            store.record(CoreRecord::LaunchHost).bytes().unwrap(),
+            before
+        );
         assert_eq!(read(&store).stage, Stage::HostStarted);
         assert_eq!(
             read(&store).failure.unwrap().reason,

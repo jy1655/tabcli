@@ -55,6 +55,7 @@ impl Harness {
         let assessment = assess_with(root.path(), &workspace, &stores.env).unwrap();
         assert_eq!(assessment.state, "verified");
         record(&directory, &assessment).unwrap();
+        provider::claude::record_dialog_scope(&directory, &workspace).unwrap();
         let surface = serde_json::from_value(serde_json::json!({
             "terminal": "windows-console", "session_id": "1",
             "managed_session_id": "session-trustwait"
@@ -527,6 +528,7 @@ fn launch_dialog_claim_and_original_expiry_reach_real_helper() {
             &assess_with(&root, &h.workspace, &h.stores.env).unwrap(),
         )
         .unwrap();
+        provider::claude::record_dialog_scope(&directory, &manifest.workspace).unwrap();
         let surface = serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1", "managed_session_id":manifest.id})).unwrap();
         let start = Instant::now();
         let mut clock = FakeClock::new(start);

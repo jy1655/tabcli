@@ -26,6 +26,8 @@ pub(in crate::native) use durable::{
 pub(in crate::native) use durable::{
     set_private_directory_permissions, set_private_file_permissions,
 };
+#[cfg(test)]
+pub(in crate::native) use locks::with_turn_claim_release_hook;
 pub(in crate::native) use locks::{
     StatusLock, TurnClaimLock, lock_status, lock_turn_claim, try_lock,
 };
