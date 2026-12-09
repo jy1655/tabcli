@@ -81,9 +81,11 @@ fn private_write_claim_creation_and_removal_sync_file_then_parent() {
 
 #[test]
 fn session_directory_creation_syncs_the_state_root_before_its_records() {
-    let root = tempfile::tempdir().unwrap();
-    // The root's parent is taken as durable, so the ancestry walk syncs it once and stops.
-    let durable = [root.path().parent().unwrap().to_path_buf()];
+    let base = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(base.path()).unwrap();
+    // The root's parent, the test's own directory, is taken as durable, so the ancestry walk
+    // syncs it once and stops.
+    let durable = [base.path().to_path_buf()];
     let (outcome, log) = with_sync_log(|| {
         create_session_within(
             root.path(),

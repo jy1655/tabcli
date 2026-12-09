@@ -623,15 +623,15 @@ Claude sessions. New sessions do not create them; close and pruning account for 
 At the state root, `state-root.durable` records completion of the ancestry durability barrier;
 it is not a per-session result. Session creation and the settings setters write it only after
 the ancestry walk: they sync the directory that holds the root's entry, then the directory that
-holds that one's entry, and so on, and stop after syncing `HOME`, `USERPROFILE` or a filesystem
-root, or after 16 directories. On Windows a sync opens the directory for writing, which by
-default a user without elevation cannot do for `C:\` or `C:\Users`. A directory in the walk
-that cannot be synced stops neither writer: the receipt stays absent, so the next one walks
-again, and session creation records `state root ancestry was not made durable` with the cause
-in the new session's `launching` status. A test that needs the walk to complete takes the
-root's parent, or a directory the test created above the root, as durable, so that the result
-does not depend on the rights of the account that runs it. Taking the root itself as durable
-bounds nothing: the walk starts with the directory that holds the root's entry.
+holds that one's entry, and so on, and stop after syncing `HOME`, `USERPROFILE`, a filesystem
+root or, for a relative root, the current directory, or after 16 directories. On Windows a sync
+opens the directory for writing. A directory in the walk that cannot be synced stops neither
+writer: the receipt stays absent, so the next one walks again, and session creation records
+`state root ancestry was not made durable` with the cause in the new session's `launching`
+status. A test that needs the walk to complete creates its state root inside a directory of its
+own and takes that directory as durable, so that the walk syncs only a directory the test
+created. Taking the root itself as durable bounds nothing: the walk starts with the directory
+that holds the root's entry.
 
 Adapters own additional names and schemas for hook settings, transport evidence, input prompts,
 logs, and surface identity. They access these through the session primitives, but the shared name
