@@ -97,8 +97,9 @@ fallback pinned to Codex 0.163.0. After the positive composer gate, TAB reserves
 It writes and drains the exact framed body as text only, verifies its scalar count, then waits 150 ms before writing and draining LF plus the claim
 marker and verifies that count. There is no screen observation between these writes.
 The final inline marker line is completion evidence under ordered console/reader/composer
-processing: earlier input was processed before the marker, and applying its paste clears
-burst suppression. Wrapped or scrolled inline body text does not need positional matching.
+processing: earlier input was processed before the marker. The marker does not show that
+Codex's Enter-as-LF window has ended: Codex 0.163.0 ends it when it applies the paste, 0.175.0
+does not. Wrapped or scrolled inline body text does not need positional matching.
 If the tail merged into a final placeholder, TAB instead requires the sum of placeholder
 counts and visible inline scalars (physical rows joined with LF) to equal the framed prompt's
 Codex-normalized scalar count. This fallback is cardinality only, not a content receipt; wrapping, clipping,
@@ -120,10 +121,11 @@ action word on its own draft line (such as `quit`, `back` or `confirm`) is refus
 as unresolved UI: rephrase the line or press Enter yourself after checking the surface.
 TAB then requests one guarded Return: the helper compares the entire accepted screen and
 writes no Return if it changed. TAB requests it no sooner than one second after it first read
-the complete draft, because Codex 0.175.0 takes a Return read within 120 ms of the last pasted
-character as a new line even after it has drawn the paste. After a changed screen TAB reads
-the screen again and guards the next complete draft, for at most ten seconds after that first
-read. Injected text and Return helpers also check the addressed claim,
+the complete draft, because Codex 0.175.0 does not submit on a Return it reads within 120 ms of
+the last pasted character, even after it has drawn the paste. After a changed
+screen TAB reads the screen again and guards it only when it shows the same draft; another
+draft ends the delivery without a Return. Those reads, the guards and their locked write
+checks expire ten seconds after that first read. Injected text and Return helpers also check the addressed claim,
 session status and original expiry under the lifecycle lock immediately at dispatch. This assumes no
 concurrent human input; screen comparison is not atomic with a TUI transition. A clipped or
 wrapped marker with no recognized footer remains unconfirmed.

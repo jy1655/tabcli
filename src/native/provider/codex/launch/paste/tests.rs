@@ -185,6 +185,16 @@ struct Fake {
     marker_seen: Option<Instant>,
     returns: Vec<Instant>,
     absorbed_returns: usize,
+    // (start, duration): a read or a guard's wait for the lifecycle lock that begins this long
+    // after the marker was first read takes this long. A helper ends at the bound it was given:
+    // a read with an error, a guard with the stale refusal of its locked write check.
+    slow_read: Option<(Duration, Duration)>,
+    slow_guard: Option<(Duration, Duration)>,
+    read_bounds: Vec<Instant>,
+    guard_bounds: Vec<Instant>,
+    // Replace the claim (or close the session when `ended`) right after a guard finds the
+    // screen changed.
+    invalidate_on_changed: bool,
 }
 impl Fake {
     fn new() -> (Self, turn::Claim, String) {
@@ -222,6 +232,11 @@ impl Fake {
                 marker_seen: None,
                 returns: vec![],
                 absorbed_returns: 0,
+                slow_read: None,
+                slow_guard: None,
+                read_bounds: vec![],
+                guard_bounds: vec![],
+                invalidate_on_changed: false,
             },
             claim,
             prompt,
@@ -260,8 +275,9 @@ impl Input for Fake {
         }
         Ok(())
     }
-    fn screen(&mut self) -> Result<String> {
+    fn screen(&mut self, until: Instant) -> Result<String> {
         self.calls.push("screen");
+        self.read_bounds.push(until);
         if self.fault == Some("read")
             || (self.fault == Some("final_read") && self.screens.is_empty())
         {
@@ -269,6 +285,15 @@ impl Input for Fake {
         }
         if self.expire_read {
             self.now += Duration::from_secs(30);
+        }
+        if let (Some((start, length)), Some(shown)) = (self.slow_read, self.marker_seen)
+            && self.now >= shown + start
+        {
+            self.now += length;
+            if self.now >= until {
+                self.now = until;
+                bail!("screen read timed out");
+            }
         }
         self.last_screen = self
             .screens
@@ -303,8 +328,9 @@ impl Input for Fake {
         }
         Ok(text.chars().count() + usize::from(self.count_mismatch))
     }
-    fn submit(&mut self, screen: &str) -> Result<bool> {
+    fn submit(&mut self, screen: &str, until: Instant) -> Result<bool> {
         self.calls.push("submit");
+        self.guard_bounds.push(until);
         if self.fault == Some("stale") {
             bail!("stale claim at guarded submission");
         }
@@ -317,7 +343,18 @@ impl Input for Fake {
             .pop_front()
             .unwrap_or_else(|| self.last_screen.clone());
         if self.changed || seen != screen {
+            if self.invalidate_on_changed {
+                self.invalidate_at = Some(self.checks + 1);
+            }
             return Ok(false);
+        }
+        if let (Some((start, length)), Some(shown)) = (self.slow_guard, self.marker_seen)
+            && self.now >= shown + start
+        {
+            self.now += length;
+        }
+        if self.now >= until {
+            bail!("stale claim at guarded submission");
         }
         self.returns.push(self.now);
         if let (Some(window), Some(shown)) = (self.paste_window, self.marker_seen)
@@ -1006,10 +1043,10 @@ fn real_inline_and_separate_tail_captures_end_at_marker() {
         let (mut io, claim, _) = Fake::new();
         io.screens = [screen.clone()].into();
         let deadline = io.now + Duration::from_secs(1);
-        assert_eq!(
-            applied(&mut io, deadline, &prompt, marker, Path::new(WORKSPACE)).unwrap(),
-            screen
-        );
+        let (read, draft) =
+            applied(&mut io, deadline, &prompt, marker, Path::new(WORKSPACE)).unwrap();
+        assert_eq!(read, screen);
+        assert_eq!(draft, segments);
         claim.retain();
         // Primary marker rule ignores all later rows, even unknown footer shapes.
         let truncated = screen
@@ -1050,7 +1087,7 @@ fn real_merged_tail_captures_use_normalized_total() {
         let deadline = io.now + Duration::from_secs(1);
         assert_eq!(
             applied(&mut io, deadline, &prompt, &marker, Path::new(WORKSPACE)).unwrap(),
-            screen
+            (screen, segments)
         );
         claim.retain();
     }
@@ -1577,11 +1614,146 @@ fn guards_that_keep_finding_a_changed_screen_end_within_the_submit_window() {
     io.screens = [before.clone()].into();
     io.fallback = before;
     io.changed = true;
-    let error = run_unsent(&mut io, &prompt).unwrap_err();
+    let result = run_unsent(&mut io, &prompt);
+    assert!(io.returns.is_empty());
+    let error = result.unwrap_err();
     assert!(error.delivery_may_have_occurred());
     assert!(error.error().to_string().contains("within 10 s"));
-    assert!(io.returns.is_empty());
+    // The last read's class, as the final composer classification names it.
+    assert!(error.error().to_string().contains("populated"));
     assert!(io.calls.iter().filter(|c| **c == "submit").count() > 1);
-    assert!(io.now - io.marker_seen.unwrap() <= SUBMIT_WINDOW + POLL);
+    let limit = io.marker_seen.unwrap() + SUBMIT_WINDOW;
+    assert!(io.now <= limit);
+    assert!(io.read_bounds[1..].iter().all(|bound| *bound == limit));
+    assert!(io.guard_bounds.iter().all(|bound| *bound == limit));
     settle(claim, Err(error));
+}
+
+#[test]
+fn changed_guard_diagnostics_carry_no_draft_text() {
+    let (mut io, claim, prompt) = Fake::new();
+    let before = unsent(UNSENT[0], &io.token).before;
+    assert!(before.contains("neutral fixture prose"));
+    io.screens = [before.clone()].into();
+    io.fallback = before;
+    io.changed = true;
+    let error = run_unsent(&mut io, &prompt).unwrap_err();
+    let returned = error.error().to_string();
+    settle(claim, Err(error));
+    let stored = Reader::open_unchecked(io.root.path())
+        .status()
+        .unwrap()
+        .error
+        .unwrap();
+    for text in [returned, stored] {
+        assert!(text.contains("composer changed"), "{text}");
+        assert!(!text.contains("neutral fixture prose"), "{text}");
+        assert!(!text.contains("agent-bridge-codex-turn"), "{text}");
+    }
+}
+
+// Thirty-five guards find the screen changed; the 35th re-read starts 9.75 s after the first
+// complete read. That read, or the next guard's wait for the lifecycle lock, takes 500 ms and
+// so ends past the ten-second window.
+fn run_with_a_slow_step(slow_read: bool) -> (Fake, turn::Claim, TerminalSendResult) {
+    let (mut io, claim, prompt) = Fake::new();
+    let before = unsent(UNSENT[0], &io.token).before;
+    io.guard_sees = std::iter::repeat_n(replace_row(&before, NOTICE, ""), 35).collect();
+    io.screens = [before.clone()].into();
+    io.fallback = before;
+    let slow = Some((Duration::from_millis(9700), Duration::from_millis(500)));
+    if slow_read {
+        io.slow_read = slow;
+    } else {
+        io.slow_guard = slow;
+    }
+    let result = run_unsent(&mut io, &prompt);
+    (io, claim, result)
+}
+
+#[test]
+fn submit_window_bounds_a_slow_read() {
+    let (io, claim, result) = run_with_a_slow_step(true);
+    let limit = io.marker_seen.unwrap() + SUBMIT_WINDOW;
+    assert!(io.returns.is_empty(), "Return written at {:?}", io.returns);
+    assert!(io.read_bounds[1..].iter().all(|bound| *bound == limit));
+    assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 35);
+    let error = result.unwrap_err();
+    assert!(error.delivery_may_have_occurred());
+    assert!(error.error().to_string().contains("unreadable composer"));
+    settle(claim, Err(error));
+}
+
+#[test]
+fn submit_window_bounds_a_delayed_guard() {
+    let (io, claim, result) = run_with_a_slow_step(false);
+    let limit = io.marker_seen.unwrap() + SUBMIT_WINDOW;
+    assert!(io.returns.is_empty(), "Return written at {:?}", io.returns);
+    assert!(io.guard_bounds.iter().all(|bound| *bound == limit));
+    assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 36);
+    let error = result.unwrap_err();
+    assert!(error.delivery_may_have_occurred());
+    assert!(error.error().to_string().contains("stale"));
+    settle(claim, Err(error));
+}
+
+#[test]
+fn retry_after_a_changed_guard_submits_only_the_same_draft() {
+    for json in UNSENT {
+        let (mut io, claim, prompt) = Fake::new();
+        let before = unsent(json, &io.token).before;
+        // The marker stays in place; one body line differs.
+        let edited = before.replacen("neutral fixture prose", "edited fixture prose!", 1);
+        assert_ne!(edited, before);
+        io.screens = [before].into();
+        io.fallback = edited.clone();
+        io.guard_sees = [edited].into();
+        let error = run_unsent(&mut io, &prompt).unwrap_err();
+        assert!(error.delivery_may_have_occurred());
+        assert!(
+            error
+                .error()
+                .to_string()
+                .contains("composer changed before guarded submission")
+        );
+        assert!(io.returns.is_empty());
+        assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
+        settle(claim, Err(error));
+    }
+}
+
+#[test]
+fn reread_after_a_changed_guard_ends_on_a_replaced_claim_or_ended_session() {
+    for ended in [false, true] {
+        let (mut io, claim, prompt) = Fake::new();
+        let before = unsent(UNSENT[0], &io.token).before;
+        io.screens = [before.clone()].into();
+        io.fallback = before.clone();
+        io.guard_sees = [replace_row(&before, NOTICE, "")].into();
+        io.invalidate_on_changed = true;
+        io.ended = ended;
+        let error = run_unsent(&mut io, &prompt).unwrap_err();
+        assert!(error.delivery_may_have_occurred());
+        assert!(
+            error.error().to_string().contains(if ended {
+                "session ended"
+            } else {
+                "claim changed"
+            }),
+            "{}",
+            error.error()
+        );
+        assert!(io.returns.is_empty());
+        assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
+        settle(claim, Err(error));
+        let reader = Reader::open_unchecked(io.root.path());
+        if ended {
+            assert_eq!(reader.status().unwrap().state, SessionState::Closed);
+        } else {
+            assert_eq!(
+                turn::current_claim_token(&reader).unwrap().as_deref(),
+                Some("1-2-3")
+            );
+        }
+    }
 }

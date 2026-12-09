@@ -25,12 +25,15 @@ const PASTE_SPLIT_GAP: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(250);
 // Codex rust-v0.175.0 keeps its 120 ms paste-newline window (paste_burst.rs
 // PASTE_ENTER_SUPPRESS_WINDOW) after the idle flush has shown the paste
-// (chat_composer/paste_input.rs handle_paste_burst_flush), so a Return read inside it
-// becomes an LF. Codex read the last pasted character before it drew the complete draft,
+// (chat_composer/paste_input.rs handle_paste_burst_flush), so a Return read inside it is
+// not a submit. Codex read the last pasted character before it drew the complete draft,
 // so a Return written this long after a read that showed that draft is outside the window.
+// Remove this wait when every admitted Codex version ends the window when it applies a
+// paste, or when Codex offers an addressed way to submit the initial prompt.
 const SUBMIT_SETTLE: Duration = Duration::from_secs(1);
-// A guard that finds the screen changed writes nothing; the complete draft is read again
-// and guarded until this long after the first read that showed it.
+// A guard that finds the screen changed writes nothing; the accepted draft is read again
+// and guarded until this long after the first read that showed it. The reads, the guard
+// and its locked write check all expire then.
 const SUBMIT_WINDOW: Duration = Duration::from_secs(10);
 const RECOVERY: &str = "Check tabcli result <session> and the surface. Only if the entire draft remains in the composer with no dialog or running turn, consider pressing Enter once. Otherwise close the session or diagnose with doctor. TAB resends neither text nor Return.";
 
@@ -302,34 +305,73 @@ trait Input {
     fn now(&mut self) -> Instant;
     fn sleep(&mut self, duration: Duration);
     fn current(&mut self) -> Result<()>;
-    fn screen(&mut self) -> Result<String>;
+    // `until` bounds the read helper.
+    fn screen(&mut self, until: Instant) -> Result<String>;
     fn text(&mut self, text: &str) -> std::result::Result<usize, Failure>;
-    fn submit(&mut self, screen: &str) -> Result<bool>;
+    // `until` bounds the guard helper and its locked write check.
+    fn submit(&mut self, screen: &str, until: Instant) -> Result<bool>;
     fn bound(&mut self) -> Result<bool>;
 }
-fn check(io: &mut impl Input, deadline: Instant) -> Result<()> {
-    io.current()?;
-    if io.now() >= deadline {
-        bail!("request deadline expired");
+// The instant an observation or guard must finish by, and what its expiry means.
+#[derive(Clone, Copy)]
+struct Until {
+    at: Instant,
+    submit_window: bool,
+}
+impl Until {
+    fn request(deadline: Instant) -> Self {
+        Self {
+            at: deadline,
+            submit_window: false,
+        }
     }
-    Ok(())
+    fn check(self, io: &mut impl Input) -> Result<()> {
+        io.current()?;
+        if io.now() >= self.at {
+            if self.submit_window {
+                bail!(
+                    "composer changed before guarded submission; no Return was written within {} s of the first complete draft",
+                    SUBMIT_WINDOW.as_secs()
+                );
+            }
+            bail!("request deadline expired");
+        }
+        Ok(())
+    }
+}
+fn check(io: &mut impl Input, deadline: Instant) -> Result<()> {
+    Until::request(deadline).check(io)
 }
 fn wait(io: &mut impl Input, deadline: Instant) {
     let remaining = deadline.saturating_duration_since(io.now());
     io.sleep(POLL.min(remaining));
 }
-// One read of the surface: the screen when it shows the complete draft, `None` otherwise.
-// `observed` keeps the last parse for the caller's diagnostics.
+// What a parse shows without its content: the class `classification` reports.
+fn composer_class(parsed: &std::result::Result<Vec<Segment>, Ambiguous>) -> String {
+    match parsed {
+        Ok(segments) if *segments == [Segment::Inline("Ask Codex to do anything".into())] => {
+            "positively empty".into()
+        }
+        Ok(segments) if !segments.is_empty() => "populated".into(),
+        Ok(_) => "ambiguous".into(),
+        Err(error) => format!("ambiguous ({})", error.0),
+    }
+}
+// One read of the surface: the screen and its draft when it shows the complete draft, `None`
+// otherwise. `observed` keeps `describe` of the last parse for the caller's diagnostics.
 fn complete_screen(
     io: &mut impl Input,
-    deadline: Instant,
+    until: Until,
     expected: &str,
     tail: &str,
     workspace: &Path,
+    describe: fn(&std::result::Result<Vec<Segment>, Ambiguous>) -> String,
     observed: &mut String,
-) -> Result<Option<String>> {
-    check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
-    let screen = io.screen();
+) -> Result<Option<(String, Vec<Segment>)>> {
+    until
+        .check(io)
+        .with_context(|| format!("paste observation: {observed}"))?;
+    let screen = io.screen(until.at);
     // A blocking read cannot extend the request budget or authorize a stale claim.
     let screen = match screen {
         Ok(s) => s,
@@ -341,16 +383,20 @@ fn complete_screen(
         bail!("blocked composer: dialog or hook-review picker; no further input");
     }
     let parsed = composer_segments(&screen, tail, workspace);
-    *observed = format!("{parsed:?}");
-    check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
+    *observed = describe(&parsed);
+    until
+        .check(io)
+        .with_context(|| format!("paste observation: {observed}"))?;
     // FIFO processing makes the final rendered marker the completion
     // evidence. A merged tail has only cardinality evidence, not identity.
-    let complete = parsed.is_ok_and(|segments| match segments.last() {
-        Some(Segment::Inline(last)) => last == tail,
-        Some(Segment::Placeholder(_)) => observe(&segments, expected) == Observation::Complete,
-        None => false,
-    });
-    Ok(complete.then_some(screen))
+    Ok(parsed.ok().and_then(|segments| {
+        let complete = match segments.last() {
+            Some(Segment::Inline(last)) => last == tail,
+            Some(Segment::Placeholder(_)) => observe(&segments, expected) == Observation::Complete,
+            None => false,
+        };
+        complete.then_some((screen, segments))
+    }))
 }
 fn applied(
     io: &mut impl Input,
@@ -358,60 +404,79 @@ fn applied(
     expected: &str,
     tail: &str,
     workspace: &Path,
-) -> Result<String> {
+) -> Result<(String, Vec<Segment>)> {
     let mut observed = "unreadable: no screen observed".to_owned();
     loop {
-        if let Some(screen) =
-            complete_screen(io, deadline, expected, tail, workspace, &mut observed)?
-        {
-            return Ok(screen);
+        if let Some(draft) = complete_screen(
+            io,
+            Until::request(deadline),
+            expected,
+            tail,
+            workspace,
+            |parsed| format!("{parsed:?}"),
+            &mut observed,
+        )? {
+            return Ok(draft);
         }
         wait(io, deadline);
     }
 }
 // The one guarded Return. `screen` is the first read that showed the complete draft: the
 // Return is written no sooner than SUBMIT_SETTLE after it, and only against a screen the
-// helper reads unchanged. A changed screen gets no Return; the complete draft is read again
-// and guarded until SUBMIT_WINDOW after that first read. No input follows that read, so the
-// settle is not repeated for a later read.
+// helper reads unchanged. A changed screen gets no Return; the same draft is read again and
+// guarded until SUBMIT_WINDOW after that first read, which also bounds each read, guard and
+// locked write check. A complete read with another draft ends the delivery. No input
+// follows that first read, so the settle is not repeated for a later read. Diagnostics
+// carry the composer's class, never its text.
 fn submit_settled(
     io: &mut impl Input,
     deadline: Instant,
     expected: &str,
     tail: &str,
     workspace: &Path,
-    mut screen: String,
+    (mut screen, accepted): (String, Vec<Segment>),
 ) -> Result<()> {
     let seen = io.now();
     let settled = seen.checked_add(SUBMIT_SETTLE).unwrap_or(deadline);
-    let limit = seen.checked_add(SUBMIT_WINDOW).unwrap_or(deadline);
+    let until = match seen.checked_add(SUBMIT_WINDOW) {
+        Some(window) if window < deadline => Until {
+            at: window,
+            submit_window: true,
+        },
+        _ => Until::request(deadline),
+    };
     loop {
-        check(io, deadline)?;
+        until.check(io)?;
         let now = io.now();
         let remaining = settled.saturating_duration_since(now);
         if remaining.is_zero() {
             break;
         }
-        io.sleep(remaining.min(deadline.saturating_duration_since(now)));
+        io.sleep(remaining.min(until.at.saturating_duration_since(now)));
     }
-    let mut observed = "guarded submission found the screen changed".to_owned();
+    let mut observed = "the guarded screen changed".to_owned();
     loop {
-        check(io, deadline)?;
-        if io.submit(&screen)? {
+        until.check(io)?;
+        if io.submit(&screen, until.at)? {
             return Ok(());
         }
         screen = loop {
-            wait(io, limit.min(deadline));
-            if io.now() >= limit {
-                bail!(
-                    "composer changed before guarded submission; no Return was written within {} s of the first complete draft: {observed}",
-                    SUBMIT_WINDOW.as_secs()
-                );
-            }
-            if let Some(screen) =
-                complete_screen(io, deadline, expected, tail, workspace, &mut observed)?
-            {
-                break screen;
+            wait(io, until.at);
+            if let Some((read, draft)) = complete_screen(
+                io,
+                until,
+                expected,
+                tail,
+                workspace,
+                composer_class,
+                &mut observed,
+            )? {
+                if draft != accepted {
+                    bail!(
+                        "composer changed before guarded submission: the draft differs from the first complete draft"
+                    );
+                }
+                break read;
             }
         };
     }
@@ -420,14 +485,7 @@ fn classification(screen: Result<String>, tail: &str, workspace: &Path) -> Strin
     match screen {
         Err(error) => format!("unreadable ({error})"),
         Ok(screen) if overlay(&screen, tail, workspace) == Overlay::Blocked => "blocked".into(),
-        Ok(screen) => match composer_segments(&screen, tail, workspace) {
-            Ok(segments) if segments == [Segment::Inline("Ask Codex to do anything".into())] => {
-                "positively empty".into()
-            }
-            Ok(segments) if !segments.is_empty() => "populated".into(),
-            Ok(_) => "ambiguous".into(),
-            Err(error) => format!("ambiguous ({})", error.0),
-        },
+        Ok(screen) => composer_class(&composer_segments(&screen, tail, workspace)),
     }
 }
 fn run(
@@ -465,8 +523,8 @@ fn run(
         if count != tail.chars().count() + 1 {
             bail!("tail scalar count mismatch");
         }
-        let screen = applied(io, deadline, prompt, tail, workspace)?;
-        submit_settled(io, deadline, prompt, tail, workspace, screen)?;
+        let draft = applied(io, deadline, prompt, tail, workspace)?;
+        submit_settled(io, deadline, prompt, tail, workspace, draft)?;
         let binding_result = (|| -> Result<()> {
             check(io, deadline)?;
             loop {
@@ -482,7 +540,7 @@ fn run(
         binding_result.map_err(|error| {
             // Diagnostic only. The bounded reader may refuse an expired deadline;
             // report unreadable rather than pretending the last draft is still there.
-            let state = classification(io.screen(), tail, workspace);
+            let state = classification(io.screen(deadline), tail, workspace);
             anyhow::anyhow!("no claim binding observed: {error:#}; final composer: {state}")
         })
     })();
@@ -521,8 +579,8 @@ impl<H: console_control::HelperProcess> Input for Console<'_, H> {
         }
         Ok(())
     }
-    fn screen(&mut self) -> Result<String> {
-        self.client.read_screen(self.session, self.deadline)
+    fn screen(&mut self, until: Instant) -> Result<String> {
+        self.client.read_screen(self.session, until)
     }
     fn text(&mut self, text: &str) -> std::result::Result<usize, Failure> {
         let file = (|| -> Result<_> {
@@ -540,13 +598,13 @@ impl<H: console_control::HelperProcess> Input for Console<'_, H> {
         self.client
             .send_file_text_only(self.session, file.path(), self.claim, self.deadline)
     }
-    fn submit(&mut self, screen: &str) -> Result<bool> {
+    fn submit(&mut self, screen: &str, until: Instant) -> Result<bool> {
         self.client.submit_if_unchanged(
             self.directory,
             self.session,
             screen,
             Some(self.claim),
-            self.deadline,
+            until,
         )
     }
     fn bound(&mut self) -> Result<bool> {

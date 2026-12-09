@@ -156,7 +156,9 @@
   Codex 0.163.0 ends the 120 ms Enter-as-LF window when it applies a complete paste; Codex
   0.175.0 keeps it after the idle flush has drawn the paste (rust-v0.175.0
   `chat_composer/paste_input.rs` `handle_paste_burst_flush`, read, not run), so a Return it
-  reads within 120 ms of the last pasted character becomes an LF. No 150 ms proof exists.
+  reads within 120 ms of the last pasted character is not taken as a submit: the main
+  composer inserts an LF, and the startup composer holds it and drops it unless more text
+  follows within 120 ms. No 150 ms proof exists.
   A visible prefix with input still pending can absorb Return into a later burst.
 - Before writing, require the positive empty composer and a 20 s reserve. Write/drain body
   text only and verify its scalar count, then wait 150 ms before writing/draining LF plus the claim
@@ -189,8 +191,12 @@
   none. Write it no sooner than one second (`SUBMIT_SETTLE`) after the first read that
   showed the complete draft: Codex read the last pasted character before it drew that
   draft, so the Return is outside the 120 ms window. After a changed screen, read again and
-  guard the next complete draft, until ten seconds (`SUBMIT_WINDOW`) after that first read;
-  then end uncertain. After body dispatch all unconfirmed failures are uncertain, except a helper's
+  guard a complete read whose draft equals that first read's; another draft ends the
+  delivery uncertain with no Return. The reads, the guard and its locked write check expire
+  ten seconds (`SUBMIT_WINDOW`) after that first read; then end uncertain. Remove the wait
+  when every admitted Codex version ends the Enter-as-LF window when it applies a paste, or
+  Codex offers an addressed way to submit the initial prompt. After body dispatch all
+  unconfirmed failures are uncertain, except a helper's
   proven pre-write refusal. Never retry text or Return, including after late binding.
 - Sent requires this claim's `UserPromptSubmit` binding, which proves inspection; acceptance
   and completion remain the transcript observer's job. Missing binding is uncertain with
