@@ -68,11 +68,22 @@ fn report_handle(role: &str, child: &std::process::Child) {
     report(&format!("{role} handle"), child.as_raw_handle() as usize);
 }
 
+// Reported by a generation that failed, for example to start its child, so that the test fails
+// at once with its error instead of waiting for reports that will not come.
+const FAILED: &str = "TABCLI_T421_FAILED";
+
 #[test]
 fn tree_child() {
     let Ok(role) = std::env::var(ROLE) else {
         return;
     };
+    let failing = role.clone();
+    std::panic::set_hook(Box::new(move |failure| {
+        // One line: the test reads reports line by line.
+        let failure = failure.to_string().replace(['\r', '\n'], " ");
+        println!("\n{FAILED} {failing}: {failure}");
+        let _ = std::io::stdout().flush();
+    }));
     if std::env::var_os(GATE).is_some() {
         std::io::stdin().read_exact(&mut [0]).unwrap();
     }
@@ -250,13 +261,17 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above, record_provider:
     // report is skipped; a report that never arrives fails the wait below.
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(failure) = line.strip_prefix(FAILED) {
+                let _ = tx.send(Err(failure.trim().to_owned()));
+                continue;
+            }
             // A role's name can contain a space; its value cannot.
             let report = line
                 .strip_prefix("TABCLI_T421 ")
                 .and_then(|fields| fields.rsplit_once(' '))
                 .and_then(|(role, value)| Some((role.to_owned(), value.parse::<i64>().ok()?)));
             if let Some(report) = report {
-                let _ = tx.send(report);
+                let _ = tx.send(Ok(report));
             }
         }
     });
@@ -278,8 +293,16 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above, record_provider:
         expected.push("wrapper handle");
     }
     while !expected.iter().all(|role| tree.contains_key(*role)) {
-        let (role, value) = rx.recv_timeout(Duration::from_secs(120)).unwrap();
-        tree.insert(role, value);
+        match rx.recv_timeout(Duration::from_secs(120)).unwrap() {
+            Err(failure) => panic!("a fixture process failed: {failure}"),
+            Ok((role, value)) if role == NESTED && value < 0 => panic!(
+                "the nested breakaway request failed: {}",
+                std::io::Error::from_raw_os_error(i32::try_from(-value).unwrap())
+            ),
+            Ok((role, value)) => {
+                tree.insert(role, value);
+            }
+        }
     }
     // The provider's request to start a program outside its job was refused. Windows refuses
     // it only for the job a process is in itself, so below the Herdr terminal's job, which
