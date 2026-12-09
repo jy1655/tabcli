@@ -692,8 +692,8 @@ pub(in crate::native) fn console_control(
         bail!("{}", console_control::MISSING_PROCESS)
     };
     // The root has ended: it exited, or its PID now names another creation. A close reaches
-    // the console through the owner while the owner runs; an owner that may run but cannot be
-    // verified ends nothing and settles nothing.
+    // the console through the owner while the owner runs; an owner record that cannot be read,
+    // or an owner that may run but cannot be verified, ends nothing and settles nothing.
     let root_ended = || -> Result<ConsoleAnchor> {
         if !close_requested {
             return session_ended();
