@@ -3,7 +3,7 @@
 - Herdr is a Linux, macOS and Windows surface (`--terminal herdr`, also `hc` and `herdr-core`) in
   an already running Herdr Core. TAB speaks newline JSON-RPC 2.0, protocol generation 1, on
   the core's own socket or, on Windows, its named pipe (measured with hc 0.1.21 on macOS and
-  Linux, 2026-11-18; on Windows from the hc 0.1.21 source and one Pi run below). It never runs `hc`, whose
+  Linux, 2026-11-18; on Windows from the hc 0.1.21 source and the Pi runs below). It never runs `hc`, whose
   CLI starts a missing core, and never starts, restarts or stops a core. Other platforms refuse
   the kind. The Windows-only rules are at the end of this file.
 - When the core is absent, direct the user to open Herdr from the desktop or start hc outside
@@ -28,11 +28,15 @@
 - `terminal.run` gets argv `[tabcli, native-herdr-host, <session directory>,
   --launch-command, <script>]`, `no_notify`, `keep: false`, `rm: false`, the
   labels `tabcli-session` and a random `tabcli-launch`, and a random local name
-  (`tabcli-` and 24 hexadecimal digits). On macOS and Linux, on the launch connection, verify the local caller's
+  (`tabcli-` and 24 hexadecimal digits). On every OS, on the launch connection, verify the local caller's
   marker, live terminal and program ancestry before setting `parent` and `outlive_parent`.
-  With no verified caller, and on Windows even inside Herdr, use `no_parent`. A parented terminal appears under its caller in
-  the app and counts in hc child waits. hc stores `die_with_parent: false` and `notify: false`
-  in its terminal registry. The created terminal
+  With no verified caller, use `no_parent`. A parented terminal counts in hc child waits, and
+  hc stores `die_with_parent: false` and `notify: false` in its terminal registry. The Herdr app
+  can still end it when the caller's tab is closed or the caller is ended with the app's
+  `terminal.kill`; whether it does depends on the app version, the core version and where the
+  terminal is placed, and TAB does not control it. Record what the app lists or ends only as
+  what a run showed (the 0.4.47 macOS run and the Windows live run below), not as a rule of the
+  app. The created terminal
   is read back on the same connection (argv, launch label, name, live, not kept) with its
   program's PID and birth: `Terminal.pid` is the program's own PID and stays after
   it finishes (measured 2026-11-18). Linux verifies the socket peer with `SO_PEERCRED` and
@@ -278,7 +282,7 @@
   terminal: a Mac without Ghostty, Linux without tmux 3.2 or Windows without PowerShell 7
   fails at that terminal's open with its own refusal.
   An explicit `--terminal herdr` can launch outside Herdr.
-  On macOS and Linux both selection modes check the caller on the connection that creates the child before
+  Both selection modes check the caller on the connection that creates the child before
   naming a parent.
 - OSC 7501 status words, `hc wait` and templates are never request, completion or close
   evidence. Provider launch options under Herdr belong to that provider's boundary.
@@ -308,7 +312,7 @@
   an exited process, held or not, and a free PID have none. Caller ancestry reads parents from
   a process snapshot and accepts a parent only while it is live and created no later than its
   child, because Windows keeps a dead parent's PID, which a later process can hold. A parent
-  that cannot be inspected ends the walk, which can then only refuse.
+  that cannot be inspected ends the walk unverified.
 - The Windows launch host cannot exec. Its session directory is admitted as on Linux and then
   read again from a handle opened on the directory itself (`FILE_FLAG_OPEN_REPARSE_POINT`): no
   reparse point, and the trust store's access-list rule, where `FILE_DELETE_CHILD` and `DELETE`
@@ -360,14 +364,22 @@
   Windows, including Repair with a scripted owner observation and the real close transaction.
   The pipe transport (a real pipe of this user, and the account it reads for its server),
   the caller's check of a session directory for a core's account (elevated runner), process
-  births, parents, tokens, the installed
+  births, parents, tokens, the parent a creation names from those parents on a scripted core,
+  the installed
   lookup against an absent pipe, the directory admission, the Windows-only Repair tests,
   the attach line under PowerShell 7 and the
   binding wait run on the Windows CI runner. Live (reported by the
   verification session, 2026-11-18): the Windows PR head (505f0e7) passed the five native
   Windows self-test steps with Pi 1.5.0 on hc 0.1.21, Windows 11 x64, as a standard desktop
   user, with distinct turns and no terminal left after close; the release before it refused.
-  Claude and Agy on Windows Herdr have no live run.
+  Live (2026-12-09, a debug build of PR #481, hc 0.1.23, herdr-app 0.1.21, Pi 1.8.0, Windows
+  11 Home 10.0.26200, an administrator account without elevation): a Pi launch from a Herdr
+  tab's PowerShell got that tab's terminal as `parent`, with `die_with_parent: false` and
+  `notify: false`, was listed in that terminal's `sub_agents`, stayed live without a pane after
+  `tab.close` (then listed in no tab), and was removed by `close-session`; nothing was typed
+  into the tab.
+  Claude and Agy on Windows Herdr have no live run, nor has the app's `terminal.kill` of a
+  caller.
 
 ## Close by creation record
 

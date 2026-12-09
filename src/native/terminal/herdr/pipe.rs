@@ -127,7 +127,7 @@ pub(super) fn creation_time(pid: u32) -> Result<Option<u64>> {
 /// The parent of a live process. Windows keeps a child's parent PID after the parent ends,
 /// and that PID can then name a later process: only a live process created no later than
 /// the child is its parent. A parent that ended, a reused PID and a parent this process may
-/// not inspect are unknown, never a root: the walk can then only refuse, never accept, and
+/// not inspect are unknown, never a root: the walk then ends unverified, never verified, and
 /// it does not claim that the command runs outside the terminal.
 pub(super) fn parent_of(pid: u32) -> Result<super::Parent> {
     use super::Parent;

@@ -570,7 +570,7 @@ fn terminals_are_local_and_fully_described() {
 }
 
 #[test]
-fn creation_uses_the_platform_parent_policy_for_a_verified_caller() {
+fn creation_names_a_verified_caller_as_parent() {
     let core = FakeCore::new();
     core.0.borrow_mut().terminals.insert(
         "t3".into(),
@@ -584,12 +584,6 @@ fn creation_uses_the_platform_parent_policy_for_a_verified_caller() {
 
     created(&core);
     let run = &core.params("terminal.run")[0];
-    if cfg!(windows) {
-        assert_eq!(run["no_parent"], true);
-        assert!(run.get("parent").is_none());
-        assert!(run.get("outlive_parent").is_none());
-        return;
-    }
     assert_eq!(run["parent"], json!("t3"));
     assert_eq!(run["outlive_parent"], true);
     assert_eq!(run["no_notify"], true);
@@ -631,7 +625,6 @@ fn creation_never_parents_to_a_stale_or_remote_marker() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn explicit_creation_survives_a_caller_check_that_refuses_automatic_selection() {
     for unreadable_process in [true, false] {
@@ -754,7 +747,6 @@ fn creation_refuses_a_directory_the_cores_launch_host_would_refuse() {
 // When the caller check fails on the first connection, the terminal is created on a new one.
 // The directory is admitted on that connection, for the account that serves it, right before
 // `terminal.run`, not on the connection that was given up.
-#[cfg(unix)]
 #[test]
 fn creation_admits_the_directory_on_the_connection_that_runs_the_terminal() {
     let core = FakeCore::new();
@@ -2454,6 +2446,95 @@ fn the_windows_core_reads_births_parents_and_random_tokens() {
     assert_eq!(token.len(), 32);
     assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_ne!(token, core.launch_nonce().unwrap());
+}
+
+// Creation on a scripted core with this machine's own process reads (the Windows process
+// snapshot and creation times): a caller terminal whose program is an ancestor of this process
+// becomes the parent, with `outlive_parent`; one whose program is a live process outside that
+// chain does not, and the launch goes on without a parent.
+#[cfg(windows)]
+#[test]
+fn windows_creation_names_the_caller_its_process_ancestry_verifies() {
+    struct ThisMachine(FakeCore);
+    impl Core for ThisMachine {
+        fn endpoint(&self, deadline: Instant) -> Result<PathBuf> {
+            self.0.endpoint(deadline)
+        }
+        fn connect(&self, socket: &Path, deadline: Instant) -> Result<Box<dyn Connection + '_>> {
+            self.0.connect(socket, deadline)
+        }
+        fn executable(&self) -> Result<PathBuf> {
+            self.0.executable()
+        }
+        fn caller_terminal(&self) -> Option<String> {
+            self.0.caller_terminal()
+        }
+        fn current_pid(&self) -> u32 {
+            std::process::id()
+        }
+        fn parent_pid(&self, pid: u32) -> Result<Parent> {
+            super::pipe::parent_of(pid)
+        }
+        fn process_start(&self, pid: u32) -> Result<Option<HerdrHostBirth>> {
+            self.0.process_start(pid)
+        }
+        fn launch_nonce(&self) -> Result<String> {
+            self.0.launch_nonce()
+        }
+        fn admit_launch_directory(
+            &self,
+            directory: &Path,
+            account: Option<&HostAccount>,
+        ) -> Result<()> {
+            self.0.admit_launch_directory(directory, account)
+        }
+        fn pause(&self, _: Instant) {}
+    }
+    let Parent::Process(ancestor) = super::pipe::parent_of(std::process::id()).unwrap() else {
+        panic!("the test process has no parent that Windows shows");
+    };
+    // A live process outside this process's ancestry: `cmd.exe` waiting on its piped input,
+    // which starts nothing else and ends with the guard, also when an assertion fails.
+    struct Outsider(std::process::Child);
+    impl Drop for Outsider {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut outsider = Outsider(
+        std::process::Command::new("cmd.exe")
+            .arg("/D")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    for (program, verified) in [(ancestor, true), (outsider.0.id(), false)] {
+        let core = FakeCore::new();
+        core.0.borrow_mut().caller = Some("t3".into());
+        core.0.borrow_mut().terminals.insert(
+            "t3".into(),
+            json!({"address": "t3", "state": "live", "pid": program, "argv": ["shell"],
+                   "created_ms": 1}),
+        );
+        try_open(ThisMachine(core.clone()), "launch", Path::new(DIRECTORY)).unwrap();
+        let run = &core.params("terminal.run")[0];
+        if verified {
+            assert_eq!(run["parent"], json!("t3"), "{run}");
+            assert_eq!(run["outlive_parent"], true);
+            assert!(run.get("no_parent").is_none());
+        } else {
+            assert_eq!(run["no_parent"], true, "{run}");
+            assert!(run.get("parent").is_none());
+            assert!(run.get("outlive_parent").is_none());
+        }
+        assert_eq!(run["no_notify"], true);
+    }
+    let running = outsider.0.try_wait().unwrap().is_none();
+    assert!(running, "the outsider ended before the assertions finished");
 }
 
 // The PowerShell attach line, run by PowerShell 7 with a stand-in `hc`: hc sees the recorded
