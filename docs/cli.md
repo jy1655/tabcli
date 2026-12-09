@@ -750,9 +750,8 @@ Ghostty, Warp, WezTerm). Windows retains an active managed console for explicit 
 On any platform it happens for a launch that was never confirmed, which
 launch repair settles instead. `recovery_required` means a completion journal is pending, and
 recovery can change every later gate. `owner_unverified` means that dead-owner repair cannot judge the native session's recorded
-owner process, whatever session the record names (the process could not be inspected, its live
-identity contradicts the record, or the record carries another platform's identity), or, past
-the terminal handle, that a bound owner's control identity could not be read. The other two owner reasons are judged only past the
+owner process, whatever session the record names, or, past the terminal handle, that a bound
+owner's control identity could not be read. The other two owner reasons are judged only past the
 terminal handle, as part of the surface ownership check: a missing or unusable handle refuses
 first. `owner_control_unverified` means the owner is live, but the identity `tell`'s surface probe
 requires is missing or changed: on macOS its recorded birth, TTY or process groups, and on native

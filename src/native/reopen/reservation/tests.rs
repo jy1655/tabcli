@@ -3380,31 +3380,28 @@ fn reused_provider_pid_with_a_different_identity_releases_the_marker() {
         )
     );
 
-    record(terminal::WindowsProcessIdentity {
+    let conflicting = terminal::WindowsProcessIdentity {
         executable_path: format!("{}.other", identity.executable_path),
         ..identity.clone()
-    });
+    };
+    record(conflicting.clone());
     let cleanup = refused_launch_cleanup(
         &new,
         &test_launch_refusal(ReopenGate::ReopenVerificationFailed),
     )
     .unwrap();
     let pending = format!(
-        "provider process {pid} of refused session {new_id} could not be verified: process {pid} cannot be judged: the live process has the recorded creation time and another image: "
+        "provider process {pid} of refused session {new_id} could not be verified: process {pid} cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+        terminal::WindowsIncarnation(conflicting),
+        terminal::WindowsIncarnation(identity.clone()),
     );
-    assert!(
-        matches!(&cleanup, RefusedLaunchCleanup::Pending(reason) if reason.starts_with(&pending)),
-        "{cleanup:?}"
-    );
-    let refused = format!(
-        "{:#}",
-        inspect_reopen_source(&source, source_id).unwrap_err()
-    );
-    assert!(
-        refused.starts_with(&format!(
-            "{already}the refused launch may still hold the conversation: {pending}"
-        )),
-        "{refused}"
+    assert_eq!(cleanup, RefusedLaunchCleanup::Pending(pending.clone()));
+    assert_eq!(
+        format!(
+            "{:#}",
+            inspect_reopen_source(&source, source_id).unwrap_err()
+        ),
+        format!("{already}the refused launch may still hold the conversation: {pending}")
     );
 
     for (label, reused, reason) in [
@@ -3681,18 +3678,21 @@ fn image_conflict_at_the_recorded_creation_time_retains_reopen_marker() {
     )
     .unwrap();
     assert!(!cleanup.releases_marker(), "{cleanup:?}");
-    assert_eq!(
-        cleanup.to_string(),
-        format!(
-            "the refused launch may still hold the conversation: provider process {pid} of refused session {new_id} could not be verified: process {pid} cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
-            terminal::WindowsIncarnation(identity.clone()),
-            terminal::WindowsIncarnation(conflicting.clone()),
-            pid = record.pid,
-        )
+    let expected_cleanup = format!(
+        "the refused launch may still hold the conversation: provider process {pid} of refused session {new_id} could not be verified: process {pid} cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+        terminal::WindowsIncarnation(identity.clone()),
+        terminal::WindowsIncarnation(conflicting.clone()),
+        pid = record.pid,
     );
+    assert_eq!(cleanup.to_string(), expected_cleanup);
     let error = release_reopen_marker_after_refusal_with(&source, &new, Ok(()), || Ok(cleanup))
         .unwrap_err();
-    assert!(format!("{error:#}").contains("was not released"));
+    assert_eq!(
+        format!("{error:#}"),
+        format!(
+            "the reopen marker of source session {source_id} was not released: {expected_cleanup}"
+        )
+    );
     assert_eq!(snapshot_directory(&source), before);
 }
 

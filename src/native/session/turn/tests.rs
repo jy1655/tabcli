@@ -3223,25 +3223,28 @@ fn an_attached_wait_returns_repairs_error_for_an_image_conflict_at_the_recorded_
         .unwrap()
         .to_owned();
     let pid = std::process::id();
-    let mut identity = terminal::windows_process_identity(pid).unwrap();
-    identity.executable_path.push_str(".other");
+    let live = terminal::windows_process_identity(pid).unwrap();
+    let mut recorded = live.clone();
+    recorded.executable_path.push_str(".other");
     store
         .write_owner(&NativeSessionOwner {
             pid,
             managed_session_id: Some(session_id),
-            windows_process_identity: Some(identity),
+            windows_process_identity: Some(recorded.clone()),
             ..Default::default()
         })
         .unwrap();
     let status = || fs::read(store.record(CoreRecord::Status).path()).unwrap();
     let before = status();
     let conflict = format!(
-        "process {pid} cannot be judged: the live process has the recorded creation time and another image: "
+        "process {pid} cannot be judged: the live process has the recorded creation time and another image: recorded {:?}, live {:?}",
+        terminal::WindowsIncarnation(recorded),
+        terminal::WindowsIncarnation(live),
     );
     let requested = Duration::from_secs(20);
     let started = Instant::now();
     let error = turn::wait(&store, 0, None, None, started + requested, requested).unwrap_err();
-    assert!(format!("{error:#}").starts_with(&conflict), "{error:#}");
+    assert_eq!(format!("{error:#}"), conflict);
     let error = wait_for_status(
         store.directory(),
         SessionState::Ready,
@@ -3249,7 +3252,7 @@ fn an_attached_wait_returns_repairs_error_for_an_image_conflict_at_the_recorded_
         requested,
     )
     .unwrap_err();
-    assert!(format!("{error:#}").starts_with(&conflict), "{error:#}");
+    assert_eq!(format!("{error:#}"), conflict);
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "{:?}",
