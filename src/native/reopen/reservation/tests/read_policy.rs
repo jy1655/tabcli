@@ -75,7 +75,7 @@ fn reopen_marker_judgment_over_a_record_that_is_not_utf8() {
     .unwrap();
     corrupt_in_place(&path, "\"claim\":\"c");
     // A marker that is not UTF-8 is unreadable, and the read's error reaches the command.
-    let Err(error) = marker::observe(directory.path()) else {
+    let Err(error) = marker::observe(directory.path(), refused_launch_cleanup) else {
         panic!("a marker that is not UTF-8 must be unreadable");
     };
     let error = format!("{error:#}");

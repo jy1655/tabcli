@@ -3570,9 +3570,10 @@ fn inspection_error_with_dead_provider_pid_retains_reopen_marker() {
     let observe = |record: &ProviderProcessRecord| {
         observe_provider_process_with(record, |_| Err(anyhow::anyhow!("inspection failed")))
     };
-    let cleanup = refused_launch_cleanup_with(
+    let cleanup = refused_launch_cleanup_with::<()>(
         &new,
         &test_launch_refusal(ReopenGate::ReopenVerificationFailed),
+        || panic!("specific refusal did not need a lifecycle lock"),
         observe,
     )
     .unwrap();
@@ -4804,9 +4805,13 @@ fn copied_refused_launch_uses_no_spawn_proof_but_never_checks_a_recorded_pid() {
                 .unwrap();
         }
         let before = snapshot_directory(&dir);
-        let cleanup =
-            refused_launch_cleanup_with(&dir, &refusal, |_| panic!("copy probed provider"))
-                .unwrap();
+        let cleanup = refused_launch_cleanup_with::<()>(
+            &dir,
+            &refusal,
+            || panic!("specific refusal did not need a lifecycle lock"),
+            |_| panic!("copy probed provider"),
+        )
+        .unwrap();
         assert_eq!(cleanup.releases_marker(), !has_pid);
         assert_eq!(snapshot_directory(&dir), before);
     }

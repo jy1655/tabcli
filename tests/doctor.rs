@@ -975,7 +975,7 @@ fn reopen_marker_is_reported_with_its_release_condition_without_writes() {
         unverified["detail"]
             .as_str()
             .unwrap()
-            .contains("cannot be verified")
+            .contains("Cleanup could not be verified")
     );
     fs::remove_file(refused.join("provider-process.json")).unwrap();
     fs::remove_file(refused.join("native-session.json")).unwrap();
@@ -988,6 +988,153 @@ fn reopen_marker_is_reported_with_its_release_condition_without_writes() {
     assert_eq!(reconcilable["evidence"]["recorded_cleanup"], Value::Null);
     fs::write(fixture.directory.join("reopen.marker.json"), "not json").unwrap();
     observe("reopen_marker_unreadable", "unknown");
+}
+
+#[derive(Clone, Copy)]
+enum ReopenTargetLock {
+    Absent,
+    Available,
+    Busy,
+}
+
+fn check_failed_reopen_lock(
+    lock_state: ReopenTargetLock,
+    availability: &str,
+    reason: &str,
+) -> Value {
+    const TARGET: &str = "session-refused";
+    let fixture = Fixture::new("claude");
+    let closed = status("closed", 3, None);
+    write(&fixture.directory.join("status.json"), &closed);
+    write(&fixture.directory.join("closed.json"), &closed);
+    write(
+        &fixture.directory.join("reopen.marker.json"),
+        &json!({"schema":1, "claim":"1-2-3",
+            "provider_session_id":"6928ca1c-1234-4abc-8def-0123456789ab",
+            "reopened_by":TARGET, "created_unix_ms":1}),
+    );
+
+    let target = fixture.root.path().join(TARGET);
+    fs::create_dir_all(target.join("events")).unwrap();
+    write(
+        &target.join("manifest.json"),
+        &manifest(
+            TARGET,
+            "claude",
+            &fixture.root.path().join("provider"),
+            "2.1.280",
+            fixture.root.path(),
+            "refused reopen fixture",
+        ),
+    );
+    write(&target.join("status.json"), &status("failed", 3, None));
+    write(
+        &target.join("reopen.refusal.json"),
+        &json!({"schema":3, "phase":"launch", "gate":"launch-failed",
+            "detail":"launch refused", "created_unix_ms":3, "claim_token":"1-2-4"}),
+    );
+    write(
+        &target.join("launch.json"),
+        &json!({"schema":1, "claim_token":"1-2-4", "deadline_unix_ms":2, "phase":"pending"}),
+    );
+    write(
+        &target.join("hold.json"),
+        &json!({"held":true, "created_unix_ms":4}),
+    );
+    let lock_path = target.join("turn.claim.lock");
+    let existing_lock = !matches!(lock_state, ReopenTargetLock::Absent);
+    if existing_lock {
+        fs::write(&lock_path, b"existing lock").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    let snapshot = || {
+        entries(&target)
+            .into_iter()
+            .map(|(path, bytes)| {
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::metadata(&path).unwrap().permissions().mode()
+                };
+                #[cfg(not(unix))]
+                let mode = fs::metadata(&path).unwrap().permissions().readonly();
+                (path, (bytes, mode))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let inspect = || success(fixture.run(&["inspect", TARGET, "--json"]));
+    let before = inspect();
+    let (tell_state, tell_reason) = if existing_lock {
+        ("refused", "session_held")
+    } else {
+        ("unknown", "lifecycle_lock_absent")
+    };
+    let tell = &before["capabilities"]["tell"];
+    assert_eq!(tell["state"], tell_state);
+    assert_eq!(tell["reason"], tell_reason);
+    let records = snapshot();
+    let doctor = if matches!(lock_state, ReopenTargetLock::Busy) {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        fixture.doctor()
+    } else {
+        fixture.doctor()
+    };
+    let after = snapshot();
+    assert!(
+        after.keys().eq(records.keys()),
+        "doctor changed the directory entries: {:?} -> {:?}",
+        records.keys(),
+        after.keys()
+    );
+    for (path, (bytes, mode)) in records {
+        assert_eq!(after[&path].0, bytes, "bytes of {}", path.display());
+        assert_eq!(after[&path].1, mode, "mode of {}", path.display());
+    }
+    assert_eq!(&inspect()["capabilities"]["tell"], tell);
+    let marker = check(&doctor, "reopen_marker");
+    assert_eq!(marker["availability"], availability, "{marker}");
+    assert_eq!(marker["reason_code"], reason, "{marker}");
+    marker.clone()
+}
+
+#[test]
+fn doctor_leaves_absent_lifecycle_lock_absent() {
+    let marker = check_failed_reopen_lock(
+        ReopenTargetLock::Absent,
+        "unknown",
+        "reopen_marker_unverified",
+    );
+    assert_eq!(
+        marker["detail"],
+        "The reopen as session-refused was refused at launch (gate launch-failed). Cleanup could not be verified: the target has no lifecycle lock file available. Doctor does not create one. The next reopen attempts to acquire the lock and checks whether the marker can be released."
+    );
+}
+
+#[test]
+fn doctor_preserves_existing_lifecycle_lock() {
+    check_failed_reopen_lock(
+        ReopenTargetLock::Available,
+        "available",
+        "reopen_marker_reconcilable",
+    );
+}
+
+#[test]
+fn doctor_reports_busy_lifecycle_lock_without_writes() {
+    check_failed_reopen_lock(
+        ReopenTargetLock::Busy,
+        "unavailable",
+        "reopen_marker_retained",
+    );
 }
 
 // Every provider's version probe removes both callers' identities. Non-Claude probes

@@ -392,11 +392,10 @@ impl Store {
     pub(in crate::native) fn try_lock(&self) -> Result<Option<TurnClaimLock>> {
         try_lock(&self.directory)
     }
-    /// The lifecycle lock for a decision that changes nothing before it knows the directory is
-    /// its own (the launcher's early decisions): the existing lock file, opened for reading and
-    /// writing without creating or truncating it or changing its permissions (on macOS and
-    /// Linux without blocking, so that a special file cannot hold the open), accepted only when
-    /// the opened handle is a regular file, and locked exclusively in one attempt.
+    /// Acquires the lifecycle lock for the launcher's early decisions and doctor's Reopen
+    /// marker observation. Opens the existing lock file for reading and writing without creating,
+    /// truncating, or changing its permissions. On Unix the open is nonblocking, so a special
+    /// file cannot hold it. Only a regular file is accepted, with one exclusive lock attempt.
     pub(in crate::native) fn try_lock_existing(&self) -> Result<ExistingLock> {
         let mut options = OpenOptions::new();
         options.read(true).write(true);
