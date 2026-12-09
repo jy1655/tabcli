@@ -1,10 +1,12 @@
 //! A wrapper, its provider and the provider's child, each a run of this test binary, and in
 //! one arrangement a root above the wrapper. The wrapper enters the job that a session's
 //! wrapper enters (`enter_provider_job`) before it starts its provider. The generations
-//! inherit the test's anonymous pipes. Each reports its own PID before starting its child and
-//! stays live until the parent releases stdin, including on unwind. The first generation
-//! waits for one byte on stdin first, so that the test can place it in a job before it starts
-//! anything.
+//! inherit the test's anonymous pipes. Each reports its own PID, and the value of its own
+//! handle to each child it starts, and stays live until the parent releases stdin, including
+//! on unwind. The test takes every generation through its creator's handle, down from its own
+//! `Child`, before it reads an identity, so that the teardown can end no process the test does
+//! not hold. The first generation waits for one byte on stdin first, so that the test can place
+//! it in a job before it starts anything.
 use super::*;
 use crate::native::provider_process::enter_provider_job;
 use crate::native::session::owner::attest_owner;
@@ -21,14 +23,14 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_ACCESS_DENIED,
+    Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, HANDLE},
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectExtendedLimitInformation, SetInformationJobObject,
         },
-        Threading::{CREATE_BREAKAWAY_FROM_JOB, GetCurrentProcess},
+        Threading::{CREATE_BREAKAWAY_FROM_JOB, GetCurrentProcess, GetProcessId},
     },
 };
 
@@ -61,6 +63,11 @@ fn report(role: &str, value: impl std::fmt::Display) {
     std::io::stdout().flush().unwrap();
 }
 
+// The value of this process's own handle to a child it started, valid only in this process.
+fn report_handle(role: &str, child: &std::process::Child) {
+    report(&format!("{role} handle"), child.as_raw_handle() as usize);
+}
+
 #[test]
 fn tree_child() {
     let Ok(role) = std::env::var(ROLE) else {
@@ -72,10 +79,16 @@ fn tree_child() {
     report(&role, std::process::id());
     let mut _nested_job = None;
     let mut descendants = match role.as_str() {
-        "root" => vec![child("wrapper").spawn().unwrap()],
+        "root" => {
+            let wrapper = child("wrapper").spawn().unwrap();
+            report_handle("wrapper", &wrapper);
+            vec![wrapper]
+        }
         "wrapper" => {
             enter_provider_job().unwrap();
-            vec![child("provider").spawn().unwrap()]
+            let provider = child("provider").spawn().unwrap();
+            report_handle("provider", &provider);
+            vec![provider]
         }
         "provider" => {
             let refused = child("escapee")
@@ -83,10 +96,11 @@ fn tree_child() {
                 .spawn()
                 .map_or_else(|error| error.raw_os_error().unwrap_or(-1), |_| 0);
             report(BREAKAWAY, refused);
-            vec![
-                child("grandchild").spawn().unwrap(),
-                child("nester").spawn().unwrap(),
-            ]
+            let grandchild = child("grandchild").spawn().unwrap();
+            report_handle("grandchild", &grandchild);
+            let nester = child("nester").spawn().unwrap();
+            report_handle("nester", &nester);
+            vec![grandchild, nester]
         }
         "nester" => {
             let job = job_with_limits(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
@@ -97,6 +111,7 @@ fn tree_child() {
                 .spawn()
             {
                 Ok(escaped) => {
+                    report_handle("nested escapee", &escaped);
                     report(NESTED, escaped.id());
                     vec![escaped]
                 }
@@ -178,14 +193,33 @@ fn exits_within(process: &OwnedHandle, bound: Duration) -> bool {
     true
 }
 
-fn live(pid: u32) -> OwnedHandle {
-    let ProcessPin::Live(process) = terminal::windows::pin_teardown_process(
-        pid,
-        &terminal::windows_process_identity(pid).unwrap(),
-    )
-    .unwrap() else {
-        panic!("the fixture process {pid} must be live");
-    };
+// A process that `creator` started and still holds, taken through the test's handle to the
+// creator: `value` is the creator's own handle to it. While the test keeps the result, no
+// other process can have its PID.
+fn take(creator: &impl AsRawHandle, value: i64, pid: u32) -> OwnedHandle {
+    let mut handle: HANDLE = std::ptr::null_mut();
+    assert_ne!(
+        unsafe {
+            DuplicateHandle(
+                creator.as_raw_handle(),
+                usize::try_from(value).unwrap() as HANDLE,
+                GetCurrentProcess(),
+                &mut handle,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    assert_eq!(unsafe { GetProcessId(process.as_raw_handle()) }, pid);
+    assert!(
+        !process.exited().unwrap(),
+        "the fixture process {pid} must be live"
+    );
     process
 }
 
@@ -227,14 +261,22 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above, record_provider:
         }
     });
     let mut tree = HashMap::new();
-    let expected = [
+    let mut expected = vec![
         first_role,
         "wrapper",
         "provider",
         "grandchild",
         BREAKAWAY,
         NESTED,
+        "provider handle",
+        "grandchild handle",
+        "nester handle",
+        "nested escapee handle",
+        "nester",
     ];
+    if first_role == "root" {
+        expected.push("wrapper handle");
+    }
     while !expected.iter().all(|role| tree.contains_key(*role)) {
         let (role, value) = rx.recv_timeout(Duration::from_secs(120)).unwrap();
         tree.insert(role, value);
@@ -247,6 +289,23 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above, record_provider:
     let wrapper_pid = pid("wrapper");
     let provider_pid = pid("provider");
     assert_eq!(first.id(), pid(first_role));
+    // Every generation, taken through its creator before any identity is read, and kept until
+    // the test ends. The test created the first one itself.
+    let wrapper = if first_role == "root" {
+        take(&first, tree["wrapper handle"], wrapper_pid)
+    } else {
+        take(
+            &unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(GetCurrentProcess()) },
+            first.as_raw_handle() as i64,
+            wrapper_pid,
+        )
+    };
+    let provider = take(&wrapper, tree["provider handle"], provider_pid);
+    let grandchild = take(&provider, tree["grandchild handle"], pid("grandchild"));
+    // A process in a nested job that allows breakaway could start a child outside that job,
+    // but not outside the session's.
+    let nester = take(&provider, tree["nester handle"], tree["nester"] as u32);
+    let nested_escapee = take(&nester, tree["nested escapee handle"], pid(NESTED));
     let provider_identity = terminal::windows_process_identity(provider_pid).unwrap();
     let mut stale = provider_identity.clone();
     stale.creation_time ^= 1;
@@ -264,12 +323,6 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above, record_provider:
             "recorded Windows process {provider_pid} has a different executable at the same creation time"
         )
     );
-    let provider = live(provider_pid);
-    let wrapper = live(wrapper_pid);
-    let grandchild = live(pid("grandchild"));
-    // A process in a nested job that allows breakaway could start a child outside that job,
-    // but not outside the session's.
-    let nested_escapee = live(pid(NESTED));
     if let Some(hold) = &tab_hold {
         assert_eq!(hold.holds(&wrapper), matches!(above, Above::TabRootHeld));
         if matches!(above, Above::TabRootHeld) {
