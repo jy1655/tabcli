@@ -30,18 +30,13 @@
   labels `tabcli-session` and a random `tabcli-launch`, and a random local name
   (`tabcli-` and 24 hexadecimal digits). On every OS, on the launch connection, verify the local caller's
   marker, live terminal and program ancestry before setting `parent` and `outlive_parent`.
-  With no verified caller, use `no_parent`. A parented terminal counts in hc child waits;
-  `herdr-app ls` lists it in its caller's `sub_agents` only when the caller has a pane in a tab
-  (herdr-app 0.1.21 `window.rs`, `world`). How the app's own agent list shows it when the
-  caller has no pane was not checked. hc stores `die_with_parent: false` and `notify: false`
-  in its terminal registry. Read from herdr-app 0.1.18 to 0.1.21 (`window.rs` `kill_tree`,
-  `close_terminals`, `kill_targets`; `hc.rs` `legacy_child_lifetime`), not measured: the app's
-  `terminal.kill` of the caller also ends such a terminal unless it has a pane or a
-  `herdr.space` label, whatever the core's version; `tab.close` of the caller's tab ends it on
-  the same terms only when hc is older than 0.1.13, and keeps it with hc 0.1.13 or newer. An
-  app before 0.1.18 can end it on `tab.close` (the 0.1.18 changelog); apps after 0.1.21 were
-  not checked. The Windows live run below kept it on `tab.close` with herdr-app 0.1.21 and hc
-  0.1.23. The created terminal
+  With no verified caller, use `no_parent`. A parented terminal counts in hc child waits, and
+  hc stores `die_with_parent: false` and `notify: false` in its terminal registry. The Herdr app
+  can still end it when the caller's tab is closed or the caller is ended with the app's
+  `terminal.kill`; whether it does depends on the app version, the core version and where the
+  terminal is placed, and TAB does not control it. Record what the app lists or ends only as
+  what a run showed (the 0.4.47 macOS run and the Windows live run below), not as a rule of the
+  app. The created terminal
   is read back on the same connection (argv, launch label, name, live, not kept) with its
   program's PID and birth: `Terminal.pid` is the program's own PID and stays after
   it finishes (measured 2026-11-18). Linux verifies the socket peer with `SO_PEERCRED` and
@@ -380,8 +375,9 @@
   Live (2026-12-09, a debug build of PR #481, hc 0.1.23, herdr-app 0.1.21, Pi 1.8.0, Windows
   11 Home 10.0.26200, an administrator account without elevation): a Pi launch from a Herdr
   tab's PowerShell got that tab's terminal as `parent`, with `die_with_parent: false` and
-  `notify: false`, was listed in that terminal's `sub_agents`, stayed live after `tab.close`
-  (then listed in no tab), and was removed by `close-session`; nothing was typed into the tab.
+  `notify: false`, was listed in that terminal's `sub_agents`, stayed live without a pane after
+  `tab.close` (then listed in no tab), and was removed by `close-session`; nothing was typed
+  into the tab.
   Claude and Agy on Windows Herdr have no live run, nor has the app's `terminal.kill` of a
   caller.
 

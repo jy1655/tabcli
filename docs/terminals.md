@@ -170,13 +170,12 @@ Use an explicit choice from any terminal, or let detection select it inside an h
 tabcli ask claude --terminal herdr --workspace /path/to/project --prompt "Explain this project."
 ```
 
-When you launch from a verified Herdr terminal that has a pane in a Herdr tab, the app lists the
-new session as a sub-agent under that tab. This also works with an explicit `--terminal herdr`.
-How the app shows a session whose caller has no pane, such as another TAB session's terminal,
-has not been checked.
-Open the sub-agent to watch the session or answer a provider dialog. From outside Herdr, an
-explicit launch creates a parentless terminal. The returned `attach_command` opens that exact
-session from a shell in either case. Herdr displays a generated `tabcli-<24 hex digits>` name.
+When you launch from a verified Herdr terminal, TAB names that terminal as the new session's
+parent. This also works with an explicit `--terminal herdr`. Launched from a terminal in a Herdr
+tab, the session was listed as a sub-agent under that tab in a macOS run for 0.4.47 and in a
+Windows run on 2026-12-09. Open the sub-agent to watch the session or answer a provider dialog. From
+outside Herdr, an explicit launch creates a parentless terminal. The returned `attach_command`
+opens that exact session from a shell in either case. Herdr displays a generated `tabcli-<24 hex digits>` name.
 `macos-open-mode` does not affect this layout.
 
 For a temporary tab, run `herdr-app do terminal.keep --terminal <address>` using the local
@@ -193,16 +192,13 @@ On Linux the terminal starts bash with job control and without shell startup fil
 TAB pins the local socket, core identity and the created terminal. Later commands use that
 binding even when the caller's `HC_SESSION` or `HC_SOCKET` changes. A replaced or unreachable
 core is not evidence that a terminal is gone. Queries connect without starting a service.
-A parented session counts in the caller's `hc wait --children`. The core does not type child
-notifications into the caller. TAB asks the core to let the session outlive the caller
-(`outlive_parent`), but the Herdr app can still end it. With Herdr app 0.1.18 to 0.1.21,
-closing the caller's tab keeps the session when hc is 0.1.13 or newer; with an older hc it
-ends the session unless the session has a pane or a `herdr.space` label. Ending the caller with
-the app's `terminal.kill` command (`herdr-app do terminal.kill`) ends the session too, with any
-hc, unless the session has a pane or a `herdr.space` label. A Herdr app before 0.1.18 can end
-the session when the caller's tab closes (its 0.1.18 changelog), and apps after 0.1.21 were not
-checked. These rules are read from Herdr's source; only a tab close has been run, with Herdr
-app 0.1.21 and hc 0.1.23 on Windows (below).
+A parented session counts in the caller's `hc wait --children`. TAB asks the core to let the
+session outlive the caller (`outlive_parent`) and to type no notes into the caller
+(`no_notify`). The Herdr app can still end the session when the caller's tab is closed or the
+caller is ended with the app's `terminal.kill`. Whether it does depends on the app version, the
+core version and where the session's terminal is placed, and TAB does not control it. In a run
+on Windows on 2026-12-09 (Herdr app 0.1.21, hc 0.1.23), a session without a pane stayed live
+after its caller's tab was closed.
 
 Codex requires stable 0.169.0 or newer here: `--terminal herdr` refuses an older Codex, and
 inside an hc terminal the automatic choice gives it Ghostty (macOS) or tmux (Linux) instead.
@@ -271,11 +267,9 @@ tabcli ask pi --terminal herdr --workspace C:\path\to\project --prompt "Explain 
 ```
 
 Launched from a verified Herdr terminal, TAB names the caller as the new terminal's parent, as
-on [macOS and Linux](#herdr-core-on-macos-and-linux): when the caller has a pane in a Herdr tab,
-the app lists the session as a sub-agent under that tab, and the same limits apply when that
-tab closes or the app's `terminal.kill` ends the caller. From outside Herdr, or when TAB cannot
-verify that the command runs inside the caller's terminal, an explicit launch creates a
-parentless terminal.
+on [macOS and Linux](#herdr-core-on-macos-and-linux), and the Herdr app can still end the session
+in the same way. From outside Herdr, or when TAB cannot verify that the command runs inside the
+caller's terminal, an explicit launch creates a parentless terminal.
 The terminal runs TAB's launch host, which waits for its binding and then starts the same
 PowerShell 7 root that a managed console runs, so PowerShell 7 must be on the core's `PATH`.
 Pi and Agy keep their Windows input rules (a one-line prompt, their startup checks and
@@ -287,7 +281,7 @@ PowerShell line that sets `HC_SOCKET` for `hc attach` only and then restores it.
 [Closing a Herdr session](#closing-a-herdr-session). Only Pi has been run live on Windows Herdr.
 In a run on 2026-12-09 (hc 0.1.23, Herdr app 0.1.21, Pi 1.8.0), a Pi session launched from a
 Herdr tab was listed under that tab and nothing was typed into the tab; after the tab closed the
-session stayed live, listed in no tab, and `close-session` then removed it.
+session, which had no pane, stayed live, listed in no tab, and `close-session` then removed it.
 
 ## Linux / tmux
 
