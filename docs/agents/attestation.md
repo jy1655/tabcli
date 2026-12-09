@@ -7,8 +7,10 @@
   identity that contradicts the record (`Comparison::Contradictory`). Never derive a death
   from the liveness bool when an identity was recorded: on Windows that bool turns every open
   failure but access denial into "dead". The bool answers only pid-only records.
-- Unknown is not conservative by itself. Prune blocks, repair fails, the wait continues and the
-  exact-intent close resume refuses. A dead owner must reach Gone through the observer, or every
+- Unknown is not conservative by itself. Prune blocks, repair fails, the `wait` poll and the
+  owner check of an attached `ask` or `tell` wait continue, and the exact-intent close resume
+  refuses. An attached wait runs Repair first, so where Repair examines the owner it returns
+  Repair's error. A dead owner must reach Gone through the observer, or every
   command on that session fails: "every unverified open failure is Unknown" would have made every
   dead Windows owner Unknown (plan defect found in review, 2026-10-15, #190).
 - A reused pid is the verified death of the recorded incarnation and grants no authority over its

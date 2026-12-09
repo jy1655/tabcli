@@ -120,8 +120,10 @@ fn r1_c6_reused_projects_mismatch_without_inspection_error() {
 }
 
 // A live Windows owner with its recorded creation time and another image cannot be judged:
-// dead-owner Repair fails, prune blocks and the running wait of an attached `ask` or `tell`
-// continues. The `wait` command's pending poll has its own test in `query/wait.rs`.
+// dead-owner Repair fails, prune blocks and the owner check of an attached `ask` or `tell`
+// wait accepts it. That wait runs Repair first and so returns Repair's error
+// (`turn/tests.rs`); the `wait` command's pending poll keeps the request pending
+// (`query/wait.rs`).
 #[test]
 fn windows_image_conflict_at_the_recorded_creation_time_settles_no_consumer() {
     use crate::native::terminal::{WindowsIncarnation, WindowsProcessIdentity};

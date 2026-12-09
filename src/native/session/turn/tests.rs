@@ -3205,3 +3205,56 @@ fn the_turn_wait_refuses_a_linked_events_directory() {
     .unwrap_err();
     assert_eq!(format!("{error:#}"), "events directory is a symlink");
 }
+
+// An attached `ask` or `tell` wait runs Repair before its owner check. A live owner with its
+// recorded creation time and another image cannot be judged: Repair fails with the conflict,
+// so the attached wait returns that error at once and leaves the session's records as they
+// were. Driven through the installed owner observation of this test process.
+#[cfg(windows)]
+#[test]
+fn an_attached_wait_returns_repairs_error_for_an_image_conflict_at_the_recorded_creation_time() {
+    use crate::native::terminal::ownership::NativeSessionOwner;
+    let (directory, store) = fixture(SessionState::Working);
+    let session_id = directory
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let pid = std::process::id();
+    let mut identity = terminal::windows_process_identity(pid).unwrap();
+    identity.executable_path.push_str(".other");
+    store
+        .write_owner(&NativeSessionOwner {
+            pid,
+            managed_session_id: Some(session_id),
+            windows_process_identity: Some(identity),
+            ..Default::default()
+        })
+        .unwrap();
+    let status = || fs::read(store.record(CoreRecord::Status).path()).unwrap();
+    let before = status();
+    let conflict = format!(
+        "process {pid} cannot be judged: the live process has the recorded creation time and another image: "
+    );
+    let requested = Duration::from_secs(20);
+    let started = Instant::now();
+    let error = turn::wait(&store, 0, None, None, started + requested, requested).unwrap_err();
+    assert!(format!("{error:#}").starts_with(&conflict), "{error:#}");
+    let error = wait_for_status(
+        store.directory(),
+        SessionState::Ready,
+        Instant::now() + requested,
+        requested,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").starts_with(&conflict), "{error:#}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(status(), before);
+    assert_eq!(store.status().unwrap().state, SessionState::Working);
+}
