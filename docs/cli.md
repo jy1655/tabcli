@@ -1860,8 +1860,9 @@ invalid, or changed during the close, or if its recorded incarnation is proven g
 recorded provider could still be running and cannot be verified, close refuses before ending
 either process and keeps the terminal handle.
 If wrapper exit cannot be confirmed, the refusal reports any confirmed provider stop and the
-handle stays available for a retry. Windows has no foreground process group and TAB places
-the interactive provider in no job object, so descendants may survive.
+handle stays available for a retry. On Windows, ending the wrapper also ends every process that
+is then in the session's job (see [Current Windows Surface Boundary](agents/windows.md)); a
+wrapper of an earlier release enters no such job.
 
 While a native session is `launching` with no surface handle and a pending launch deadline still in the
 future, close refuses without changing the session or its claim:

@@ -30,8 +30,33 @@
   the skipped provider or record error.
   If a validly recorded provider could still be live and its identity cannot be verified, close
   keeps the terminal handle and ends neither process.
-  Windows has no foreground process group and TAB places the interactive provider in no job
-  object, so its descendants can survive.
+  Ending the wrapper ends every process then in its job (next item), a skipped provider included.
+- Windows has no foreground process group, so the wrapper enters a job of its own before it
+  starts anything (`enter_provider_job`, `provider_process.rs`), and the process it spawns as
+  the provider, the shim for a `.ps1` or `.cmd` provider, is created inside it. Stable
+  `std::process::Command` cannot name a separate job for the child at its creation. Do not
+  create the provider first and put it in a job afterwards: a wrapper that ends in between
+  leaves it outside (measured 2026-12-09, Windows 11 26200). By default, a process that a
+  member of the job creates is in the job too ([job
+  objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)). The job
+  allows no breakaway. A breakaway request from a process whose own job is this one fails with
+  access denied, and no program starts: the cost the owner accepted with that decision
+  (2026-12-09). From a nested job that allows breakaway, the program starts and stays in the
+  first job up the chain that refuses breakaway, at the latest this one. Keep breakaway
+  refused: in a job that allows it, `bash -c` (Git for Windows) left the `sleep` it started in
+  no job (measured 2026-12-09, Windows 11 26200). No record names the job; its only handle is
+  the wrapper's, and Windows closes it when the wrapper's process ends, however it ends, which
+  ends every process then in the job (owner's decision, 2026-12-09). That a normal exit ends
+  what is then in the job is Windows-only, by that decision; the macOS and Linux wrapper ends
+  nothing when it exits. The job nests in a Herdr terminal's job and below a tab host's root,
+  whether the host has released the root's job or still holds it. A wrapper of an earlier
+  release enters no job of its own. Measured 2026-12-09 on Windows 11 (26200): a TAB session
+  that a managed session's shell started in the console window form was in the outer session's
+  job and ended with the outer session; started as a Windows Terminal tab or as a Herdr
+  terminal it was outside that job and kept running.
+- On a closed pseudoconsole, the provider attached to it finished a one-second close handler
+  before the wrapper ended (`a_closed_console_lets_the_provider_finish_its_close_handling`).
+  Do not give the wrapper a console control handler that ends it before its provider.
 
 - A managed console on native Windows is a tab of Windows Terminal, and a console window
   of its own only when no tab can be had: `wt.exe` is not on an absolute `PATH` entry, the
@@ -102,8 +127,8 @@
   In Windows Terminal, successful host exit closes the tab and ends attached clients,
   including any wrapper or provider still attached.
 - An owned close ends the console processes it found when it attached. A process that the
-  session starts while it is being closed can survive the close; this is unchanged and
-  holds for both surfaces.
+  session starts while it is being closed can survive the close if it is outside the session's
+  job; this holds for both surfaces.
 - While the root runs, an owned close attaches by the root as it always has. The owner lookup
   there only orders the termination requests: an owner record that cannot be read, or an owner
   that cannot be verified, only loses its place in that order.

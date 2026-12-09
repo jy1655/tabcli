@@ -35,8 +35,8 @@
   close ends the recorded provider and then the wrapper, confirming their exits before settling.
   A valid provider record whose process may be live and whose identity cannot be verified
   blocks both stops.
-  Windows has no foreground process group and TAB places the interactive provider in no job
-  object, so descendants can survive ([#461](https://github.com/jy1655/tabcli/issues/461)).
+  The wrapper's end closes its job, which ends every process in it (see Current Windows Surface
+  Boundary).
 - An owned Windows console close whose root has ended (exited, or its PID reused) reads and
   attests the bound owner record again after the close decision: a live incarnation is the
   console's presence and the close goes on through it, a gone one (including one whose PID is
