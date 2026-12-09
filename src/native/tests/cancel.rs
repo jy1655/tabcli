@@ -59,7 +59,7 @@ fn every_provider_declares_session_specific_cancel_support() {
                     )
                 }
             ),
-            provider::CancelSupport::Supported => {
+            provider::CancelSupport::Supported(_) => {
                 panic!("no session capability evidence was installed")
             }
         }

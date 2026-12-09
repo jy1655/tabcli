@@ -68,7 +68,8 @@ A record whose name and schema one provider or terminal adapter owns. It lives i
 directory and is written with the Store's primitives, but no other module reads it.
 A component installed inside a provider by its adapter may read that adapter's private
 records, and core records only through a contract declared in `AGENTS.md` (currently the
-Pi extension's `turn.claim` and `cancel.json`).
+Pi extension that a session launched before startup schema 3 keeps: `turn.claim`, and for
+schema 2 also `cancel.json`).
 _Avoid_: scratch file, side file
 
 ### Turns
@@ -81,6 +82,15 @@ _Avoid_: message, round, exchange
 The exclusive right to deliver the next turn of a session. One claim exists at a time; it is
 released when the turn completes, fails, or is rolled back.
 _Avoid_: lock, lease, token (the token is the claim's identifier, not the claim)
+
+**Claim retirement**:
+The step every release of a Claim takes first, under the lifecycle lock: an adapter whose own
+Launch decision shows that it installed a component for the session removes the private records
+that would let that component treat the Claim as current or act for it, and only then is the
+claim file removed. A retirement that fails keeps the Claim. Today only Pi retires anything: its
+pending turn, cancel request and acceptance, in a session that has Pi's launch decision record.
+A session without that record retires nothing, and other private records that name a Claim stay.
+_Avoid_: cleanup, teardown
 
 **Claim currency**:
 Whether a claim still identifies the current delivery right under the caller's session-state,

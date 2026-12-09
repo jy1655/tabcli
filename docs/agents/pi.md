@@ -1,30 +1,77 @@
 # Current Pi Boundary
 
-- The Pi-installed extension reads core `turn.claim` and `cancel.json` read-only as a
-  declared exception to the adapter-private record boundary. The whole UTF-8 claim,
-  trimmed, is the current Claim token and currency guard; a changed or absent token
-  ends correlation and cancel authority.
-  Cancel is a JSON object with schema 1 and a string `claim_token`; other fields are
-  ignored and parse failure supplies no intent. Claims can end through paths the adapter
-  does not observe while Pi may still run (2026-10-15 critique). A Pi-owned copy would
-  require retirement notification on every release path and a two-record publication
-  protocol to avoid retaining abort authority. Tests execute the extension with real core
-  writer output and round-trip its output through Rust readers. Replace these core reads
-  when Pi provides an addressed interruption endpoint and TAB has an adapter claim
-  retirement boundary.
-  Both reads take TAB's core read policy (owner's decision, 2026-11-16): a link at the
-  record's path, dangling or not, or any entry that is not a regular file is refused, and
-  the bytes are decoded as fatal UTF-8; a refusal reads as no Claim or no cancel intent.
-  The extension is copied into the session directory at launch, so a Pi session already
-  running keeps the extension it was launched with, which follows a link and decodes
-  invalid UTF-8 lossily, until it is relaunched.
+- The Pi-installed extension (startup schema 3) reads only this adapter's records, never
+  a core record. `pi-pending-turn.json` is its Claim: token, marker and currency guard. An
+  absent, changed or invalid record gives a new prompt no correlation and a timer tick no
+  abort; a run already correlated keeps its result identity, which the Report checks
+  against the core Claim. A record that `read_pending_turn` rejects must be invalid to the
+  extension too.
+  `pi-cancel-request.json` is its cancel intent: schema 1 and the Claim's token. A link at
+  a record's path, anything but a regular file or more than 4096 bytes reads as no record,
+  and each record is accepted only as exactly the bytes its writer produces: the pending
+  turn as TAB writes `schema`, `claim_token`, `marker` and an optional `windows_input`,
+  the request as TAB writes `schema` and `claim_token` for the current Claim, the
+  acceptance as the extension writes it. A member added to a TAB-written record needs a
+  new startup schema, and a session of an older schema must keep getting the bytes its
+  extension accepts; keep other per-turn adapter state in another record.
+  `pi-launch-decision.json` is this adapter's Launch decision: the launch plan writes it
+  once, before the pending turn, the extension copy and the Pi process exist, and nothing
+  rewrites it. It alone decides whether a release retires Pi's records. Only a regular
+  file holding exactly the bytes the plan writes is that evidence; no manifest, completion
+  journal or startup record stands in for it, and a session without it retires nothing and
+  never fails for it, whether it is another provider's session holding Pi-named files or a
+  Pi session an earlier binary launched. The record is the same bytes in every session, so
+  TAB treats whatever session directory holds it as a Pi installation: it does not tell a
+  record placed there by something else from its own. A later extension schema writes
+  its own record and must keep accepting the exact record of every earlier schema from 3
+  on: a session whose record a release does not recognise is no longer retired.
+  In a session whose releases read that record, the pending turn and the request exist
+  only while the core Claim they name is installed. Every release of a Claim goes through
+  `retire_and_remove_claim_locked` (`src/native/session/turn.rs`): under the lifecycle
+  lock every adapter retires (`provider::retire_claim`) before the claim file is removed,
+  and Pi removes the request, `pi-cancel-accepted.json` and the pending turn.
+  A retirement failure keeps the Claim installed. Never remove the claim file by another
+  route, and never retire outside the lifecycle lock. The extension takes no lock: a timer
+  tick that has read both records can still abort its own run after retirement, and the
+  acceptance it then writes names a retired Claim and grants nothing. A hook that finds no
+  pending turn finishes an interrupted settlement before it returns success, because Pi
+  drops its payload then. Read the pending turn under the lifecycle lock wherever a read
+  error is reported as a session failure (the failure monitor).
+  `cancel` records core `cancel.json` first and never takes it back, then forwards the
+  request record under the same lock. A forward error keeps the intent and is completed by
+  repeating `cancel` while that Request is still the active one and the session still
+  supports cancel; the repeat addresses whichever Request is active when it runs.
+  "Already recorded" applies only when the request record holds exactly the bytes written
+  for the current Claim. Another readable entry at its path is replaced, which can fail (a
+  directory there); a path that cannot be inspected, or a file of that length that cannot
+  be read, is an error. A recorded intent that names another Request than the Claim's
+  Receipt is an error and is never forwarded.
+  A session launched before schema 3 keeps the extension it was launched with, which
+  reported schema 1 or 2. Both read core `turn.claim` (the whole UTF-8 text, trimmed) as
+  their Claim, and schema 2 also reads `cancel.json` as its cancel intent, read-only under
+  the core read policy (owner's decision, 2026-11-16; a copy made before it follows a link
+  and decodes lossily), as a declared exception to the adapter-private record boundary.
+  For schema 2 the recorded intent is the delivery and nothing is forwarded; schema 1 has
+  no cancel. Such a session has no launch decision record, so nothing is retired in it:
+  the wrapper that launched it can be an older binary, whose failure monitor reads the
+  pending turn without the lifecycle lock and reports a record that vanishes under that
+  read as a session failure. Keep both core records in their current form while such a
+  session can be open, and never rewrite a carried startup record to another schema.
+  Do not downgrade the installed binary or `AGENT_BRIDGE_EXECUTABLE` while a Pi session
+  launched by a newer binary is open: an older `cancel` refuses schema 3, and an older
+  `tell` or hook into such a session is unsupported, because it releases Claims without
+  retirement.
+  Tests execute both extensions (the schema 2 one as a fixture) with real writer output and
+  round-trip their output through Rust readers. Replace the pending-turn currency, the
+  request record and the polling when Pi provides an addressed interruption endpoint for a
+  running interactive session.
 
 - Native Windows Pi input has no verified addressed first-party endpoint with per-turn
-  acceptance. TAB requires the installed extension's actual schema 2 startup record
+  acceptance. TAB requires the installed extension's actual schema 2 or 3 startup record
   with `input_ack_schema: 1` before one console attempt, never a version inference.
   The extension matches the complete framed prompt's SHA-256 and UTF-8 byte length to
-  Pi pending state at `before_agent_start`. Reading the whole trimmed core `turn.claim`
-  at the correlated `agent_start` is also a declared read-only exception: it witnesses
+  Pi pending state at `before_agent_start`. Reading that Claim's pending turn again at the
+  correlated `agent_start` (a schema 2 extension: core `turn.claim`) witnesses
   historical submission, without acquiring result or cancel authority. Latch one receipt
   publication attempt per claim before writing `pi-input-accepted-<claim>.json` through
   exclusive temporary creation and rename. Retirement after the witness read or a Pi
@@ -48,8 +95,8 @@
   (#324) made the token-only installation visible.
 - Pi v1.0.4 exposes `ctx.abort()` to an interactive extension, but no verified official
   endpoint addresses that running interactive session from outside. Cancel therefore
-  reaches the official API through a Pi-owned record and polling fallback. Replace the
-  polling and acceptance record when Pi provides that addressed interruption endpoint.
+  reaches the official API through Pi-owned records and polling fallback. Replace the
+  polling and those records when Pi provides that addressed interruption endpoint.
 - A captured context resolves the runtime at call time; it does not identify a turn.
   Start the 200 ms timer at `agent_start`, invalidate its run before clearing it at
   `agent_end`, `agent_settled`, shutdown or a new run, and require both the current Claim
@@ -64,10 +111,11 @@
   Pi 1.0.4, 2026-10-11). Do not classify other errors by an abort substring. Direct Esc
   stays an ordinary failure and identifies no actor. Exit before reporting keeps the
   ordinary recovery semantics.
-- The installed extension proves cancel capability with schema 2 startup readiness.
+- The installed extension proves cancel capability with schema 2 or 3 startup readiness.
   The adapter carries that evidence to the next Claim and clears its acceptance record
-  at pending-turn installation or rollback. Never upgrade a schema 1 session by version
-  inference. Other modules do not read Pi's acceptance record.
+  at pending-turn installation and rollback, and at Claim retirement in a session that
+  has the launch decision record. Never upgrade a schema 1 session by version inference.
+  Other modules do not read Pi's acceptance record.
 - Retry and compaction can settle without a new aborted `agent_end`; record what Pi
   reports, not what the cancel intended. Pi returns queued messages to the editor on
   abort. TAB uses no Pi queue and deletes no editor input. Tell the user to check

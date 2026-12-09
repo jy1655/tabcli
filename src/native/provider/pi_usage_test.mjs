@@ -35,8 +35,9 @@ function fixture(name) {
   let failDelivery = false;
   const context = vm.createContext({
     process: { env: { AGENT_BRIDGE_NATIVE_SESSION_DIR: dir, AGENT_BRIDGE_EXECUTABLE: "fake" }, pid: 1, platform: "test" },
-    join, readFileSync: fs.readFileSync, unlinkSync: fs.unlinkSync,
-    lstatSync: fs.lstatSync, TextDecoder,
+    join, Buffer, TextDecoder, unlinkSync: fs.unlinkSync,
+    lstatSync: fs.lstatSync, openSync: fs.openSync, fstatSync: fs.fstatSync,
+    readSync: fs.readSync, closeSync: fs.closeSync,
     writeFileSync: fs.writeFileSync, renameSync: fs.renameSync,
     spawnSync(_executable, _args, options) {
       payloads.push(JSON.parse(options.input));
@@ -54,8 +55,9 @@ function fixture(name) {
     ui: { notify() {} },
   };
   const emit = async (name, event = {}) => handlers.get(name)?.(event, ctx);
+  // The extension's Claim is the pending turn record TAB installs for that Claim.
   const start = async (token) => {
-    fs.writeFileSync(join(dir, "turn.claim"), record(token).claim);
+    fs.writeFileSync(join(dir, "pi-pending-turn.json"), record(token).pending);
     await emit("before_agent_start", { prompt: record(token).prompt });
     await emit("agent_start");
   };
@@ -168,7 +170,8 @@ for (const [name, usage, field] of [
 {
   const f = fixture("cancelled_keeps_usage");
   await f.start(f.first);
-  fs.writeFileSync(join(f.dir, "cancel.json"), f.record(f.first).cancel);
+  // The forwarded request a real `cancel` published for this Claim.
+  fs.writeFileSync(join(f.dir, "pi-cancel-request.json"), f.record(f.first).cancel);
   f.tick();
   await f.emit("agent_end", { messages: [
     message("tool_use"), message("tool_result"),

@@ -125,13 +125,24 @@ pub(in crate::native) fn request(store: &Store, id: &str) -> Result<Cancel> {
 pub(in crate::native) struct Admitted {
     pub(in crate::native) request_id: String,
     claim_token: String,
+    /// The intent an earlier `cancel` recorded for this Claim without the provider
+    /// integration's copy being published. The action forwards this record again; it does
+    /// not record a second intent.
+    recorded: Option<Cancel>,
+    forwarding: provider::CancelForwarding,
 }
 
-/// The cancel admission without its write: every read and gate `cancel` makes before it
-/// records the request, in the same order. The caller holds the lifecycle lock (exclusive
-/// for the action, the query's retained shared lock for an observer); this function takes
-/// no lock and writes nothing. A gate refusal is a [`Refusal`]; any other error is
-/// evidence that could not be read.
+/// The cancel admission without its writes: every read and gate `cancel` makes before it
+/// records and forwards the request, in the same order. The caller holds the lifecycle lock
+/// (exclusive for the action, the query's retained shared lock for an observer); this
+/// function takes no lock and writes nothing. A gate refusal is a [`Refusal`]; any other
+/// error is evidence that could not be read.
+///
+/// An intent recorded for the current Claim refuses as already recorded only when the
+/// adapter reports its copy published. An intent that an interrupted `cancel` left without
+/// that copy is admitted, so that repeating the command completes the forwarding; when the
+/// adapter no longer supports cancel for the session, its refusal is the answer, because
+/// nothing then shows that the recorded intent ever reached the provider.
 pub(in crate::native) fn admission(
     reader: &Reader,
     id: &str,
@@ -187,7 +198,33 @@ pub(in crate::native) fn admission(
         )
         .into());
     }
-    if read(reader)?.is_some_and(|r| r.claim_token == token) {
+    let recorded = read(reader)?.filter(|record| record.claim_token == token);
+    // An intent is reused only as the one recorded for this Claim's own request. A record
+    // that pairs the current Claim with another request was not written by `cancel`:
+    // forwarding it would interrupt this request in that one's name.
+    if let Some(record) = &recorded
+        && record.request_id != receipt.request_id
+    {
+        bail!(
+            "cancel record names request {} but the active claim's receipt is request {}; nothing was forwarded",
+            record.request_id,
+            receipt.request_id
+        );
+    }
+    let forwarding = match support()? {
+        provider::CancelSupport::Supported(forwarding) => forwarding,
+        provider::CancelSupport::Unsupported(reason) => {
+            return Err(Refusal::new(
+                RefusalReason::ProviderUnsupported,
+                reason,
+                Some(&receipt.request_id),
+            )
+            .into());
+        }
+    };
+    if let Some(record) = &recorded
+        && (forwarding.forwarded)(reader, record)?
+    {
         return Err(Refusal::new(
             RefusalReason::CancelAlreadyRecorded,
             format!(
@@ -198,17 +235,11 @@ pub(in crate::native) fn admission(
         )
         .into());
     }
-    if let provider::CancelSupport::Unsupported(reason) = support()? {
-        return Err(Refusal::new(
-            RefusalReason::ProviderUnsupported,
-            reason,
-            Some(&receipt.request_id),
-        )
-        .into());
-    }
     Ok(Admitted {
         request_id: receipt.request_id,
         claim_token: token,
+        recorded,
+        forwarding,
     })
 }
 
@@ -221,19 +252,49 @@ fn request_with_support(
     let Admitted {
         request_id,
         claim_token,
+        recorded,
+        forwarding,
     } = admission(store, id, support)?;
-    let record = Cancel {
-        schema: 1,
-        request_id,
-        claim_token,
-        created_unix_ms: unix_ms(),
+    let record = match recorded {
+        Some(record) => record,
+        None => {
+            let record = Cancel {
+                schema: 1,
+                request_id,
+                claim_token,
+                created_unix_ms: unix_ms(),
+            };
+            // A write can fail after its record became visible, so this failure does not
+            // prove that no intent is recorded.
+            store
+                .record(CoreRecord::Cancel)
+                .write_json(&record)
+                .with_context(|| {
+                    format!(
+                        "failed to record the cancel for request {}; the record may still have become visible",
+                        record.request_id
+                    )
+                })?;
+            record
+        }
     };
-    store
-        .record(CoreRecord::Cancel)
-        .write_json(&record)
-        .context("failed to record cancel request")?;
+    // The intent is never taken back. A write can fail after its record became visible, and
+    // an integration that reads the intent itself may already have acted on it, so a failed
+    // forward proves nothing about what the provider saw: the intent stays recorded, and a
+    // repeated `cancel` forwards it again or finds the copy published. The repeat addresses
+    // whichever request is active when it takes the lock, so the error tells the caller to
+    // repeat only when no follow-up can start in between.
+    (forwarding.forward)(store, &record).with_context(|| {
+        format!(
+            "the cancel for request {} is recorded, but forwarding it to the provider integration failed and may or may not have taken effect; cancel applies to the request that is active when it runs, so run it again only if no follow-up can be delivered to this session in between",
+            record.request_id
+        )
+    })?;
     Ok(record)
 }
+
+#[cfg(test)]
+mod forwarding_tests;
 
 #[cfg(test)]
 mod tests {
@@ -252,9 +313,15 @@ mod tests {
         (dir, store, claim)
     }
 
+    // An integration that reads the recorded intent itself: recording is the forwarding.
+    const INTENT_IS_FORWARDED: provider::CancelForwarding = provider::CancelForwarding {
+        forwarded: |_, _| Ok(true),
+        forward: |_, _| Ok(()),
+    };
+
     fn supported(store: &Store) -> Result<Cancel> {
         request_with_support(store, "session-test", || {
-            Ok(provider::CancelSupport::Supported)
+            Ok(provider::CancelSupport::Supported(INTENT_IS_FORWARDED))
         })
     }
 

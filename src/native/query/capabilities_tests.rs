@@ -122,6 +122,68 @@ fn pi_current_claim_is_admissible_and_the_action_then_records_once() {
     assert_action_refuses(&fixture.directory, &observed);
 }
 
+// An intent recorded without the adapter's copy (a `cancel` that stopped between its two
+// writes) is admissible again, and the action then forwards that intent instead of
+// recording another.
+#[test]
+fn a_recorded_intent_without_the_adapters_copy_is_admissible_until_it_is_forwarded() {
+    use crate::native::provider::PiClaimRecordsFixture as PiRecords;
+    let fixture = working("pi");
+    PiRecords::stage_pending(&fixture.directory, &fixture.token);
+    PiRecords::stage_startup(&fixture.directory, 3, &fixture.token);
+    cancel::request(&Store::open_unchecked(&fixture.directory), SESSION).unwrap();
+    let observed = observe(&fixture.directory);
+    assert_eq!(observed["reason"], "cancel_already_recorded");
+    assert_action_refuses(&fixture.directory, &observed);
+
+    PiRecords::remove_request(&fixture.directory);
+    let observed = observe(&fixture.directory);
+    assert_eq!(
+        observed,
+        json!({"state": "admissible", "reason": "admission_passed", "request_id": fixture.request_id})
+    );
+    assert_no_token(&observed, &fixture.token);
+    let intent = fs::read(fixture.directory.join("cancel.json")).unwrap();
+    let forwarded = cancel::request(&Store::open_unchecked(&fixture.directory), SESSION).unwrap();
+    assert_eq!(forwarded.request_id, fixture.request_id);
+    assert_eq!(
+        fs::read(fixture.directory.join("cancel.json")).unwrap(),
+        intent
+    );
+    assert!(PiRecords::request_present(&fixture.directory));
+    let observed = observe(&fixture.directory);
+    assert_eq!(observed["state"], "refused");
+    assert_eq!(observed["reason"], "cancel_already_recorded");
+    assert_action_refuses(&fixture.directory, &observed);
+}
+
+// An intent that pairs the current Claim with another request is evidence the admission
+// cannot use: the observation says unknown, and the action fails without forwarding.
+#[test]
+fn an_intent_naming_another_request_is_unreadable_evidence_for_observer_and_action() {
+    use crate::native::provider::PiClaimRecordsFixture as PiRecords;
+    let fixture = working("pi");
+    PiRecords::stage_pending(&fixture.directory, &fixture.token);
+    PiRecords::stage_startup(&fixture.directory, 3, &fixture.token);
+    let other = format!("{}x", fixture.request_id);
+    fs::write(
+        fixture.directory.join("cancel.json"),
+        serde_json::to_vec(&json!({
+            "schema": 1, "request_id": other, "claim_token": fixture.token, "created_unix_ms": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let observed = observe(&fixture.directory);
+    assert_eq!(observed["state"], "unknown");
+    assert_eq!(observed["reason"], "evidence_unreadable");
+    assert_no_token(&observed, &fixture.token);
+    let error = cancel::request(&Store::open_unchecked(&fixture.directory), SESSION).unwrap_err();
+    assert!(error.downcast_ref::<Refusal>().is_none());
+    assert_eq!(observed["detail"], format!("{error:#}"));
+    assert!(!PiRecords::request_present(&fixture.directory));
+}
+
 #[test]
 fn providers_without_cancel_report_unsupported_with_the_request() {
     for provider in ["codex", "claude", "agy"] {

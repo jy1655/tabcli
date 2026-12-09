@@ -848,12 +848,22 @@ fn release_turn_claim_token_locked(path: &Path, expected_token: &str) -> Result<
     if token.trim() != expected_token {
         return Ok(());
     }
-    RecordStore::at(path)
-        .remove()
-        .context("failed to release native turn claim")
+    retire_and_remove_claim_locked(path)
 }
 
 pub(super) fn remove_turn_claim_locked(path: &Path) -> Result<()> {
+    retire_and_remove_claim_locked(path)
+}
+
+/// The one step through which every release of a Claim passes, under the lifecycle lock
+/// the caller holds: an adapter that installed a component for the session retires the
+/// records that would let it act for the Claim, and only then is the claim file removed. A
+/// retirement that fails leaves the Claim installed and fails the caller's transition. A
+/// stop between the two steps leaves the Claim installed and already retired; whichever
+/// release follows retires again, which finds nothing, and removes it.
+fn retire_and_remove_claim_locked(path: &Path) -> Result<()> {
+    crate::native::provider::retire_claim(&Store::open_unchecked(path.with_file_name("")))
+        .context("failed to retire the adapter records of the native turn claim")?;
     RecordStore::at(path)
         .remove()
         .context("failed to release native turn claim")

@@ -69,6 +69,12 @@ impl super::input::Runtime for &mut InputScenario {
     }
 }
 
+/// Marks the session as one this version launched with its extension, as the launch plan
+/// does before it installs anything: a release retires the Claim's records only there.
+pub(super) fn launched_with_this_extension(directory: &Path) {
+    super::launch_decision::record(&Store::open_unchecked(directory)).unwrap();
+}
+
 pub(super) fn claim_pending_turn(directory: &Path) -> PendingPiTurn {
     let claim = turn::claim(&Store::open_unchecked(directory), &[]).unwrap();
     let token = claim.token().to_owned();
@@ -101,4 +107,31 @@ pub(super) fn stored_state(directory: &Path, state: &crate::native::session::Ses
 
 pub(super) fn marked(message: &str, pending: &PendingPiTurn) -> String {
     format!("{message}\n{}", pending.marker)
+}
+
+/// A working Pi session in `directory` (created here) with a real Claim and its pending
+/// turn installed: what `cancel` admission and the hook need. The manifest names Pi, so a
+/// real `cancel` asks this adapter for its support.
+pub(super) fn working_pi_session(directory: &Path, id: &str) -> PendingPiTurn {
+    use crate::native::session::schema::SessionManifest;
+    use crate::native::session::{SessionState, update_status};
+    std::fs::create_dir(directory).unwrap();
+    std::fs::create_dir(directory.join("events")).unwrap();
+    update_status(directory, SessionState::Working, None, None).unwrap();
+    Store::open_unchecked(directory)
+        .write_manifest(&SessionManifest {
+            schema: 1,
+            id: id.to_owned(),
+            provider: "pi".into(),
+            provider_path: "pi".into(),
+            provider_version: "1.0.4".into(),
+            workspace: directory.to_path_buf(),
+            title: id.to_owned(),
+            model: None,
+            effort: None,
+            yolo: false,
+            created_unix_ms: 1,
+        })
+        .unwrap();
+    claim_pending_turn(directory)
 }

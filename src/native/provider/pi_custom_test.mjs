@@ -14,8 +14,9 @@ for (const kind of ["custom", "missing", "unknown", "invalid", "legacy", "user"]
   const payloads = [];
   const sandbox = vm.createContext({
     process: { env: { AGENT_BRIDGE_NATIVE_SESSION_DIR: directory, AGENT_BRIDGE_EXECUTABLE: "fake" }, pid: 1 },
-    join, readFileSync: fs.readFileSync, writeFileSync: fs.writeFileSync,
-    lstatSync: fs.lstatSync, TextDecoder,
+    join, Buffer, TextDecoder, writeFileSync: fs.writeFileSync,
+    lstatSync: fs.lstatSync, openSync: fs.openSync, fstatSync: fs.fstatSync,
+    readSync: fs.readSync, closeSync: fs.closeSync,
     renameSync: fs.renameSync, unlinkSync: fs.unlinkSync,
     spawnSync(_command, _args, options) { payloads.push(JSON.parse(options.input)); return { status: 0 }; },
     setInterval() { return 1; }, clearInterval() {},
@@ -24,10 +25,11 @@ for (const kind of ["custom", "missing", "unknown", "invalid", "legacy", "user"]
   sandbox.install({ on(name, handler) { handlers.set(name, handler); } });
   const ctx = { sessionManager: { getSessionId: () => "pi-custom", getLeafId: () => "leaf" }, ui: { notify() {} } };
   const emit = (name, event = {}) => handlers.get(name)?.(event, ctx);
-  fs.writeFileSync(join(directory, "turn.claim"), records[0].claim);
+  // The extension's Claim is the pending turn record TAB installs for that Claim.
+  fs.writeFileSync(join(directory, "pi-pending-turn.json"), records[0].pending);
   await emit("before_agent_start", { prompt: records[0].prompt });
   await emit("agent_start");
-  fs.writeFileSync(join(directory, "turn.claim"), records[1].claim);
+  fs.writeFileSync(join(directory, "pi-pending-turn.json"), records[1].pending);
   const event = kind === "custom" ? { messageType: "custom", message: {} }
     : kind === "missing" ? {}
     : kind === "legacy" ? { prompt: records[1].prompt }

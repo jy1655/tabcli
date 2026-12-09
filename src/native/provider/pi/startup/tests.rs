@@ -24,7 +24,7 @@ fn unresolved_project_trust_never_receives_the_initial_console_paste() {
 
 #[test]
 fn startup_receipt_allows_one_paste_and_preserves_the_transport_outcome() {
-    for schema in [1, 2] {
+    for schema in [1, 2, 3] {
         let directory = tempfile::tempdir().unwrap();
         let pending = claim_pending_turn(directory.path());
         write_json_atomic(
@@ -68,7 +68,8 @@ fn stale_malformed_or_cancelled_startup_never_pastes() {
     for receipt in [
         "not-json".to_owned(),
         serde_json::json!({"schema": 1, "claim_token": "1-2-3", "session_id": "native"}).to_string(),
-        serde_json::json!({"schema": 3, "claim_token": pending.claim_token, "session_id": "native"}).to_string(),
+        serde_json::json!({"schema": 3, "claim_token": "1-2-3", "session_id": "native"}).to_string(),
+        serde_json::json!({"schema": 4, "claim_token": pending.claim_token, "session_id": "native"}).to_string(),
         serde_json::json!({"schema": 1, "claim_token": pending.claim_token, "session_id": ""}).to_string(),
     ] {
         fs::write(directory.path().join(STARTUP_READY_FILE), receipt).unwrap();

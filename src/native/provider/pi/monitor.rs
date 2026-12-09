@@ -95,7 +95,14 @@ fn consume_hook_failure(directory: &Path) -> Result<bool> {
         .private(HOOK_FAILURE_FILE)
         .remove()
         .context("failed to consume Pi hook failure recovery signal")?;
-    let Some(pending) = read_pending_turn(directory)? else {
+    // A release retires the pending turn under the lifecycle lock. Read it under that lock:
+    // a record that disappears during an unlocked read is a read error, and an error here
+    // is reported as a failure of the whole session.
+    let pending = {
+        let _lock = Store::open_unchecked(directory).lock()?;
+        read_pending_turn(directory)?
+    };
+    let Some(pending) = pending else {
         return Ok(true);
     };
     if signal.claim_token.as_deref() != Some(pending.claim_token.as_str()) {

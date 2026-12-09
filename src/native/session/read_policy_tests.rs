@@ -701,7 +701,12 @@ fn cancel_admission_over_a_journal_that_is_not_utf8() {
     let reader = reader(&fixture.directory);
     let admit = || {
         cancel::admission(&reader, "session-fault", || {
-            Ok(crate::native::provider::CancelSupport::Supported)
+            Ok(crate::native::provider::CancelSupport::Supported(
+                crate::native::provider::CancelForwarding {
+                    forwarded: |_, _| Ok(true),
+                    forward: |_, _| Ok(()),
+                },
+            ))
         })
         .map(|admitted| admitted.request_id)
         .map_err(|error| format!("{error:#}"))

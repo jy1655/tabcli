@@ -641,24 +641,45 @@ capability on a follow-up, causing later input to be refused. macOS keeps its ex
 paths. Replace this receipt fallback when Pi exposes addressed interactive input with per-turn
 acceptance.
 
-`cancel` supports sessions whose installed extension has reported schema 2 in
-`pi-startup-ready.json`. TAB carries that capability evidence to each new Claim when
-installing its pending turn; the receipt must identify the current Claim. Schema 1,
-missing, or unreadable readiness is unsupported: start a new session. The readiness
+`cancel` supports sessions whose installed extension has reported schema 2 or 3 in
+`pi-startup-ready.json`. TAB carries that capability evidence, schema unchanged, to each
+new Claim when installing its pending turn; the receipt must identify the current Claim.
+Schema 1, missing, or unreadable readiness is unsupported: start a new session. The readiness
 record is read within a 4 KiB bound and must carry a valid Pi session id; a record that
 fails either is unreadable, which refuses Windows input and leaves `cancel` unsupported.
 
 The extension uses Pi's official `ctx.abort()` API through an adapter-local fallback:
-every 200 ms during a run it reads TAB's `cancel.json`, checks the active Claim and
-the correlated prompt, and calls abort at most once for that Claim. It reads
-`turn.claim` and `cancel.json` under TAB's core read policy: a link at the record's
-path or an entry that is not a regular file is refused, and the text must be UTF-8;
-a refused record reads as no Claim or no cancel intent. A Pi session launched by an
-earlier TAB keeps the extension it was launched with until it is relaunched. This is a polling
+every 200 ms during a run it checks the active Claim and the correlated prompt, reads the
+cancel intent, and calls abort at most once for that Claim. A schema 3 extension reads only
+Pi-owned records: `pi-pending-turn.json` is its Claim and `pi-cancel-request.json` its
+cancel intent, which `cancel` writes after recording `cancel.json`. A link at either path,
+an entry that is not a regular file, more than 4096 bytes or any bytes but the ones TAB
+writes for that record reads as no Claim or no cancel intent. In a session it launched
+with that extension TAB removes both records, with `pi-cancel-accepted.json`,
+before it releases the Claim on any path (result, failure, rollback, close, repair), so a
+settled turn's marker replayed from Pi's history is neither correlated nor cancellable.
+That holds when the release reads the session's `pi-launch-decision.json`, the record a
+launch writes before it starts Pi, exactly as written: if it is missing, changed or
+unreadable then, the release still succeeds and removes none of these records.
+A Pi session launched by an earlier TAB keeps the extension it was launched with until it
+is relaunched. That extension reported schema 1 or 2 and reads TAB's `turn.claim` as its
+Claim; a schema 2 extension also reads `cancel.json`, and `cancel` writes no request record
+for it. Such a session has no `pi-launch-decision.json`, so when TAB releases one of its
+Claims it removes none of these Pi records, as before; a refused follow-up's rollback
+still removes its pending turn. This is a polling
 interval, not a response-time guarantee. `pi-cancel-accepted.json` records the call;
 it is published with a temporary file and rename. A failed write never causes another
-abort. The adapter removes acceptance when installing the next Claim or rolling back
-its pending delivery. Acceptance alone never releases a Claim or creates a Result.
+abort. Acceptance alone never releases a Claim or creates a Result.
+
+If `cancel` reports that the request is recorded but forwarding it failed, the recorded
+intent is kept. A repeated `cancel` applies to whichever request is active when it runs:
+repeat it only when no follow-up can be delivered to the session in between (you are its
+only caller, or you set a hold first). The repeat then forwards the recorded intent, reports
+that it is already recorded, or fails the same way again; if the session no longer supports
+cancel it is refused. Do not downgrade the
+TAB binary or `AGENT_BRIDGE_EXECUTABLE` while a Pi session launched by a newer binary is
+open. An older `cancel` refuses a schema 3 session, and an older `tell` or result hook into
+it is unsupported: it leaves the extension's Claim record in place after the turn ends.
 
 Abort is not a completion acknowledgement. Only an accepted call for the same Claim,
 an `agent_end` whose last assistant message has either `stopReason: "aborted"` or
@@ -684,9 +705,9 @@ input yourself.** TAB does not delete editor contents or detect that they are em
 a terminal paste can otherwise combine with that input.
 
 This fallback follows Pi v1.0.4's [abort API][pi-abort], [context lifetime][pi-context],
-and [timer lifecycle rules][pi-lifecycle]. Replace the polling and private acceptance
-record when Pi provides an official endpoint addressing a running interactive session
-for interruption. Automated extension tests do not verify authenticated abort, restored
+and [timer lifecycle rules][pi-lifecycle]. Replace the polling and the private request and
+acceptance records when Pi provides an official endpoint addressing a running interactive
+session for interruption. Automated extension tests do not verify authenticated abort, restored
 editor contents, or subsequent delivery on macOS or Windows.
 
 [pi-abort]: https://github.com/earendil-works/pi/blob/v1.0.4/packages/coding-agent/src/core/extensions/types.ts

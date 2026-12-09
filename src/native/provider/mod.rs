@@ -11,6 +11,9 @@ mod pi;
 pub(super) use claude::CompletionRecordFixture as ClaudeCompletionRecordFixture;
 #[cfg(test)]
 pub(super) use codex::LaunchDecisionFixture as CodexLaunchDecisionFixture;
+// Shared lifecycle tests stage and list the Pi records that exist only for a Claim.
+#[cfg(test)]
+pub(super) use pi::ClaimRecordsFixture as PiClaimRecordsFixture;
 
 use agent_bridge::FirstPartyCli;
 use anyhow::Result;
@@ -207,12 +210,43 @@ impl ActiveWatcher for NoWatcher {
 }
 
 pub(super) enum CancelSupport {
-    Supported,
+    Supported(CancelForwarding),
     Unsupported(String),
+}
+
+/// How a recorded cancel intent reaches the provider integration that acts on it. `cancel`
+/// calls both steps while it holds the lifecycle lock, after the intent is recorded: neither
+/// takes a lock, waits for the provider or reports an outcome. The adapter that supports
+/// cancel supplies them; there is no shared forwarding.
+#[derive(Clone, Copy)]
+pub(super) struct CancelForwarding {
+    /// Whether the integration's copy of this intent is published. Only then is a repeated
+    /// `cancel` for the same Claim refused as already recorded.
+    pub(super) forwarded:
+        fn(&super::session::Reader, &super::session::cancel::Cancel) -> Result<bool>,
+    /// Publishes the integration's copy of the intent, idempotently. An error leaves the
+    /// intent recorded and proves nothing about whether the copy became visible; the next
+    /// `cancel` for the same Claim asks `forwarded` again.
+    pub(super) forward: fn(&super::session::Store, &super::session::cancel::Cancel) -> Result<()>,
 }
 
 pub(super) fn cancel_support(provider: FirstPartyCli, directory: &Path) -> Result<CancelSupport> {
     adapter(provider).cancel_support(directory)
+}
+
+/// Retires what the adapters keep for the session's Claim. The session layer calls this
+/// under the lifecycle lock right before it removes the claim file, on every path that
+/// releases a Claim, and a failure keeps the Claim installed.
+///
+/// Every adapter is asked, and none is told which provider the session runs: no record
+/// read at release decides that. An adapter acts only where its own launch record shows
+/// that it installed a component for this session, so a file that merely carries one of
+/// its record names in another session is never touched and never keeps that session's
+/// Claim installed.
+pub(super) fn retire_claim(store: &super::session::Store) -> Result<()> {
+    agent_bridge::supported_clis()
+        .iter()
+        .try_for_each(|provider| adapter(*provider).retire_claim(store))
 }
 
 /// What a follow-up's adapter-owned gate decides from this session's own records alone,
@@ -312,6 +346,14 @@ trait NativeProviderAdapter: Sync {
     ) -> Option<serde_json::Value>;
     fn follow_up_transport(&self) -> Box<dyn Transport>;
     fn cancel_support(&self, directory: &Path) -> Result<CancelSupport>;
+    // Removes every private record of this adapter that lets a component installed in the
+    // provider treat the session's Claim as current or act for it (cancel authority). The
+    // caller holds the lifecycle lock and removes the claim file next; an error keeps the
+    // Claim. Takes no lock. An adapter acts only in a session where its own launch record,
+    // written once before the provider was spawned, shows that it installed such a
+    // component; without that record it does nothing and never fails. No default: each
+    // adapter states what it retires.
+    fn retire_claim(&self, store: &super::session::Store) -> Result<()>;
     // The follow-up gate this adapter evaluates for inspect from its own records, before any
     // wait, probe or provider process. It names every adapter gate it does not evaluate,
     // including any that delivery decides from records. Reads only; no lock.

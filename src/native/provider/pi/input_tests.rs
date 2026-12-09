@@ -248,30 +248,35 @@ fn input_ack_followup_console_success_without_pi_event_is_uncertain() {
 
 #[test]
 fn input_ack_capability_survives_two_followups_and_rollback() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open_unchecked(directory.path());
-    let pending = super::test_support::claim_pending_turn(directory.path());
-    store
-        .private(STARTUP_READY_FILE)
-        .write_json(&serde_json::json!({
-            "schema": 2, "claim_token": pending.claim_token, "session_id": "pi-input",
-            "input_ack_schema": 1,
-        }))
-        .unwrap();
-    for _ in 0..2 {
-        store.record(CoreRecord::TurnClaim).remove().unwrap();
-        let next = session_turn::claim(&store, &[]).unwrap();
-        let token = next.token().to_owned();
-        next.retain();
-        install_pending_turn(directory.path(), &token).unwrap();
-        cancel_pending_turn(directory.path(), &token).unwrap();
-        let ready: serde_json::Value = store.private(STARTUP_READY_FILE).json().unwrap();
-        assert_eq!(
-            ready["input_ack_schema"], 1,
-            "carry-forward must retain the extension's declared capability"
-        );
-        assert_eq!(ready["claim_token"], token);
-        assert_eq!(ready["session_id"], "pi-input");
+    // The 0.4.51 extension (schema 2) and the current one (schema 3) both declare the
+    // capability; carry-forward keeps it and keeps the schema each wrote.
+    for schema in [2, 3] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_unchecked(directory.path());
+        let pending = super::test_support::claim_pending_turn(directory.path());
+        store
+            .private(STARTUP_READY_FILE)
+            .write_json(&serde_json::json!({
+                "schema": schema, "claim_token": pending.claim_token, "session_id": "pi-input",
+                "input_ack_schema": 1,
+            }))
+            .unwrap();
+        for _ in 0..2 {
+            store.record(CoreRecord::TurnClaim).remove().unwrap();
+            let next = session_turn::claim(&store, &[]).unwrap();
+            let token = next.token().to_owned();
+            next.retain();
+            install_pending_turn(directory.path(), &token).unwrap();
+            cancel_pending_turn(directory.path(), &token).unwrap();
+            let ready: serde_json::Value = store.private(STARTUP_READY_FILE).json().unwrap();
+            assert_eq!(
+                ready["input_ack_schema"], 1,
+                "carry-forward must retain the extension's declared capability"
+            );
+            assert_eq!(ready["schema"], schema);
+            assert_eq!(ready["claim_token"], token);
+            assert_eq!(ready["session_id"], "pi-input");
+        }
     }
 }
 
@@ -288,7 +293,7 @@ fn input_ack_custom_event_clears_old_result_and_usage_correlation() {
         update_status(root, SessionState::Working, None, None).unwrap();
         let pending = super::test_support::claim_pending_turn(root);
         inputs.push(serde_json::json!({
-            "claim": fs::read_to_string(store.record(CoreRecord::TurnClaim).path()).unwrap(),
+            "pending": fs::read_to_string(store.private(PENDING_TURN_FILE).path()).unwrap(),
             "token": pending.claim_token,
             "prompt": correlated_prompt("synthetic input", &pending),
         }));
@@ -309,12 +314,97 @@ fn input_ack_custom_event_clears_old_result_and_usage_correlation() {
     );
 }
 
+/// Runs the input harness with `extension` over one working session per case, each with two
+/// real Claims whose pending turns bind the frame the current Windows writer prepares, and
+/// returns the harness inputs. `mode` selects the harness's handling of an older extension.
+fn run_input_harness(
+    root: &Path,
+    extension: &str,
+    cases: &[&str],
+    mode: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    fs::write(root.join("extension.mjs"), extension).unwrap();
+    fs::write(root.join("test.mjs"), include_str!("../pi_input_test.mjs")).unwrap();
+    let mut inputs = serde_json::Map::new();
+    for name in cases {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.join("events")).unwrap();
+        let store = Store::open_unchecked(&path);
+        update_status(&path, SessionState::Working, None, None).unwrap();
+        let surface = serde_json::from_value(
+            serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+        )
+        .unwrap();
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            store.record(CoreRecord::TurnClaim).remove().unwrap();
+            let pending = super::test_support::claim_pending_turn(&path);
+            let mut turn =
+                super::super::transport_test_context(&path, &surface, delivery::TurnKind::Initial);
+            turn.claim_token = &pending.claim_token;
+            turn.prompt = "synthetic 한글 😀\t\n\\t\\n\"request\"";
+            let prompt = input::prepare_windows(&turn, true).unwrap();
+            records.push(serde_json::json!({
+                "token": pending.claim_token, "marker": pending.marker, "prompt": prompt,
+                "pending": fs::read_to_string(store.private(PENDING_TURN_FILE).path()).unwrap(),
+                "claim": fs::read_to_string(store.record(CoreRecord::TurnClaim).path()).unwrap(),
+            }));
+        }
+        inputs.insert((*name).to_owned(), serde_json::json!(records));
+    }
+    Store::open_unchecked(root)
+        .private("inputs.json")
+        .write_json(&inputs)
+        .unwrap();
+    let mut command = std::process::Command::new("node");
+    command.arg(root.join("test.mjs")).arg(root);
+    if let Some(mode) = mode {
+        command.arg(mode);
+    }
+    let output = command
+        .output()
+        .expect("Node on PATH is required to execute the Pi extension tests");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    inputs
+}
+
+// The extension shipped with 0.4.51 stays in a session launched by it. On native Windows
+// that extension must still acknowledge the frame the current writer prepares, and the
+// current reader must accept its receipt and its startup capability.
 #[test]
-fn input_ack_shipping_extension_round_trips_real_core_and_pending_records() {
+fn input_ack_schema_two_extension_acknowledges_the_current_writers_frame() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    fs::write(root.join("extension.mjs"), bridge_extension()).unwrap();
-    fs::write(root.join("test.mjs"), include_str!("../pi_input_test.mjs")).unwrap();
+    let inputs = run_input_harness(
+        root,
+        include_str!("../pi_extension_schema2_fixture.js"),
+        &["exact"],
+        Some("schema2"),
+    );
+    let path = root.join("exact");
+    let record = &inputs["exact"][0];
+    let token = record["token"].as_str().unwrap();
+    let fingerprint = input::Fingerprint::of(record["prompt"].as_str().unwrap());
+    assert!(input::read_accepted(&path, token, &fingerprint).unwrap());
+    let ready =
+        match super::startup_ready::read(&crate::native::session::Reader::open_unchecked(&path)) {
+            super::startup_ready::StartupReadiness::Present(ready) => ready,
+            other => panic!("startup record is not usable: {other:?}"),
+        };
+    assert_eq!(ready.schema, 2);
+    assert_eq!(ready.input_ack_schema, Some(1));
+    assert!(ready.acknowledges_windows_input_for(token));
+}
+
+#[test]
+fn input_ack_shipping_extension_round_trips_real_pending_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
     let cases = [
         "shipping",
         "exact",
@@ -342,48 +432,7 @@ fn input_ack_shipping_extension_round_trips_real_core_and_pending_records() {
         "undelivered",
         "macos",
     ];
-    let mut inputs = serde_json::Map::new();
-    for name in cases {
-        let path = root.join(name);
-        fs::create_dir(&path).unwrap();
-        fs::create_dir(path.join("events")).unwrap();
-        let store = Store::open_unchecked(&path);
-        update_status(&path, SessionState::Working, None, None).unwrap();
-        let surface = serde_json::from_value(
-            serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
-        )
-        .unwrap();
-        let mut records = Vec::new();
-        for _ in 0..2 {
-            store.record(CoreRecord::TurnClaim).remove().unwrap();
-            let pending = super::test_support::claim_pending_turn(&path);
-            let mut turn =
-                super::super::transport_test_context(&path, &surface, delivery::TurnKind::Initial);
-            turn.claim_token = &pending.claim_token;
-            turn.prompt = "synthetic 한글 😀\t\n\\t\\n\"request\"";
-            let prompt = input::prepare_windows(&turn, true).unwrap();
-            records.push(serde_json::json!({
-                "claim": fs::read_to_string(store.record(CoreRecord::TurnClaim).path()).unwrap(),
-                "token": pending.claim_token, "marker": pending.marker, "prompt": prompt,
-                "pending": fs::read_to_string(store.private(PENDING_TURN_FILE).path()).unwrap(),
-            }));
-        }
-        inputs.insert(name.to_owned(), serde_json::json!(records));
-    }
-    Store::open_unchecked(root)
-        .private("inputs.json")
-        .write_json(&inputs)
-        .unwrap();
-    let output = std::process::Command::new("node")
-        .arg(root.join("test.mjs"))
-        .arg(root)
-        .output()
-        .expect("Node on PATH is required to execute the Pi extension tests");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let inputs = run_input_harness(root, bridge_extension(), &cases, None);
     let outputs: Vec<serde_json::Value> = Store::open_unchecked(root)
         .private("outputs.json")
         .json()
@@ -515,9 +564,22 @@ fn input_ack_legacy_or_unknown_capability_refuses_both_transports_before_input()
     for initial in [true, false] {
         // An absent record holds the initial paste at its startup gate instead.
         let records: &[Option<(u32, Option<u32>)>] = if initial {
-            &[Some((1, None)), Some((2, None)), Some((2, Some(2)))]
+            &[
+                Some((1, None)),
+                Some((2, None)),
+                Some((2, Some(2))),
+                Some((3, None)),
+                Some((3, Some(2))),
+            ]
         } else {
-            &[Some((1, None)), Some((2, None)), Some((2, Some(2))), None]
+            &[
+                Some((1, None)),
+                Some((2, None)),
+                Some((2, Some(2))),
+                Some((3, None)),
+                Some((3, Some(2))),
+                None,
+            ]
         };
         for record in records {
             let fixture = delivery::test_support::Fixture::new();
@@ -553,12 +615,17 @@ fn input_ack_legacy_or_unknown_capability_refuses_both_transports_before_input()
 #[test]
 #[cfg(windows)]
 fn input_ack_proven_prewrite_refusal_rolls_back_without_waiting() {
-    for initial in [true, false] {
+    // Both schemas that declare the capability pass the preflight to the one console attempt.
+    for (initial, schema) in [(true, 2), (false, 2), (true, 3), (false, 3)] {
         let fixture = delivery::test_support::Fixture::new();
+        // The schema 3 extension is the one this version installs, which its launch records.
+        if schema == 3 {
+            super::test_support::launched_with_this_extension(fixture.store.directory());
+        }
         let claim = fixture.claim(initial);
         let token = claim.token().to_owned();
         install_pending_turn(fixture.store.directory(), &token).unwrap();
-        write_ready(&fixture.store, &token, 2, Some(1));
+        write_ready(&fixture.store, &token, schema, Some(1));
         let mut scenario = InputScenario::new(|_| {
             Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
                 "prewrite refusal"
@@ -574,9 +641,15 @@ fn input_ack_proven_prewrite_refusal_rolls_back_without_waiting() {
                 .unwrap()
                 .is_none()
         );
+        // The refusal settles through the release every Claim takes. A follow-up's
+        // rollback has already removed its pending turn. An initial turn's is retired
+        // with the Claim in a session this version launched (schema 3) and kept in a
+        // session of the 0.4.51 extension (schema 2), which has no launch record and
+        // whose records keep their old lifecycle.
         assert_eq!(
             fixture.store.private(PENDING_TURN_FILE).path().exists(),
-            initial
+            initial && schema == 2,
+            "initial={initial} schema={schema}"
         );
     }
 }
