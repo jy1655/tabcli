@@ -37,11 +37,13 @@
   blocks both stops.
   Windows has no foreground process group and TAB places the interactive provider in no job
   object, so descendants can survive ([#461](https://github.com/jy1655/tabcli/issues/461)).
-- An owned Windows console close whose root has ended (exited, or its PID reused) attests the
-  bound owner record again: a live incarnation is the console's presence and the close goes on
-  through it, a gone one (including one whose PID is reused before the close holds it) or
-  no bound record settles with the root, and an owner that may be live but cannot be verified
-  prevents both tab-host cleanup and settlement ([#460](https://github.com/jy1655/tabcli/issues/460)).
+- An owned Windows console close whose root has ended (exited, or its PID reused) reads and
+  attests the bound owner record again: a live incarnation is the console's presence and the
+  close goes on through it, a gone one (including one whose PID is reused before the close
+  holds it) or no bound record settles with the root, and an owner record that cannot be read,
+  or an owner that may be live but cannot be verified, prevents both tab-host cleanup and
+  settlement ([#460](https://github.com/jy1655/tabcli/issues/460)). A recorded Windows identity
+  without its creation time or image proves no reuse: absence of the PID still proves the end.
 - While a launch is pending, the registered owner is visible to startup repair before the provider version check.
   The spawn fence binds the owner record to the spawning wrapper under the lifecycle lock.
   Once an owner is recorded, no other wrapper can settle its launch or release the Claim.

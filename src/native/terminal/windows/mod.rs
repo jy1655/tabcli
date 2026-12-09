@@ -700,6 +700,10 @@ pub(in crate::native) fn console_control(
         }
         match ownership::owner_at_close(records.directory) {
             ownership::OwnerAtClose::Ended => session_ended(),
+            ownership::OwnerAtClose::Unread(reason) => bail!(
+                "The recorded Windows Console root has ended, and the session's owner record could not be read: {reason}. Nothing was ended; run `tabcli close-session {} --explicit` again.",
+                session.managed_session_id.as_deref().unwrap_or_default()
+            ),
             ownership::OwnerAtClose::Unverified { pid, reason } => bail!(
                 "The recorded Windows Console root has ended, and the recorded owner cannot be verified: {reason}. End the console, then run `tabcli close-session {} --explicit` again once process {pid} has ended.",
                 session.managed_session_id.as_deref().unwrap_or_default()
@@ -848,23 +852,40 @@ pub(in crate::native) fn console_control(
     result?;
     if close_requested {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        if verify_control_process_identity(anchor.pid, &anchor.identity)? {
-            // The owner orders the termination only: every process ended is one the
-            // console listed, held since then.
-            let owner = match anchor.owner {
-                true => Some(anchor.pid),
-                false => match ownership::owner_at_close(records.directory) {
-                    ownership::OwnerAtClose::Live { pid, .. } => Some(pid),
-                    _ => None,
-                },
-            };
-            terminate_console_processes(&console_processes, pid, owner, tab_host)?;
-        }
-        wait_for_console_process_exit(anchor.pid, &anchor.identity)?;
+        end_console_processes(
+            &anchor,
+            pid,
+            &console_processes,
+            || match ownership::owner_at_close(records.directory) {
+                ownership::OwnerAtClose::Live { pid, .. } => Some(pid),
+                _ => None,
+            },
+            tab_host,
+        )?;
         end_tab_host(recorded_host.as_ref())
     } else {
         Ok(())
     }
+}
+
+// Ends every process the console listed that still runs, whether or not the process the close
+// attached by still runs, then waits for that process to exit. Each handle was held since the
+// listing, so each process ended is one the console listed. The recorded root ranks only while
+// the close attaches by it: once the root has ended, a listed process with its PID is another
+// process. The owner orders the termination only.
+fn end_console_processes(
+    anchor: &ConsoleAnchor,
+    recorded_root: u32,
+    processes: &[ConsoleProcess],
+    live_owner: impl FnOnce() -> Option<u32>,
+    tab_host: Option<u32>,
+) -> Result<()> {
+    let (root, owner) = match anchor.owner {
+        true => (None, Some(anchor.pid)),
+        false => (Some(recorded_root), live_owner()),
+    };
+    terminate_console_processes(processes, root, owner, tab_host)?;
+    wait_for_console_process_exit(anchor.pid, &anchor.identity)
 }
 
 // The host of a tab waits for the root and ends on its own, without a failure code, once
@@ -1280,20 +1301,21 @@ fn terminate_by_identity(
     terminate_process_until(handle.as_raw_handle(), deadline)
 }
 
-// The owner goes after the processes of the session, the root after the owner it started,
-// and the tab host last and without a failure code, so that the tab closes. The window
-// close message posted before can end any of them first, in any order, and a process that
-// is ending when its turn comes is let exit.
+// Termination is requested for the processes of the session first, then for the owner, then
+// for the root that started the owner, and for the tab host last and without a failure code,
+// so that the tab closes. Windows ends each process after its request returns, so they can
+// exit in another order; the window close message posted before can end any of them first;
+// and a process that is ending when its turn comes is let exit.
 fn terminate_console_processes(
     processes: &[ConsoleProcess],
-    root_pid: u32,
+    root_pid: Option<u32>,
     owner_pid: Option<u32>,
     tab_host: Option<u32>,
 ) -> Result<()> {
     let rank = |process: &ConsoleProcess| {
         if Some(process.pid) == tab_host {
             3
-        } else if process.pid == root_pid {
+        } else if Some(process.pid) == root_pid {
             2
         } else if Some(process.pid) == owner_pid {
             1

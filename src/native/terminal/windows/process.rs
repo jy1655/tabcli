@@ -27,8 +27,9 @@ pub(super) fn verify_control_process_identity(
 
 /// The recorded incarnation, held open so that its PID names it until the handle is dropped;
 /// `None` once it has ended: no process has the PID, or the process that has it was created at
-/// another time (a reused PID). The recorded creation time with another image proves neither
-/// and is an error, as in the console root presence probe.
+/// another time than a complete recorded identity says (a reused PID). An identity without its
+/// creation time or image, and the recorded creation time with another image, prove neither
+/// and are errors, as in the console root presence probe.
 pub(super) fn open_recorded_incarnation(
     pid: u32,
     identity: &WindowsProcessIdentity,
@@ -37,6 +38,10 @@ pub(super) fn open_recorded_incarnation(
     let Some((handle, live)) = open_observed_process(pid, 0)? else {
         return Ok(None);
     };
+    anyhow::ensure!(
+        identity.creation_time != 0 && !identity.executable_path.is_empty(),
+        "the recorded process identity of PID {pid} is incomplete"
+    );
     if live.creation_time != identity.creation_time {
         return Ok(None);
     }
@@ -44,10 +49,10 @@ pub(super) fn open_recorded_incarnation(
     Ok(Some(handle))
 }
 
-/// How long a process whose termination Windows refused may take to exit. Windows refuses to
-/// end a process that is already ending, by its own exit or because the last handle to its job
-/// closed, until it has exited: about a millisecond in measurement (#461). Only a refused
-/// termination waits; a refusal of a process that does not exit within this bound is a failure.
+/// How long a process whose termination Windows refused may take to exit. Windows refuses
+/// `TerminateProcess` on a member of a job whose last handle has closed until the member has
+/// exited: about a millisecond (measured 2026-12-09, #461). Only a refused termination waits;
+/// a refusal of a process that does not exit within this bound is a failure.
 pub(super) const REFUSED_TERMINATION_EXIT_WAIT: std::time::Duration =
     std::time::Duration::from_secs(1);
 
@@ -63,6 +68,8 @@ pub(super) fn terminate_or_see_exit(
         return Ok(true);
     }
     let error = std::io::Error::last_os_error();
+    #[cfg(test)]
+    super::tests::after_refused_termination();
     let millis = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
     match unsafe { WaitForSingleObject(handle, millis) } {
         WAIT_OBJECT_0 => Ok(false),

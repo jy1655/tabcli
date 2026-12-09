@@ -32,8 +32,11 @@ pub(in crate::native) fn verified_windows_native_owner(
 /// ended reaches the console through the owner while the owner runs (#460). Only a record
 /// bound to the session counts, as in the close decision.
 pub(in crate::native) enum OwnerAtClose {
-    /// No owner of the session is recorded, or its recorded incarnation has ended.
+    /// No owner of the session is recorded (no record, or one bound to no or another session),
+    /// or its recorded incarnation has ended.
     Ended,
+    /// The owner record could not be read or decoded, so it may name a live owner.
+    Unread(String),
     /// The process with the owner's PID may be the owner, but its recorded incarnation cannot
     /// be verified.
     Unverified { pid: u32, reason: String },
@@ -48,10 +51,14 @@ pub(in crate::native) enum OwnerAtClose {
 
 pub(in crate::native) fn owner_at_close(directory: &Path) -> OwnerAtClose {
     use crate::native::process_identity::{Attested, ProcessObservation};
-    let session::owner::OwnerRecord::Recorded(recorded) =
-        session::owner::observe(&Reader::open_unchecked(directory))
-    else {
-        return OwnerAtClose::Ended;
+    use session::owner::OwnerRecord;
+    let recorded = match session::owner::observe(&Reader::open_unchecked(directory)) {
+        OwnerRecord::Absent => return OwnerAtClose::Ended,
+        OwnerRecord::Unreadable(error) => return OwnerAtClose::Unread(format!("{error:#}")),
+        OwnerRecord::Malformed { path, error } => {
+            return OwnerAtClose::Unread(format!("invalid JSON in {}: {error}", path.display()));
+        }
+        OwnerRecord::Recorded(recorded) => recorded,
     };
     if recorded.binding != OwnerBinding::Bound {
         return OwnerAtClose::Ended;
@@ -60,17 +67,21 @@ pub(in crate::native) fn owner_at_close(directory: &Path) -> OwnerAtClose {
     let pid = owner.pid;
     let unverified = |reason: String| OwnerAtClose::Unverified { pid, reason };
     match session::owner::attest_owner(&owner).process {
-        ProcessObservation::Gone(_) => OwnerAtClose::Ended,
+        // Attestation answers Unknown for a record with another platform's identity.
         ProcessObservation::Unknown(reason) => unverified(reason),
         ProcessObservation::Live(Attested::PidOnly) => unverified(format!(
             "The recorded owner PID {pid} is live, but its process identity was not recorded"
         )),
-        // Attestation answers Unknown for a record with another platform's identity.
-        ProcessObservation::Live(_) => {
+        ProcessObservation::Gone(_) if owner.windows_process_identity.is_none() => {
+            OwnerAtClose::Ended
+        }
+        // A recorded Windows identity is judged on the process held open: attestation reads
+        // an identity without its creation time or image as another creation, and the owner
+        // can end, and its PID be reused, after the attestation.
+        ProcessObservation::Gone(_) | ProcessObservation::Live(_) => {
             let Some(identity) = owner.windows_process_identity else {
                 return unverified("The recorded owner has no Windows process identity".into());
             };
-            // The owner can end, and its PID be reused, after the attestation.
             match super::open_recorded_incarnation(pid, &identity) {
                 Ok(Some(process)) => OwnerAtClose::Live {
                     pid,
@@ -225,7 +236,18 @@ mod tests {
         child.wait().unwrap();
         store.write_owner(&exited).unwrap();
         ended("exited");
+        // No process has the PID: the owner has ended, whatever the record holds.
+        let mut incomplete = exited.clone();
+        incomplete
+            .windows_process_identity
+            .as_mut()
+            .unwrap()
+            .creation_time = 0;
+        store.write_owner(&incomplete).unwrap();
+        ended("exited, recorded without its creation time");
 
+        let mut incomplete = identity.clone();
+        incomplete.creation_time = 0;
         for (record, expected) in [
             (
                 NativeSessionOwner {
@@ -243,6 +265,14 @@ mod tests {
                 },
                 "owner record contains fields for another platform".to_owned(),
             ),
+            // Attestation reads it as another creation; it proves nothing about the process.
+            (
+                NativeSessionOwner {
+                    windows_process_identity: Some(incomplete),
+                    ..bound.clone()
+                },
+                format!("the recorded process identity of PID {pid} is incomplete"),
+            ),
         ] {
             store.write_owner(&record).unwrap();
             let OwnerAtClose::Unverified {
@@ -254,6 +284,25 @@ mod tests {
             };
             assert_eq!((unverified, reason), (pid, expected));
         }
+
+        // A record that cannot be read or decoded may name a live owner.
+        let path = owner_path(&directory);
+        for damaged in [Damaged::Directory, Damaged::NonUtf8, Damaged::Oversized] {
+            write_damaged_owner(&directory, &bound, damaged);
+            let OwnerAtClose::Unread(reason) = owner_at_close(&directory) else {
+                panic!("{damaged:?}: the record was not reported unread");
+            };
+            assert_eq!(reason, read_error(&path, damaged), "{damaged:?}");
+            let _ = fs::remove_dir(&path);
+        }
+        fs::write(&path, b"{").unwrap();
+        let OwnerAtClose::Unread(reason) = owner_at_close(&directory) else {
+            panic!("a malformed record was not reported unread");
+        };
+        assert!(
+            reason.starts_with(&format!("invalid JSON in {}: ", path.display())),
+            "{reason}"
+        );
     }
 
     // The surface-ownership probe and the close authority's presence check read the owner

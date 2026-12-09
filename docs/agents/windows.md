@@ -106,20 +106,26 @@
   holds for both surfaces.
 - An owned close attaches by the root, or, once the root has ended, by the session's owner
   while a bound owner record attests its live incarnation: the wrapper is attached to the
-  console the root created (#460). A root has ended when no process has its PID or the
-  process that has it was created at another time; the recorded creation time with another
-  image is an error. The console window and the tab take the same path. An
-  owner that has ended, or no bound owner record, leaves the session ended with its root; a
-  bound owner that may run but cannot be verified ends nothing, the tab host included, and
-  settles nothing.
-- Of the processes an owned close ends itself, a verified live owner ends after the console's
-  other processes and before the root. The window close message posted first reaches every
-  attached process, and the wrapper handles no console control event, so a wrapper can end
-  before its provider.
-- Windows refuses to end a process that is already ending (by its own exit, or because the
-  last handle to its job closed) until it has exited. A close that is refused waits up to one
-  second for the process to exit (`REFUSED_TERMINATION_EXIT_WAIT`) and counts an exit as an
-  end; only a process still running then fails the close.
+  console the root created (#460). A root (or owner) has ended when no process has its PID, or
+  when the process that has it was created at another time than a complete recorded identity
+  says. A recorded identity without its creation time or image, or the recorded creation time
+  with another image, proves neither, and the close refuses. The console window and the tab
+  take the same path. An owner that has ended, or no bound owner record (none, or one bound to
+  no or another session), leaves the session ended with its root. An owner record that cannot
+  be read or decoded, or a bound owner that may run but cannot be verified, ends nothing, the
+  tab host included, and settles nothing.
+- After the window close message, an owned close ends every process the console listed that
+  still runs, whether or not the process it attached by still runs, then waits for that
+  process to exit. It requests termination of the console's other processes before the
+  verified live owner's, and the owner's before the root's; the recorded root ranks only while
+  the close attaches by it. Windows ends a process after the request returns, so they can exit
+  in another order. The window close message reaches every attached process first, and the
+  wrapper handles no console control event, so a wrapper can end before its provider.
+- Windows refuses `TerminateProcess` on a member of a job whose last handle has closed until
+  the member has exited: about a millisecond (measured 2026-12-09, #461). A close whose
+  termination request is refused waits up to one second (`REFUSED_TERMINATION_EXIT_WAIT`) for
+  the process to exit and counts the exit as an end; only a process still running then fails
+  the close.
 - Windows refuses to replace a file while any other handle to it is open, and a launcher
   polls the records that a wrapper replaces. Replace such a record only through
   `persist_record`, which repeats the rename for a bounded time.

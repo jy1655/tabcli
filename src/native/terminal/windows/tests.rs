@@ -176,7 +176,7 @@ fn a_close_ends_the_tab_host_last_and_without_a_failure_code() {
     // In the order a console lists them: the host of a tab comes first.
     let processes = [host_process, root_process, other_process];
 
-    super::terminate_console_processes(&processes, root_pid, None, Some(host_pid)).unwrap();
+    super::terminate_console_processes(&processes, Some(root_pid), None, Some(host_pid)).unwrap();
 
     // Windows Terminal closes a tab whose own process ended without a failure code.
     assert_eq!(host.wait().unwrap().code(), Some(0));
@@ -187,7 +187,7 @@ fn a_close_ends_the_tab_host_last_and_without_a_failure_code() {
     let (mut root, root_process) = console_process();
     let (mut other, other_process) = console_process();
     let root_pid = root.id();
-    super::terminate_console_processes(&[root_process, other_process], root_pid, None, None)
+    super::terminate_console_processes(&[root_process, other_process], Some(root_pid), None, None)
         .unwrap();
     assert_eq!(root.wait().unwrap().code(), Some(1));
     assert_eq!(other.wait().unwrap().code(), Some(1));
@@ -805,10 +805,53 @@ fn end_later(pid: u32, delay: Duration) -> std::thread::JoinHandle<()> {
     })
 }
 
-// Windows refuses to end a process that is already ending, by its own exit or because the
-// last handle to its job closed, until it has exited (#461). The close lets such a process exit
+type RefusalHook = Box<dyn FnMut()>;
+thread_local! {
+    static AFTER_REFUSAL: std::cell::RefCell<Option<RefusalHook>> = const { std::cell::RefCell::new(None) };
+}
+
+// Raised by `terminate_or_see_exit` once Windows has refused a termination, before the bounded
+// wait for the exit.
+pub(super) fn after_refused_termination() {
+    AFTER_REFUSAL.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+// Counts the refused terminations of this thread while it is held, and runs `then` after
+// each, before the wait.
+struct RefusalsSeen(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl RefusalsSeen {
+    fn new(mut then: impl FnMut() + 'static) -> Self {
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = seen.clone();
+        AFTER_REFUSAL.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                count.set(count.get() + 1);
+                then();
+            }))
+        });
+        Self(seen)
+    }
+
+    fn count(&self) -> usize {
+        self.0.get()
+    }
+}
+
+impl Drop for RefusalsSeen {
+    fn drop(&mut self) {
+        AFTER_REFUSAL.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+// Windows refuses `TerminateProcess` on a member of a job whose last handle has closed until
+// the member has exited (#461). The close lets a process that Windows refused to end exit
 // within the bound; one that keeps running after a refusal fails the close once the bound has
-// passed.
+// passed. The process is ended only after the refusal, so the wait is what sees it exit.
 #[test]
 fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
     let (mut exiting, _pin) = private_console_process();
@@ -816,19 +859,28 @@ fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
         pid: exiting.id(),
         handle: refused_termination_handle(exiting.id()),
     };
-    let ender = end_later(exiting.id(), Duration::from_millis(50));
-    super::terminate_console_processes(&[process], 0, None, None).unwrap();
-    ender.join().unwrap();
+    let pid = exiting.id();
+    let mut ender = None;
+    let refusals = RefusalsSeen::new(move || {
+        ender.get_or_insert_with(|| end_later(pid, Duration::from_millis(50)));
+    });
+    let started = Instant::now();
+    super::terminate_console_processes(&[process], None, None, None).unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    assert_eq!(refusals.count(), 1);
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
+    drop(refusals);
 
     let (mut running, _pin) = private_console_process();
     let process = super::ConsoleProcess {
         pid: running.id(),
         handle: refused_termination_handle(running.id()),
     };
+    let refusals = RefusalsSeen::new(|| {});
     let started = Instant::now();
-    let error = super::terminate_console_processes(&[process], 0, None, None).unwrap_err();
+    let error = super::terminate_console_processes(&[process], None, None, None).unwrap_err();
     assert!(started.elapsed() >= super::REFUSED_TERMINATION_EXIT_WAIT);
+    assert_eq!(refusals.count(), 1);
     assert_eq!(
         error.to_string(),
         format!("failed to terminate console process {}", running.id())
@@ -849,14 +901,214 @@ fn a_pinned_process_that_exits_after_a_refused_termination_stopped_on_its_own() 
     use crate::native::terminal::close_authority::windows_herdr::PinnedProcess;
     let (mut exiting, _pin) = private_console_process();
     let pinned = refused_termination_handle(exiting.id());
-    let ender = end_later(exiting.id(), Duration::from_millis(50));
+    let pid = exiting.id();
+    let mut ender = None;
+    let refusals = RefusalsSeen::new(move || {
+        ender.get_or_insert_with(|| end_later(pid, Duration::from_millis(50)));
+    });
     assert!(
         !pinned
             .stop(Instant::now() + Duration::from_secs(30))
             .unwrap()
     );
-    ender.join().unwrap();
+    assert_eq!(refusals.count(), 1);
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
+}
+
+// A console process ended by the close holds a handle that the close took when it listed the
+// console's processes.
+fn listed(pid: u32) -> super::ConsoleProcess {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    assert!(!handle.is_null());
+    super::ConsoleProcess {
+        pid,
+        handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+    }
+}
+
+// The process the close attached by, as the close holds it.
+fn anchor(pid: u32, owner: bool) -> super::ConsoleAnchor {
+    super::ConsoleAnchor {
+        pid,
+        identity: query_process_identity(pid).unwrap(),
+        process: listed(pid).handle,
+        owner,
+    }
+}
+
+// The process the close attached by can end before the close ends the console's processes:
+// the window close message reaches it first. The other processes the console listed are
+// ended all the same.
+#[test]
+fn the_close_ends_every_listed_process_after_the_one_it_attached_by_has_ended() {
+    for owner in [false, true] {
+        let (mut attached_by, _pin) = private_console_process();
+        let (mut provider, _pin) = private_console_process();
+        let anchor = anchor(attached_by.id(), owner);
+        let processes = [listed(attached_by.id()), listed(provider.id())];
+        attached_by.kill().unwrap();
+        attached_by.wait().unwrap();
+
+        super::end_console_processes(&anchor, attached_by.id(), &processes, || None, None).unwrap();
+
+        let ended = unsafe { WaitForSingleObject(provider.as_raw_handle(), 10_000) };
+        assert_eq!(
+            ended, WAIT_OBJECT_0,
+            "owner {owner}: the provider still runs"
+        );
+        assert_eq!(provider.wait().unwrap().code(), Some(1), "owner {owner}");
+    }
+}
+
+// Once the root has ended and the close attaches by the owner, a listed process that holds
+// the root's recorded PID is another process: it is asked to end before the owner, as every
+// other process of the session is.
+#[test]
+fn a_listed_process_with_an_ended_roots_pid_is_not_ranked_as_the_root() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TERMINATIONS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    let (mut owner, _pin) = private_console_process();
+    let (mut holder, _pin) = private_console_process();
+    let anchor = anchor(owner.id(), true);
+    let processes = [listed(owner.id()), listed(holder.id())];
+    TERMINATIONS.with(|slot| *slot.borrow_mut() = Some((usize::MAX, Vec::new())));
+
+    super::end_console_processes(&anchor, holder.id(), &processes, || None, None).unwrap();
+
+    TERMINATIONS.with(|slot| {
+        assert_eq!(
+            slot.borrow().as_ref().unwrap().1,
+            [(holder.id(), 1), (owner.id(), 1)]
+        )
+    });
+    assert_eq!(holder.wait().unwrap().code(), Some(1));
+    assert_eq!(owner.wait().unwrap().code(), Some(1));
+}
+
+// A recorded root identity without its creation time proves nothing about the process that
+// has its PID. The close refuses there: it reaches no console, through the root or the owner,
+// and ends nothing.
+#[test]
+fn an_incomplete_root_identity_of_a_live_pid_ends_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().join("session-a");
+    fs::create_dir(&directory).unwrap();
+    let (mut owner, mut host) = bound_owner_and_host(&directory);
+    let (mut root, _root_process) = private_console_process();
+    let mut identity = query_process_identity(root.id()).unwrap();
+    identity.creation_time = 0;
+    let session =
+        super::TerminalSession::new(super::TerminalKind::WindowsConsole, root.id().to_string())
+            .with_binding(Some("session-a".into()))
+            .with_windows_identity(Some(identity));
+    let attempts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _refused = refuse_every_attach({
+        let attempts = attempts.clone();
+        move |pid| {
+            attempts.borrow_mut().push(pid);
+            no_console()
+        }
+    });
+
+    let error = super::console_control(
+        super::ResolvedAction::Close,
+        &session,
+        &super::super::WindowsSessionRecords {
+            directory: &directory,
+            root_never_ran: false,
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the recorded process identity of PID {} is incomplete",
+            root.id()
+        )
+    );
+    assert!(attempts.borrow().is_empty(), "{:?}", attempts.borrow());
+    for (process, name) in [
+        (&mut root, "root"),
+        (&mut owner, "owner"),
+        (&mut host, "tab host"),
+    ] {
+        assert!(
+            process.try_wait().unwrap().is_none(),
+            "the {name} was ended"
+        );
+    }
+}
+
+// A root that has ended leaves the console to the session's owner, and an owner record that
+// cannot be read or decoded may name a live owner: the close stops there, ends nothing, the
+// tab host included, and does not report the session gone.
+#[test]
+fn an_unreadable_owner_record_with_an_ended_root_ends_nothing() {
+    use crate::native::session::owner::damaged_tests::{Damaged, owner_path, write_damaged_owner};
+    use crate::native::terminal::ownership::NativeSessionOwner;
+    for damage in ["directory", "malformed"] {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().join("session-a");
+        fs::create_dir(&directory).unwrap();
+        let (_owner, mut host) = bound_owner_and_host(&directory);
+        fs::remove_file(owner_path(&directory)).unwrap();
+        match damage {
+            "directory" => write_damaged_owner(
+                &directory,
+                &NativeSessionOwner::default(),
+                Damaged::Directory,
+            ),
+            _ => fs::write(owner_path(&directory), b"{").unwrap(),
+        }
+        let (mut root, _root_process) = private_console_process();
+        let session = bound_root(root.id());
+        root.kill().unwrap();
+        root.wait().unwrap();
+        let _refused = refuse_every_attach(|_| panic!("the close attached to a console"));
+
+        let error = super::console_control(
+            super::ResolvedAction::Close,
+            &session,
+            &super::super::WindowsSessionRecords {
+                directory: &directory,
+                root_never_ran: false,
+            },
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.starts_with(
+                "The recorded Windows Console root has ended, and the session's owner record could not be read: "
+            ) && message.ends_with(
+                ". Nothing was ended; run `tabcli close-session session-a --explicit` again."
+            ),
+            "{damage}: {message}"
+        );
+        assert!(
+            !console_control::helper_reports_missing(&message),
+            "{damage}"
+        );
+        assert!(
+            host.try_wait().unwrap().is_none(),
+            "{damage}: the tab host was ended"
+        );
+    }
 }
 
 #[test]
@@ -884,7 +1136,7 @@ fn close_deadline_partial_helper_keeps_descendants_before_root_and_host_last_zer
         let limit = if root_already_gone { 3 } else { 1 };
         TERMINATIONS.with(|slot| *slot.borrow_mut() = Some((limit, Vec::new())));
         let failure =
-            super::terminate_console_processes(&processes, root_pid, None, Some(host_pid))
+            super::terminate_console_processes(&processes, Some(root_pid), None, Some(host_pid))
                 .unwrap_err();
         assert!(failure.to_string().contains("helper interrupted"));
         other.wait().unwrap();
@@ -897,7 +1149,8 @@ fn close_deadline_partial_helper_keeps_descendants_before_root_and_host_last_zer
         assert!(host.try_wait().unwrap().is_none());
         // Settle terminated handles before retry, exactly the partial state a new
         // helper observes. The production sort and termination loop run both times.
-        super::terminate_console_processes(&processes, root_pid, None, Some(host_pid)).unwrap();
+        super::terminate_console_processes(&processes, Some(root_pid), None, Some(host_pid))
+            .unwrap();
         assert_eq!(other.wait().unwrap().code(), Some(1));
         assert_eq!(remaining.wait().unwrap().code(), Some(1));
         assert_eq!(root.wait().unwrap().code(), Some(1));
@@ -940,8 +1193,13 @@ fn a_close_ends_the_owner_after_the_provider_and_before_the_root() {
         }
         TERMINATIONS.with(|slot| *slot.borrow_mut() = Some((usize::MAX, Vec::new())));
 
-        super::terminate_console_processes(&processes, root_pid, Some(owner_pid), Some(host_pid))
-            .unwrap();
+        super::terminate_console_processes(
+            &processes,
+            Some(root_pid),
+            Some(owner_pid),
+            Some(host_pid),
+        )
+        .unwrap();
 
         TERMINATIONS.with(|slot| assert_eq!(slot.borrow().as_ref().unwrap().1, expected));
         assert_eq!(provider.wait().unwrap().code(), Some(1));
@@ -961,7 +1219,8 @@ fn close_deadline_new_helper_observes_gone_root_and_ends_recorded_live_host() {
     let session =
         super::TerminalSession::new(super::TerminalKind::WindowsConsole, root.id().to_string())
             .with_windows_identity(Some(identity));
-    super::terminate_console_processes(&[root_process], root.id(), None, Some(host.id())).unwrap();
+    super::terminate_console_processes(&[root_process], Some(root.id()), None, Some(host.id()))
+        .unwrap();
     root.wait().unwrap();
     assert!(host.try_wait().unwrap().is_none());
     // This returns before FreeConsole/AttachConsole: it cannot touch the test runner's console.
