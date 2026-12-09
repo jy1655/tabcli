@@ -188,17 +188,13 @@
   The injected Windows helpers hold the lifecycle lock across the final claim/session/expiry
   check and each write; screen reads and drain waits remain outside that lock.
   Submit one guarded Return against the exact accepted full screen; a changed screen gets
-  none. Write it no sooner than one second (`SUBMIT_SETTLE`) after the first read that
-  showed the complete draft returned: Codex read the last pasted character before it drew
-  that draft, so the Return is outside the 120 ms window. After a guard answered "changed",
-  the only screen to guard again is the accepted screen with differences only in rows below
-  the composer that are blank or a recognized footer row (status line, hint line, notice) in
-  both screens; any other read ends the delivery uncertain with no Return. No Return is
-  written later than ten seconds (`SUBMIT_WINDOW`) after that first read returned: the
-  reads, the guards and their locked write checks expire then, and the expiry names a
-  screen change only after a guard answered "changed". A diagnostic that describes a read
-  screen names its class (while waiting for the complete draft, also its segment counts,
-  placeholder sizes and whether it ends with the marker), never its text. Remove the wait
+  none and ends the delivery uncertain. After the first complete read returned, wait one
+  second (`SUBMIT_SETTLE`), then read the screen again and accept it by the same parse,
+  completeness check and UI veto; that fresh screen is the one guarded. Codex read the last
+  pasted character before it drew the first complete draft, so the Return is outside the
+  120 ms window. A diagnostic that describes a parsed screen names its class (for a draft
+  that parsed while TAB waits for the complete draft, also its segment counts, placeholder
+  sizes and whether it ends with the marker), never its text. Remove the wait
   when every admitted Codex version ends the Enter-as-LF window when it applies a paste, or
   Codex offers an addressed way to submit the initial prompt. After body dispatch all
   unconfirmed failures are uncertain, except a helper's
