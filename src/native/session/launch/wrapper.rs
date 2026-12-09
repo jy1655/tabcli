@@ -3,6 +3,8 @@
 //! the provider plan, the spawn with its durable identity and the exit settlement.
 use super::{RegisteredWrapper, WrapperRefusal};
 use crate::native::provider_installation::check_provider_version_until;
+#[cfg(windows)]
+use crate::native::provider_process::ProviderJob;
 use crate::native::reopen::{ReopenGate, read_resumed_from, record_reopen_refusal};
 use crate::native::session::primitives::{SESSION_DIR_ENV, unix_ms};
 use crate::native::session::schema::ProviderProcessRecord;
@@ -240,6 +242,12 @@ fn provision_for_wrapper(
         &manifest.id,
         &executable,
     );
+    // Windows has no process group: the provider and every process it starts run in a job
+    // that this wrapper holds, so that its end, in any way, ends them (`ProviderJob`).
+    #[cfg(windows)]
+    ProviderJob::prepare(&mut provider_command);
+    #[cfg(windows)]
+    let mut provider_job = None;
     // Spawn and its durable identity are fenced against cancellation by the lifecycle
     // lock. Failed identity recording ends the child but stays delivery-uncertain: an
     // argument-delivered prompt could already have been consumed before cleanup.
@@ -261,6 +269,10 @@ fn provision_for_wrapper(
             Ok(())
         },
         |child| {
+            #[cfg(windows)]
+            {
+                provider_job = Some(ProviderJob::hold(child)?);
+            }
             record_provider_process(directory, &manifest.id, child)?;
             match initial_prompt {
                 provider::InitialPromptDisposition::AcceptedAtSpawn => {
@@ -289,6 +301,9 @@ fn provision_for_wrapper(
         }
     };
     let status = child.wait();
+    // The provider has ended; closing its job ends what it left running.
+    #[cfg(windows)]
+    drop(provider_job);
     if let Ok(status) = &status {
         super::log(
             &Store::open_unchecked(directory),
@@ -370,3 +385,6 @@ pub(in crate::native) fn restore_stdout() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+mod provider_job_tests;

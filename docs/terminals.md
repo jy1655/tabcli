@@ -226,8 +226,8 @@ keeps its handle and a later close finishes it.
 If the recorded core reports the local terminal address absent while the owner is still live,
 explicit close on macOS and Linux can end the attested owner's foreground process group.
 On Windows, TAB can end the session's recorded provider process and wrapper after verifying
-their identities. Windows has no foreground process group and TAB places the interactive
-provider in no job object, so descendants can keep running, including a provider behind a shim.
+their identities. Ending the wrapper ends every program the provider started, including a
+provider behind a shim (see [the provider's job](#requirements-and-first-run-prompts)).
 
 If TAB cannot verify a live owner and refuses to close a running terminal, wait for it to
 finish or end it on the recorded core, then run `tabcli close-session <session> --explicit`.
@@ -416,6 +416,12 @@ launch forms run the same PowerShell root and provider configuration. If initial
 workspace trust, look at the managed surface and decide whether to trust that directory. TAB does
 not treat an empty screen as proof of trust, blindly press Enter, or resend input whose receipt is
 uncertain.
+
+On native Windows the provider and every program it starts run in a job that the session's
+wrapper holds. When the provider exits, the programs it left running end too; so do all of them
+when the wrapper ends in any other way, such as a close, a crash or ending it yourself. A program
+that asks Windows to start it outside that job fails to start. A session started by an earlier
+release has no such job.
 
 Agy's terminal fallback needs provider-owned readiness and a receipt (#43, #48). See the
 [Agy paste requirements](agents/agy.md). Readiness requires startup and a quiet

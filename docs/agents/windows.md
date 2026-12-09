@@ -30,8 +30,18 @@
   the skipped provider or record error.
   If a validly recorded provider could still be live and its identity cannot be verified, close
   keeps the terminal handle and ends neither process.
-  Windows has no foreground process group and TAB places the interactive provider in no job
-  object, so its descendants can survive.
+  Ending the wrapper ends the rest of the provider's processes through its job (next item).
+- Windows has no foreground process group, so the wrapper holds the interactive provider in a
+  job (`ProviderJob`, `provider_process.rs`). The provider is created suspended and runs only
+  inside the job. The job allows no breakaway: every process the provider starts stays in it,
+  and a program that asks to leave it fails to start. Keep breakaway refused: Git Bash starts
+  every program outside a job that allows it (measured 2026-12-09, Windows 11 26200). No record
+  names the job. Closing it ends every process in it: the wrapper closes it once its provider
+  has ended, and Windows closes it when the wrapper ends in any other way, including a close's
+  teardown, a crash and a person ending it (owner's decision, 2026-12-09). Ending what the
+  provider left running at a normal exit is Windows-only, by that decision; the macOS and
+  Linux wrapper ends nothing when it exits. The job nests in a Herdr terminal's job and below
+  a tab host's root. A wrapper of an earlier release holds no job.
 
 - A managed console on native Windows is a tab of Windows Terminal, and a console window
   of its own only when no tab can be had: `wt.exe` is not on an absolute `PATH` entry, the

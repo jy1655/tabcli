@@ -626,6 +626,23 @@ impl RootHold {
     }
 }
 
+// For tests of what runs below a tab's root: puts `root`, a process that has not started
+// anything yet, in the job the host creates its root in, and releases the job as the host
+// does once its root runs. The caller keeps the hold for as long as the root runs.
+#[cfg(test)]
+pub(in crate::native::terminal) fn hold_as_started_root(
+    root: &std::process::Child,
+) -> Result<impl Sized + use<>> {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    let hold = RootHold::new()?;
+    if unsafe { AssignProcessToJobObject(hold.job.as_raw_handle(), root.as_raw_handle()) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to put the root in the job that holds it");
+    }
+    hold.release()?;
+    Ok(hold)
+}
+
 // Creates the root suspended, offers it, and starts it once the launcher has accepted the
 // offer. `None` when the attempt was cancelled or ran out of time. The root is ended
 // before it ran in that case and in every error.

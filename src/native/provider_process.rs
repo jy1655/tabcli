@@ -196,6 +196,36 @@ impl ProviderProcessTree {
     }
 }
 
+/// The job that holds an interactive provider on Windows, and with it every process the
+/// provider starts. Windows has no process group that a close could end, so the job is what
+/// reaches the provider's descendants. The job allows no breakaway: Git Bash starts every
+/// program outside a job that allows it, and with it every command a provider runs through
+/// Git Bash (measured 2026-12-09, Windows 11 26200). A program that asks to leave the job
+/// therefore fails to start. Nothing records the job. Closing its only handle ends every
+/// process in it: the wrapper closes it once its provider has ended, and Windows closes it
+/// when the wrapper ends in any other way (owner's decision, 2026-12-09, #461).
+#[cfg(windows)]
+pub(in crate::native) struct ProviderJob {
+    // Held for its drop, which closes the job.
+    _job: ProviderProcessTree,
+}
+
+#[cfg(windows)]
+impl ProviderJob {
+    /// The provider is created suspended, so that it runs only inside its job.
+    pub(in crate::native) fn prepare(command: &mut Command) {
+        command.creation_flags(CREATE_SUSPENDED);
+    }
+
+    /// Puts the provider that `prepare` left suspended in a new job, then starts it. When
+    /// this fails the provider has not run; a job that holds it ends it on return.
+    pub(in crate::native) fn hold(child: &Child) -> Result<Self> {
+        let job = ProviderProcessTree::attach(child)?;
+        job.resume(child)?;
+        Ok(Self { _job: job })
+    }
+}
+
 #[cfg(windows)]
 fn resume_suspended_process(pid: u32) -> Result<()> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };

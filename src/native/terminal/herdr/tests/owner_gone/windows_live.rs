@@ -1,17 +1,41 @@
-//! Three generations inherit the test's anonymous pipes. Each reports its own PID before
-//! starting its child and stays live until the parent releases stdin, including on unwind.
+//! A wrapper, its provider and the provider's child, each a run of this test binary, and in
+//! one arrangement a root above the wrapper. The wrapper holds its provider in the job that
+//! a session's wrapper holds (`ProviderJob`). The generations inherit the test's anonymous
+//! pipes. Each reports its own PID before starting its child and stays live until the parent
+//! releases stdin, including on unwind. The first generation waits for one byte on stdin
+//! first, so that the test can place it in a job before it starts anything.
 use super::*;
+use crate::native::provider_process::ProviderJob;
 use crate::native::session::owner::attest_owner;
 use crate::native::terminal::{self, close_authority, windows_dispatch};
 use close_authority::windows_herdr::{PinnedProcess, ProcessPin};
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::ERROR_ACCESS_DENIED,
+    System::{
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        },
+        Threading::CREATE_BREAKAWAY_FROM_JOB,
+    },
 };
 
 const ROLE: &str = "TABCLI_TEST_HERDR_TREE_ROLE";
+const GATE: &str = "TABCLI_TEST_HERDR_TREE_GATE";
 const CHILD_TEST: &str = concat!(module_path!(), "::tree_child");
+// Reported by the provider: the OS error of its request to start a child outside its job.
+const BREAKAWAY: &str = "breakaway";
 
 fn child(role: &str) -> Command {
     // libtest omits the crate name from the fully qualified filter.
@@ -23,8 +47,14 @@ fn child(role: &str) -> Command {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(ROLE, role);
+        .env(ROLE, role)
+        .env_remove(GATE);
     command
+}
+
+fn report(role: &str, value: impl std::fmt::Display) {
+    println!("\nTABCLI_T421 {role} {value}");
+    std::io::stdout().flush().unwrap();
 }
 
 #[test]
@@ -32,36 +62,127 @@ fn tree_child() {
     let Ok(role) = std::env::var(ROLE) else {
         return;
     };
-    println!("\nTABCLI_T421 {role} {}", std::process::id());
-    std::io::stdout().flush().unwrap();
+    if std::env::var_os(GATE).is_some() {
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+    }
+    report(&role, std::process::id());
+    let mut job = None;
     let mut descendant = match role.as_str() {
-        "wrapper" => Some(child("provider").spawn().unwrap()),
-        "provider" => Some(child("grandchild").spawn().unwrap()),
-        "grandchild" => None,
+        "root" => Some(child("wrapper").spawn().unwrap()),
+        "wrapper" => {
+            let mut command = child("provider");
+            ProviderJob::prepare(&mut command);
+            let provider = command.spawn().unwrap();
+            job = Some(ProviderJob::hold(&provider).unwrap());
+            Some(provider)
+        }
+        "provider" => {
+            let refused = child("escapee")
+                .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+                .spawn()
+                .map_or_else(|error| error.raw_os_error().unwrap_or(-1), |_| 0);
+            report(BREAKAWAY, refused);
+            Some(child("grandchild").spawn().unwrap())
+        }
+        "grandchild" | "escapee" => None,
         _ => panic!("unknown test role {role}"),
     };
     let _ = std::io::stdin().read(&mut [0]);
     if let Some(child) = descendant.as_mut() {
         child.wait().unwrap();
     }
+    drop(job);
 }
 
-#[test]
-fn absent_herdr_stops_the_recorded_provider_and_wrapper_leaving_the_grandchild() {
-    let mut wrapper = child("wrapper")
+// Where the first generation runs.
+#[derive(Clone, Copy)]
+enum Above {
+    // The test itself.
+    Nothing,
+    // A job with the limits of a Herdr terminal's job (measured on Windows 11 26200,
+    // 2026-12-09): the scripted core creates none.
+    HerdrJob,
+    // A root in the job of a Windows Terminal tab host: the wrapper runs below it.
+    TabRoot,
+}
+
+fn herdr_terminal_job(process: &std::process::Child) -> OwnedHandle {
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    assert!(!job.is_null(), "{}", std::io::Error::last_os_error());
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    assert_ne!(
+        unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    assert_ne!(
+        unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    job
+}
+
+fn exits_within(process: &OwnedHandle, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while !process.exited().unwrap() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+fn live(pid: u32) -> OwnedHandle {
+    let ProcessPin::Live(process) = terminal::windows::pin_teardown_process(
+        pid,
+        &terminal::windows_process_identity(pid).unwrap(),
+    )
+    .unwrap() else {
+        panic!("the fixture process {pid} must be live");
+    };
+    process
+}
+
+// The owner teardown ends the recorded provider and then the wrapper. The wrapper's end
+// closes its provider's job, which ends the provider's child; the child could not leave it.
+fn absent_herdr_teardown_ends_the_providers_child(above: Above) {
+    let first_role = match above {
+        Above::TabRoot => "root",
+        Above::Nothing | Above::HerdrJob => "wrapper",
+    };
+    let mut first = child(first_role)
+        .env(GATE, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let stdout = wrapper.stdout.take().unwrap();
+    let _herdr_job = matches!(above, Above::HerdrJob).then(|| herdr_terminal_job(&first));
+    let _tab_hold = matches!(above, Above::TabRoot)
+        .then(|| terminal::windows::hold_as_started_root(&first).unwrap());
+    first.stdin.as_mut().unwrap().write_all(b"g").unwrap();
+    let stdout = first.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let line = line.unwrap();
             if let Some(fields) = line.strip_prefix("TABCLI_T421 ") {
-                let (role, pid) = fields.split_once(' ').unwrap();
+                let (role, value) = fields.split_once(' ').unwrap();
                 if tx
-                    .send((role.to_owned(), pid.parse::<u32>().unwrap()))
+                    .send((role.to_owned(), value.parse::<i64>().unwrap()))
                     .is_err()
                 {
                     break;
@@ -69,14 +190,20 @@ fn absent_herdr_stops_the_recorded_provider_and_wrapper_leaving_the_grandchild()
             }
         }
     });
-    let mut tree = std::collections::HashMap::new();
-    for _ in 0..3 {
-        let (role, pid) = rx.recv_timeout(Duration::from_secs(120)).unwrap();
-        tree.insert(role, pid);
+    let mut tree = HashMap::new();
+    let expected = [first_role, "wrapper", "provider", "grandchild", BREAKAWAY];
+    while !expected.iter().all(|role| tree.contains_key(*role)) {
+        let (role, value) = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+        tree.insert(role, value);
     }
-    let wrapper_pid = tree["wrapper"];
-    let provider_pid = tree["provider"];
-    assert_eq!(wrapper.id(), wrapper_pid);
+    // The provider's request to start a program outside its job was refused. Windows refuses
+    // it only for the job a process is in itself, so below the Herdr terminal's job, which
+    // allows it, the refusal is the provider job's alone.
+    assert_eq!(tree[BREAKAWAY], i64::from(ERROR_ACCESS_DENIED));
+    let pid = |role: &str| u32::try_from(tree[role]).unwrap();
+    let wrapper_pid = pid("wrapper");
+    let provider_pid = pid("provider");
+    assert_eq!(first.id(), pid(first_role));
     let provider_identity = terminal::windows_process_identity(provider_pid).unwrap();
     let mut stale = provider_identity.clone();
     stale.creation_time ^= 1;
@@ -94,18 +221,9 @@ fn absent_herdr_stops_the_recorded_provider_and_wrapper_leaving_the_grandchild()
             "recorded Windows process {provider_pid} has a different executable at the same creation time"
         )
     );
-    let ProcessPin::Live(provider) =
-        terminal::windows::pin_teardown_process(provider_pid, &provider_identity).unwrap()
-    else {
-        panic!("the fixture provider must be live");
-    };
-    let ProcessPin::Live(grandchild) = terminal::windows::pin_teardown_process(
-        tree["grandchild"],
-        &terminal::windows_process_identity(tree["grandchild"]).unwrap(),
-    )
-    .unwrap() else {
-        panic!("the fixture grandchild must be live");
-    };
+    let provider = live(provider_pid);
+    let wrapper = live(wrapper_pid);
+    let grandchild = live(pid("grandchild"));
     let owner = NativeSessionOwner {
         pid: wrapper_pid,
         windows_process_identity: Some(terminal::windows_process_identity(wrapper_pid).unwrap()),
@@ -162,8 +280,27 @@ fn absent_herdr_stops_the_recorded_provider_and_wrapper_leaving_the_grandchild()
     fixture.assert_closed("live owner, absent terminal");
     assert_eq!(fixture.store().closed_if_present().unwrap().unwrap().error.as_deref(), Some(format!("Herdr terminal absent; recorded provider PID {provider_pid} was already ended by TAB; recorded wrapper PID {wrapper_pid} was ended by TAB").as_str()));
     assert!(provider.exited().unwrap());
-    assert!(wrapper.try_wait().unwrap().is_some());
-    assert!(!grandchild.exited().unwrap());
-    drop(wrapper.stdin.take());
+    assert!(wrapper.exited().unwrap());
+    assert!(
+        exits_within(&grandchild, Duration::from_secs(5)),
+        "the provider's child outlived the wrapper"
+    );
+    drop(first.stdin.take());
+    first.wait().unwrap();
     assert_eq!(fixture.mutations(), (0, 0));
+}
+
+#[test]
+fn absent_herdr_stops_the_recorded_provider_and_wrapper_and_their_job_ends_the_rest() {
+    absent_herdr_teardown_ends_the_providers_child(Above::Nothing);
+}
+
+#[test]
+fn a_provider_job_nests_in_the_job_of_a_herdr_terminal() {
+    absent_herdr_teardown_ends_the_providers_child(Above::HerdrJob);
+}
+
+#[test]
+fn a_provider_job_nests_below_the_root_of_a_tab_host() {
+    absent_herdr_teardown_ends_the_providers_child(Above::TabRoot);
 }
