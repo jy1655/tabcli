@@ -37,8 +37,10 @@
   provider first and put it in a job afterwards: a wrapper that ends in between leaves it
   outside (measured 2026-12-09, Windows 11 26200). Membership follows the creating process: a
   process created by a process in the job is in the job, and one created by a process outside
-  it is not. The job allows no breakaway, and a breakaway request stops at the first job up
-  the chain that refuses breakaway, at the latest this one, so the program stays in the job.
+  it is not. The job allows no breakaway. A breakaway request from a process whose own job is
+  this one fails with access denied, and no program starts: the cost the owner accepted with
+  that decision (2026-12-09). From a nested job that allows breakaway, the program starts and
+  stays in the first job up the chain that refuses breakaway, at the latest this one.
   Keep breakaway refused: in a job that allows it, `bash -c` (Git for Windows) left the `sleep`
   it started in no job (measured 2026-12-09, Windows 11 26200). No record names the job; its
   only handle is the wrapper's, and Windows closes it when the wrapper's process ends, however

@@ -212,13 +212,17 @@ fn absent_herdr_teardown_ends_the_providers_child(above: Above, record_provider:
     first.stdin.as_mut().unwrap().write_all(b"g").unwrap();
     let stdout = first.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    // Read to the end, so that no generation fails to write its last output.
+    // Read to the end, so that no generation fails to write its last output. A line that is no
+    // report is skipped; a report that never arrives fails the wait below.
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(fields) = line.strip_prefix("TABCLI_T421 ") {
-                // A role's name can contain a space; its value cannot.
-                let (role, value) = fields.rsplit_once(' ').unwrap();
-                let _ = tx.send((role.to_owned(), value.parse::<i64>().unwrap()));
+            // A role's name can contain a space; its value cannot.
+            let report = line
+                .strip_prefix("TABCLI_T421 ")
+                .and_then(|fields| fields.rsplit_once(' '))
+                .and_then(|(role, value)| Some((role.to_owned(), value.parse::<i64>().ok()?)));
+            if let Some(report) = report {
+                let _ = tx.send(report);
             }
         }
     });

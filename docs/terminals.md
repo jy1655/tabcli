@@ -420,7 +420,7 @@ uncertain.
 
 On native Windows a session's wrapper enters a job before it starts the provider. A process
 created by a process in the job is in the job too; one created by a process outside the job is
-not. A request to start a program outside the job fails, or leaves the program in the job. When
+not. A breakaway request from a process in the job fails, or leaves the program in the job. When
 the wrapper ends, after its provider has exited or in any other way, such as a close or ending
 it yourself, every process still in the job ends, including programs the provider left running.
 A session whose wrapper is from an earlier release has no such job.
