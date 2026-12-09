@@ -34,8 +34,9 @@
   the app and counts in hc child waits. hc stores `die_with_parent: false` and `notify: false`
   in its terminal registry. Read from Herdr's source, not measured: the app's `terminal.kill`
   of the caller also ends such a terminal unless it has a pane or a `herdr.space` label
-  (herdr-app 0.1.21 `commands.rs`, `scripts/test-terminal-lifetime`), and closing the caller's
-  tab keeps it only from herdr-app 0.1.18 (its changelog). The created terminal
+  (herdr-app 0.1.21 `commands.rs`, `scripts/test-terminal-lifetime`). Closing the caller's
+  tab keeps it only from herdr-app 0.1.18 (its changelog); the Windows live run below kept it
+  with 0.1.21. The created terminal
   is read back on the same connection (argv, launch label, name, live, not kept) with its
   program's PID and birth: `Terminal.pid` is the program's own PID and stays after
   it finishes (measured 2026-11-18). Linux verifies the socket peer with `SO_PEERCRED` and
@@ -371,8 +372,12 @@
   verification session, 2026-11-18): the Windows PR head (505f0e7) passed the five native
   Windows self-test steps with Pi 1.5.0 on hc 0.1.21, Windows 11 x64, as a standard desktop
   user, with distinct turns and no terminal left after close; the release before it refused.
-  Claude and Agy on Windows Herdr have no live run, and no Windows launch that names a parent
-  has run live.
+  Live (2026-12-09, this change's build, hc 0.1.23, herdr-app 0.1.21, Pi 1.8.0, Windows 11
+  Home 10.0.26200, standard user): a Pi launch from a Herdr tab's PowerShell got that tab's
+  terminal as `parent`, with `die_with_parent: false` and `notify: false`, was listed in that
+  terminal's `sub_agents`, stayed live after `tab.close`, and was removed by `close-session`;
+  nothing was typed into the tab. Claude and Agy on Windows Herdr have no live run, nor has the
+  app's `terminal.kill` of a caller.
 
 ## Close by creation record
 
