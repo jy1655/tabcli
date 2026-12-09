@@ -1841,9 +1841,9 @@ invalid, or changed during the close, or if its recorded incarnation is proven g
 recorded provider could still be running and cannot be verified, close refuses before ending
 either process and keeps the terminal handle.
 If wrapper exit cannot be confirmed, the refusal reports any confirmed provider stop and the
-handle stays available for a retry. On Windows, ending the wrapper also ends every process in
-the job it entered before starting the provider, which holds the provider and the processes it
-started; with a wrapper of an earlier release they may survive.
+handle stays available for a retry. On Windows, ending the wrapper also ends every process that
+is then in the job it entered before starting the provider: the provider and, by default, the
+processes it starts. With a wrapper of an earlier release they may survive.
 
 While a native session is `launching` with no surface handle and a pending launch deadline still in the
 future, close refuses without changing the session or its claim:

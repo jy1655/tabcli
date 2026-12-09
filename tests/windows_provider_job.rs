@@ -1,8 +1,8 @@
 //! The Windows wrapper holds its session in a job (#461). These tests run the real
 //! `native-session` in a pseudoconsole with a fake Claude whose shim runs this test binary as
-//! the provider. The provider leaves a program running in the background. Both wait on files
-//! that the test creates only after its checks, or when it unwinds, so that only the job can
-//! end them first.
+//! the provider. The provider leaves a program running in the background. Both run while a
+//! hold file of the test exists; the test removes it only after its checks, or when it unwinds,
+//! so that only the job can end them first.
 #![cfg(windows)]
 mod support;
 
@@ -47,6 +47,10 @@ const CLAIM: &str = "123-456-0";
 const CLOSE_HANDLING: Duration = Duration::from_secs(1);
 // Ends a role that the test left behind; far longer than any wait of the test.
 const ORPHAN_BACKSTOP: Duration = Duration::from_secs(600);
+// Created before the launch; the provider, and the program it leaves running, run while theirs
+// exists. Removing it, or the directory that holds it, lets them go.
+const PROVIDER_HOLD: &str = "provider-hold";
+const BACKGROUND_HOLD: &str = "background-hold";
 
 fn this_test_binary(role: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -54,6 +58,13 @@ fn this_test_binary(role: &str) -> Command {
         .args(["--exact", "job_child", "--nocapture", "--test-threads=1"])
         .env(ROLE, role);
     command
+}
+
+fn wait_while_held(path: &Path) {
+    let deadline = Instant::now() + ORPHAN_BACKSTOP;
+    while path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn wait_for_file(path: &Path, bound: Duration) -> bool {
@@ -110,11 +121,11 @@ fn job_child() {
                 0
             );
             write_pid(&directory, "provider-pid", std::process::id());
-            wait_for_file(&directory.join("exit"), ORPHAN_BACKSTOP);
+            wait_while_held(&directory.join(PROVIDER_HOLD));
         }
         // Left running by the provider; ends only once the test releases it.
         "background" => {
-            wait_for_file(&directory.join("release"), ORPHAN_BACKSTOP);
+            wait_while_held(&directory.join(BACKGROUND_HOLD));
         }
         _ => panic!("unknown test role {role}"),
     }
@@ -139,6 +150,9 @@ impl Session {
             shared.clone(),
         ] {
             fs::create_dir_all(path).unwrap();
+        }
+        for hold in [PROVIDER_HOLD, BACKGROUND_HOLD] {
+            fs::write(shared.join(hold), b"").unwrap();
         }
         let workspace = root.path().canonicalize().unwrap();
         let provider = root.path().join("claude.ps1");
@@ -195,16 +209,16 @@ impl Session {
         fs::read_to_string(path).unwrap().trim().parse().unwrap()
     }
 
-    fn release(&self, name: &str) {
-        fs::write(self.shared.join(name), b"").unwrap();
+    fn release(&self, hold: &str) {
+        let _ = fs::remove_file(self.shared.join(hold));
     }
 }
 
 // The roles end when the test unwinds too.
 impl Drop for Session {
     fn drop(&mut self) {
-        for gate in ["exit", "release"] {
-            let _ = fs::write(self.shared.join(gate), b"");
+        for hold in [PROVIDER_HOLD, BACKGROUND_HOLD] {
+            self.release(hold);
         }
     }
 }
@@ -429,7 +443,7 @@ fn what_the_provider_left_running_ends_when_its_wrapper_has_ended() {
     let session = Session::new();
     let (_console, provider, background) = launch(&session);
     assert!(!exits_within(background.as_raw_handle(), Duration::ZERO));
-    session.release("exit");
+    session.release(PROVIDER_HOLD);
     assert!(exits_within(
         provider.as_raw_handle(),
         Duration::from_secs(30)
@@ -447,7 +461,7 @@ fn what_the_provider_left_running_ends_when_its_wrapper_has_ended() {
     );
     // Still not released: only the job can have ended it.
     let ended = exits_within(background.as_raw_handle(), Duration::from_secs(5));
-    session.release("release");
+    session.release(BACKGROUND_HOLD);
     if !ended {
         unsafe { TerminateProcess(background.as_raw_handle(), 1) };
     }

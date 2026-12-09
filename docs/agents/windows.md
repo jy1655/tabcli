@@ -33,18 +33,19 @@
   Ending the wrapper ends every process in its job (next item), a skipped provider included.
 - Windows has no foreground process group, so the wrapper enters a job of its own before it
   starts anything (`enter_provider_job`, `provider_process.rs`), and its provider is created
-  inside it. `std::process::Command` cannot create a process inside a job. Do not create the
-  provider first and put it in a job afterwards: a wrapper that ends in between leaves it
-  outside (measured 2026-12-09, Windows 11 26200). Membership follows the creating process: a
-  process created by a process in the job is in the job, and one created by a process outside
-  it is not. The job allows no breakaway. A breakaway request from a process whose own job is
-  this one fails with access denied, and no program starts: the cost the owner accepted with
-  that decision (2026-12-09). From a nested job that allows breakaway, the program starts and
+  inside it. Stable `std::process::Command` cannot name a separate job for the child at its
+  creation. Do not create the provider first and put it in a job afterwards: a wrapper that
+  ends in between leaves it outside (measured 2026-12-09, Windows 11 26200). By default, a
+  process that a member of the job creates is in the job too
+  ([job objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)).
+  The job allows no breakaway. A breakaway request from a process whose own job is this one
+  fails with access denied, and no program starts: the cost the owner accepted with that
+  decision (2026-12-09). From a nested job that allows breakaway, the program starts and
   stays in the first job up the chain that refuses breakaway, at the latest this one.
   Keep breakaway refused: in a job that allows it, `bash -c` (Git for Windows) left the `sleep`
   it started in no job (measured 2026-12-09, Windows 11 26200). No record names the job; its
   only handle is the wrapper's, and Windows closes it when the wrapper's process ends, however
-  it ends, which ends every process in the job (owner's decision, 2026-12-09). Ending what the
+  it ends, which ends every process then in the job (owner's decision, 2026-12-09). Ending what the
   provider left running at a normal exit is Windows-only, by that decision; the macOS and Linux
   wrapper ends nothing when it exits. The job nests in a Herdr terminal's job and below a tab
   host's root, whether the host has released the root's job or still holds it. A wrapper of an

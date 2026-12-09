@@ -226,8 +226,8 @@ keeps its handle and a later close finishes it.
 If the recorded core reports the local terminal address absent while the owner is still live,
 explicit close on macOS and Linux can end the attested owner's foreground process group.
 On Windows, TAB can end the session's recorded provider process and wrapper after verifying
-their identities. Ending the wrapper ends every process in its job, which holds the provider,
-a provider behind a shim and the processes they started (see
+their identities. Ending the wrapper ends every process that is then in its job: the provider,
+a provider behind a shim and, by default, the processes they start (see
 [the session's job](#requirements-and-first-run-prompts)).
 
 If TAB cannot verify a live owner and refuses to close a running terminal, wait for it to
@@ -418,12 +418,13 @@ workspace trust, look at the managed surface and decide whether to trust that di
 not treat an empty screen as proof of trust, blindly press Enter, or resend input whose receipt is
 uncertain.
 
-On native Windows a session's wrapper enters a job before it starts the provider. A process
-created by a process in the job is in the job too; one created by a process outside the job is
-not. A breakaway request from a process in the job fails, or leaves the program in the job. When
-the wrapper ends, after its provider has exited or in any other way, such as a close or ending
-it yourself, every process still in the job ends, including programs the provider left running.
-A session whose wrapper is from an earlier release has no such job.
+On native Windows a session's wrapper enters a job before it starts the provider, so the
+provider is in the job, and by default so is a process that a process in the job starts
+([job objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)). A breakaway
+request from a process in the job fails, or leaves the program in the job. When the wrapper
+ends, after its provider has exited or in any other way, such as a close or ending it yourself,
+Windows ends every process that is then in the job, including programs the provider left
+running. A session whose wrapper is from an earlier release has no such job.
 
 Agy's terminal fallback needs provider-owned readiness and a receipt (#43, #48). See the
 [Agy paste requirements](agents/agy.md). Readiness requires startup and a quiet

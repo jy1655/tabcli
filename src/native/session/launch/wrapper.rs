@@ -266,6 +266,8 @@ fn provision_for_wrapper(
         },
         |child| {
             // The first point at which the provider exists; a test ends the wrapper here.
+            #[cfg(all(test, windows))]
+            production_order_tests::provider_spawned(child);
             session::primitives::fault_point("the provider process exists")?;
             record_provider_process(directory, &manifest.id, child)?;
             match initial_prompt {

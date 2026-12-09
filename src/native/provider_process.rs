@@ -205,12 +205,12 @@ const JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
 /// Puts the wrapper in a new job before it starts anything (Windows). Windows has no process
 /// group that a close could end; the job reaches the provider's processes instead. The
-/// provider and every process it starts are created inside the job and cannot leave it.
-/// `std::process::Command` cannot create a process inside a job, and a provider put in one
-/// after its creation would stay outside if the wrapper ended in between. Nothing records the
-/// job: its only handle stays open for as long as the wrapper runs, and Windows closes it when
-/// the wrapper ends, in any way, which ends every process in it (owner's decision, 2026-12-09,
-/// #461).
+/// provider is created inside the job, and by default so is every process a member creates; no
+/// member can leave it by breakaway. Stable `std::process::Command` cannot name a separate job
+/// for the child at its creation, and a provider put in one after its creation would stay
+/// outside if the wrapper ended in between. Nothing records the job: its only handle stays open
+/// for as long as the wrapper runs, and Windows closes it when the wrapper ends, in any way,
+/// which ends every process then in it (owner's decision, 2026-12-09, #461).
 #[cfg(windows)]
 pub(in crate::native) fn enter_provider_job() -> Result<()> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
