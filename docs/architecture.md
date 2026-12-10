@@ -141,10 +141,10 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   operation for an already prepared Session. Fresh and Reopen resolution and creation finish
   before that operation; their explicit `InitialSource` implementations supply result fields,
   holder gates, and phase-specific failure handling. Consent failure remains separate from
-  launcher and Delivery failures. A Fresh launch failure before the launcher fences the
-  initial Claim is settled in `session::launch` (`settle_unfenced_start`) as a fenced launch
-  failure is; a failure after the fence keeps the launcher's own settlement, and Reopen
-  settles its launch failures itself. The launchable-spec resolution that `ask` and `reopen`
+  launcher and Delivery failures. Launch failure publication and Claim retirement use the
+  same lifecycle lock. A refused Reopen keeps its source marker until the launch records
+  and, where needed, process verification establish that the launch cannot still hold the
+  conversation. The launchable-spec resolution that `ask` and `reopen`
   share lives here. It admits the selected surface through `provider::admit_surface` before probing (refusing
   unconditionally unsupported platform/surface pairs) and again with the probed version right
   after the provider version probe (refusing surface-specific version requirements before title,
@@ -300,10 +300,10 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   core is reached, without an account), and the Herdr adapter for the core's account on the
   connection that sends `terminal.run` (`refuse_before_core_launch`). It refuses only what it
   read; a read that fails other than by absence leaves the directory to the host. A refusal
-  (`DirectoryRefusal`) uses the early directory-refusal decision (`launch::refused_before_surface`).
+  (`DirectoryRefusal`) uses the early directory-refusal decision.
   The launcher's wait probes its surface through the adapter's `launch_surface` (by default
   its presence): a Herdr terminal its core reports finished before startup fails the launch
-  through the settlement the deadline uses (`finished_before_startup`). Both are early
+  through the settlement the deadline uses. Both are early
   decisions under the bar in `docs/agents/herdr.md`: facts about this launch's own records,
   read under the existing lifecycle lock before the deadline, or nothing is decided. It owns
   the

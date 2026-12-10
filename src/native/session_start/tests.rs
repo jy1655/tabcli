@@ -451,7 +451,7 @@ fn a_start_failure_without_a_receipt_records_only_the_failed_status() {
         Failure::Launch {
             deadline: Instant::now(),
             claim: &mut claim,
-            error: anyhow::anyhow!("injected receipt failure"),
+            failure: launch::StartFailure::preparation(anyhow::anyhow!("injected receipt failure")),
         },
     );
     drop(claim);
@@ -1438,7 +1438,9 @@ fn a_fenced_launch_failure_is_left_to_the_launchers_settlement() {
         Failure::Launch {
             deadline: Instant::now(),
             claim: &mut claim,
-            error: anyhow::anyhow!("startup is still holding the lifecycle lock"),
+            failure: launch::StartFailure::launcher(anyhow::anyhow!(
+                "startup is still holding the lifecycle lock"
+            )),
         },
     );
     drop(claim);
@@ -1454,6 +1456,64 @@ fn a_fenced_launch_failure_is_left_to_the_launchers_settlement() {
     );
     let result = query::request_result(&store, &request).unwrap();
     assert_eq!(result["request_state"], "pending", "{result}");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn an_open_error_without_a_readable_receipt_leaves_the_fresh_claim() {
+    for corrupt in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.receipt_directory = false;
+        let prepared = fixture.prepare().unwrap();
+        let before = std::rc::Rc::new(std::cell::OnceCell::new());
+        let observed = before.clone();
+        terminal::launch_failure_test_support::inject(move |directory| {
+            let store = Store::open_unchecked(directory);
+            observed
+                .set((
+                    launch::read(&store).unwrap().unwrap().claim_token,
+                    fs::read(store.private(launch::LOG).path()).ok(),
+                ))
+                .unwrap();
+            let receipt = store.record(CoreRecord::Launch);
+            if corrupt {
+                fs::write(receipt.path(), b"{broken").unwrap();
+            } else {
+                receipt.remove().unwrap();
+            }
+            anyhow::anyhow!("injected open failure")
+        });
+        let (error, _) = run(&prepared, &FreshSource);
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains(
+                "terminal launch failure handoff: nothing was recorded; the claim is retained"
+            ),
+            "{reason}"
+        );
+        assert!(reason.ends_with("injected open failure"), "{reason}");
+        assert_eq!(
+            reason.matches("nothing was recorded").count(),
+            1,
+            "{reason}"
+        );
+        let store = Store::open_unchecked(&prepared.created.directory);
+        if corrupt {
+            let read_error = launch::read(&store).unwrap_err();
+            assert!(reason.contains(&format!("{read_error:#}")), "{reason}");
+        }
+        let status = store.status().unwrap();
+        assert_eq!(
+            (status.state, status.error),
+            (SessionState::Launching, None)
+        );
+        let (token, log) = before.get().expect("the terminal-open hook ran");
+        assert_eq!(
+            turn::current_claim_token(&store).unwrap().as_ref(),
+            Some(token)
+        );
+        assert_eq!(&fs::read(store.private(launch::LOG).path()).ok(), log);
+    }
 }
 
 const RESOLUTION_HERDR_ENDPOINT: &str = if cfg!(windows) {

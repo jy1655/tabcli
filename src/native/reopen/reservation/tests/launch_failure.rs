@@ -305,6 +305,12 @@ fn reproduce(test_name: &str, fault: Fault) {
         );
     }
     assert_eq!(reader.status().unwrap().state, SessionState::Failed);
+    if matches!(fault, Fault::MissingReceipt | Fault::CorruptReceipt) {
+        assert_eq!(
+            turn::current_claim_token(&reader).unwrap(),
+            refusal.claim_token
+        );
+    }
     if !fault.releases_source() {
         assert_ne!(refusal.gate, ReopenGate::StartFailed.as_str());
         assert_ne!(refusal.gate, ReopenGate::ProviderUnsupported.as_str());

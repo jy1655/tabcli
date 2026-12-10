@@ -3,7 +3,7 @@
 //! startup. The bootstrap builders live beside it.
 #[cfg(unix)]
 use crate::native::session::launch::wrapper::{STDERR_ENV, STDOUT_ENV};
-use crate::native::session::launch::{self, WRAPPER_EXIT_CODE_MARKER};
+use crate::native::session::launch::{self, StartFailure, WRAPPER_EXIT_CODE_MARKER};
 use crate::native::session::primitives::STATE_DIR_ENV;
 use crate::native::session::turn::Claim;
 use crate::native::session::{CoreRecord, Store};
@@ -24,29 +24,16 @@ pub(in crate::native) fn start(
     initial_claim: &mut Claim,
     expected_claim_token: &str,
     deadline: Instant,
-) -> Result<terminal::TerminalSession> {
-    let launch_deadline = launch::begin(
-        &Store::open_unchecked(&created.directory),
+) -> Result<terminal::TerminalSession, StartFailure> {
+    let store = Store::open_unchecked(&created.directory);
+    let (launch_deadline, bridge_command) = prepare(
+        &store,
+        created,
+        terminal_kind,
         expected_claim_token,
         deadline,
-    )?;
-    launch::host::initialize_for_launch(
-        &Store::open_unchecked(&created.directory),
-        expected_claim_token,
-        terminal_kind,
-    )?;
-    let executable = std::env::current_exe().context("failed to locate the current executable")?;
-    let bridge_command = bridge_shell_command(
-        &created.manifest.workspace,
-        created
-            .directory
-            .parent()
-            .context("session directory has no state root")?,
-        &executable,
-        &created.id,
-    )?;
-    let bridge_command =
-        launch::install_script(&Store::open_unchecked(&created.directory), &bridge_command)?;
+    )
+    .map_err(StartFailure::preparation)?;
     initial_claim.fence_launch();
     // The launch host's verdict on the session directory, reproduced before any Surface
     // exists: a refusal is a failure to open the Surface and settles as one, for this launch
@@ -74,25 +61,48 @@ pub(in crate::native) fn start(
         Err(error) => {
             #[cfg(test)]
             open_failure_hook::run(&created.directory);
-            let store = Store::open_unchecked(&created.directory);
             let error =
                 launch::terminal_failure(&store, expected_claim_token, error, launch_deadline);
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to open {} surface for session {}",
-                    terminal_kind.display_name(),
-                    created.id
-                )
-            });
+            return Err(StartFailure::launcher(error.context(format!(
+                "failed to open {} surface for session {}",
+                terminal_kind.display_name(),
+                created.id
+            ))));
         }
     };
     launch::wait(
-        &Store::open_unchecked(&created.directory),
+        &store,
         &terminal_session,
         expected_claim_token,
         launch_deadline,
-    )?;
+    )
+    .map_err(StartFailure::launcher)?;
     Ok(terminal_session)
+}
+
+fn prepare(
+    store: &Store,
+    created: &CreatedSession,
+    terminal_kind: terminal::TerminalKind,
+    expected_claim_token: &str,
+    deadline: Instant,
+) -> Result<(Instant, String)> {
+    let launch_deadline = launch::begin(store, expected_claim_token, deadline)?;
+    launch::host::initialize_for_launch(store, expected_claim_token, terminal_kind)?;
+    let executable = std::env::current_exe().context("failed to locate the current executable")?;
+    let bridge_command = bridge_shell_command(
+        &created.manifest.workspace,
+        created
+            .directory
+            .parent()
+            .context("session directory has no state root")?,
+        &executable,
+        &created.id,
+    )?;
+    Ok((
+        launch_deadline,
+        launch::install_script(store, &bridge_command)?,
+    ))
 }
 
 pub(in crate::native) fn bridge_shell_command(

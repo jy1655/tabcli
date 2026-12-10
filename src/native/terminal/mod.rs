@@ -586,7 +586,7 @@ where
     F: FnOnce(&mut TerminalSession) -> Result<()>,
     U: FnOnce() -> Result<()>,
 {
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
     if let Some(error) = launch_failure_test_support::take_failure(directory) {
         return Err(error);
     }
@@ -632,7 +632,7 @@ where
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 pub(in crate::native) mod launch_failure_test_support;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 pub(in crate::native) mod scripted_herdr_core;

@@ -4935,7 +4935,7 @@ fn open_failure_fence_leaves_the_published_refusal_for_the_next_reopen() {
                 fail_reopen_launch(
                     &created,
                     &mut claim,
-                    anyhow::anyhow!(reason),
+                    session::launch::StartFailure::launcher(anyhow::anyhow!(reason)),
                     Instant::now(),
                 )
             },
@@ -4993,7 +4993,7 @@ fn open_failure_refusal_publication_waits_even_after_the_deadline() {
                 fail_reopen_launch(
                     &created,
                     &mut claim,
-                    anyhow::anyhow!("open failed"),
+                    session::launch::StartFailure::launcher(anyhow::anyhow!("open failed")),
                     Instant::now(),
                 )
             },

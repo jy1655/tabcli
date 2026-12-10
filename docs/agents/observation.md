@@ -49,15 +49,13 @@
   The returned error holds the host's reason with the directory. If the early facts are not
   established, the refusal writes nothing: the status and the launch log stay as they were (for
   example `Launching` with TAB's earlier `launch_pending` line, or a status already `Failed` or
-  `Closed`). On established facts the existing settlement (`fail_locked`, as in 0.4.49) writes
+  `Closed`). On established facts launch failure settlement writes
   the failed status with the fixed reason, then releases the Claim, then appends the same line
   to the launch log. An error writing the status or releasing the Claim ends it there and is
   returned with the refusal; when the Claim cannot be released, no refusal line is appended and
   the earlier lines from TAB stay. The log append is best effort: its failure is not reported
   and changes nothing else. What the status becomes after a refusal that wrote nothing is left
-  to the existing paths: reopen's fence (`fence_failed_start_locked`) can copy the full error
-  when it finds `Launching` with the matching Claim, and a repair that settles the launch and
-  releases its Claim first keeps its own failed status.
+  to Reopen or Repair under the [Herdr settlement rules](herdr.md).
 - `screen` observes the bound surface only. It reads the surface record under the Snapshot's
   shared lock and releases the lock; a kind's declared screen-read refusal then answers before
   any adapter, `tell`'s surface ownership check runs, one read goes through the shared

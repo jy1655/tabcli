@@ -426,9 +426,9 @@ impl session_start::InitialSource for ReopenAttempt {
             }
             session_start::Failure::Launch {
                 claim,
-                error,
+                failure,
                 deadline,
-            } => fail_reopen_launch(created, claim, error, deadline),
+            } => fail_reopen_launch(created, claim, failure, deadline),
             session_start::Failure::Delivery { error, deadline } => {
                 close_surface_after_reopen_verification_failure(
                     &created.directory,
@@ -444,35 +444,26 @@ impl session_start::InitialSource for ReopenAttempt {
 fn fail_reopen_launch(
     created: &CreatedSession,
     initial_claim: &mut session::turn::Claim,
-    error: anyhow::Error,
+    failure: session::launch::StartFailure,
     deadline: Instant,
 ) -> anyhow::Error {
-    initial_claim.fence_launch();
-    let mut detail = format!("{error:#}");
-    let (gate, fence_deadline) =
-        match record_failed_launch(&created.directory, initial_claim.token(), &error) {
-            Ok(gate) => (gate, Some(deadline)),
-            Err(record_error) => {
-                detail.push_str(&format!(
-                    "; the refusal record could not be written: {record_error:#}"
-                ));
-                (
-                    reopen_refusal_gate(&error).unwrap_or(ReopenGate::LaunchFailed),
-                    None,
-                )
-            }
+    let mut gate = ReopenGate::LaunchFailed;
+    let mut record_refusal = |token: &str, error: &anyhow::Error| {
+        let result = record_failed_launch(&created.directory, token, error);
+        gate = match &result {
+            Ok(recorded) => *recorded,
+            Err(_) => reopen_refusal_gate(error).unwrap_or(ReopenGate::LaunchFailed),
         };
-    if let Err(fence_error) = session::launch::fence_failed_start(
+        result.map(|_| ())
+    };
+    let detail = session::launch::settle_start_failure(
         &Store::open_unchecked(&created.directory),
-        initial_claim.token(),
-        &detail,
-        fence_deadline,
-    ) {
-        detail.push_str(&format!(
-            "; the failed launch could not be fenced: {fence_error:#}"
-        ));
-    }
-    reopen_refusal(gate, detail)
+        initial_claim,
+        failure,
+        deadline,
+        session::launch::StartPolicy::Reopen(&mut record_refusal),
+    );
+    reopen_refusal(gate, format!("{detail:#}"))
 }
 
 fn create_reopened_session(
