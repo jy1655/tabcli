@@ -550,10 +550,13 @@ unsafe fn group_members(group: i32, pids: &mut [i32]) -> i32 {
                 continue;
             }
             let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            // Argument 1 asks for zombies too. With 0, an exited but unreaped member fails
+            // with ESRCH while `kill(pid, 0)` still succeeds on it, which read as an
+            // unreadable live member (macOS 27.2.1, 2026-12-11).
             let read = libc::proc_pidinfo(
                 *pid,
                 libc::PROC_PIDTBSDINFO,
-                0,
+                1,
                 (&mut info as *mut libc::proc_bsdinfo).cast(),
                 std::mem::size_of_val(&info) as i32,
             );
