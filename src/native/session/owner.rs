@@ -83,6 +83,10 @@ pub(in crate::native) fn observe(reader: &Reader) -> OwnerRecord {
 
 /// One read of the Owner record, kept whole: its judgment and, for a missing record, the
 /// platform's report of the absence, which `recorded` reports.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 #[derive(Debug)]
 pub(in crate::native) struct Reading {
     pub(in crate::native) record: OwnerRecord,
@@ -91,6 +95,10 @@ pub(in crate::native) struct Reading {
 }
 
 /// Why a read found no recorded owner.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::native) enum Unrecorded {
     Absent,
@@ -114,6 +122,10 @@ pub(in crate::native) fn reading(reader: &Reader) -> Reading {
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 impl Reading {
     /// The recorded owner, or why the read found none with the error that reports it: a
     /// missing record is `failed to read {path}` with the platform's report of the absence, an
