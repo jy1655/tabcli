@@ -240,11 +240,11 @@ impl Refusal {
 }
 
 /// How a step of an admitted host failed; [`Recorder::with_diagnosis`] handles each form once.
-/// `Refused` goes to [`Recorder::refuse`], sampling the clock when the step returns. `Checked`
-/// goes only to [`Recorder::report_expiry`]: for a Receipt expiry, `current_incarnation` has
-/// already attempted the failure write under the lifecycle lock, so the expiry adds only its
-/// `binding_timeout` refusal line to the launch log and is never recorded again through
-/// [`Recorder::refuse`]; any other checked error passes through unchanged.
+/// `Refused` goes to [`Recorder::refuse`], sampling the clock when the step returns.
+/// `Checked` goes only to [`Recorder::report_expiry`]. For a Receipt expiry,
+/// `current_incarnation` has already attempted the failure write under the lifecycle lock.
+/// [`Recorder::report_expiry`] attempts to log the `binding_timeout` refusal and
+/// preserves any failure-write error. Other checked errors pass through unchanged.
 enum AdmittedFailure {
     Refused(Refusal),
     Checked(anyhow::Error),
