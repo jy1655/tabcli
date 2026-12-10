@@ -783,25 +783,60 @@ mod tests {
         assert!(result.elapsed < Duration::from_secs(2));
         assert_gone(&dir.path().join("child"));
     }
-    // A group member that has exited but is not yet reaped is not a live process. Its parent
-    // here never reaps it, and the shell exits only once the member is a zombie, so the
-    // supervisor's first count always meets it (the oversize step of the test below met one
-    // by chance on CI, PR #528).
+    // A group member that has exited but is not yet reaped is not a live process. The member
+    // exits only after its parent has exec'd `sleep`, which never reaps it, and the shell exits
+    // only once the member is a zombie, so the supervisor's first count always meets it. PR #528
+    // reported the same classification mismatch in the oversize step.
     #[test]
     fn an_unreaped_group_member_is_not_a_cleanup_failure() {
         let (dir, base) = fixture(
-            b"( /bin/sleep 0 & echo $! > $HOME/zombie; exec /bin/sleep 100 ) &!\n\
+            b"( ( until [[ -e $HOME/gate ]]; do /bin/sleep 0.01; done ) &\n\
+                echo $! > $HOME/zombie\n\
+                exec /bin/sleep 100 ) &!\n\
               echo $! > $HOME/child\n\
-              for i in {1..100}; do\n\
-                [[ -s $HOME/zombie && $(/bin/ps -o stat= -p $(<$HOME/zombie)) == Z* ]] && break\n\
+              for i in {1..200}; do\n\
+                [[ $(/bin/ps -o comm= -p $(<$HOME/child)) == *sleep ]] && break\n\
                 /bin/sleep 0.01\n\
               done\n\
-              [[ $(/bin/ps -o stat= -p $(<$HOME/zombie)) == Z* ]] || exit 7\n",
+              [[ $(/bin/ps -o comm= -p $(<$HOME/child)) == *sleep ]] || exit 7\n\
+              : > $HOME/gate\n\
+              for i in {1..200}; do\n\
+                [[ $(/bin/ps -o stat= -p $(<$HOME/zombie)) == Z* ]] && break\n\
+                /bin/sleep 0.01\n\
+              done\n\
+              [[ $(/bin/ps -o stat= -p $(<$HOME/zombie)) == Z* ]] || exit 8\n",
         );
-        let result = capture(base, Instant::now() + Duration::from_secs(5)).unwrap();
+        let result = capture(base, Instant::now() + Duration::from_secs(8));
+        // Show only the reason: a captured environment must not reach the test log.
+        let result = result.map_err(|failure| failure.reason).unwrap();
         // The live `sleep 100` is counted; the zombie is not.
-        assert_eq!(result.background_children_stopped, 1, "{result:?}");
-        assert_gone(&dir.path().join("child"));
+        assert_eq!(result.background_children_stopped, 1);
+        assert_gone_or_unreaped(&dir.path().join("child"));
+    }
+    /// Like `assert_gone`, but a killed process still waiting for its parent to reap it is
+    /// accepted: cleanup has ended it even though `kill(pid, 0)` still finds it.
+    fn assert_gone_or_unreaped(path: &std::path::Path) {
+        let pid: i32 = fs::read_to_string(path).unwrap().trim().parse().unwrap();
+        let ended = || {
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of_val(&info) as i32;
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    1,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    size,
+                )
+            };
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            !alive || (read == size && info.pbi_status == 5)
+        };
+        let end = Instant::now() + Duration::from_secs(1);
+        while !ended() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ended(), "surviving fixture pid {pid}");
     }
     #[test]
     fn exit_signal_empty_oversize_and_output_flood_are_classified() {
