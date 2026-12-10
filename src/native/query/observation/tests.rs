@@ -800,3 +800,110 @@ fn a_copied_ready_session_refuses_predicted_and_actual_delivery_on_a_native_kind
     );
     assert_eq!(entries(&fixture.directory), before);
 }
+
+// status, inspect and a pending wait render the Observation's one owner Judgment of a copy,
+// whatever its Owner record holds; doctor keeps its diagnosis of the record's binding.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn every_renderer_maps_one_owner_judgment_of_a_copy() {
+    use crate::native::terminal::foreign::CopyEvidence;
+    use crate::native::terminal::ownership::NativeSessionOwner;
+    let id = "session-fault";
+    let foreign_kind = if cfg!(windows) {
+        terminal::TerminalKind::Tmux
+    } else {
+        terminal::TerminalKind::WindowsConsole
+    };
+    let origin = if cfg!(windows) { "macOS" } else { "Windows" };
+    let pid_only = |binding: Option<&str>| NativeSessionOwner {
+        pid: 4242,
+        managed_session_id: binding.map(str::to_owned),
+        ..Default::default()
+    };
+    for (shape, doctor_reason) in [
+        ("copied owner", "owner_unverified"),
+        ("no owner record", "owner_unverified"),
+        ("unbound", "owner_unbound_legacy"),
+        ("another session", "owner_session_mismatch"),
+        ("unreadable", "owner_unreadable"),
+    ] {
+        let fixture = seed_close_fixture(JournaledEventState::Absent);
+        let directory = &fixture.directory;
+        fs::remove_file(directory.join("turn.completion.json")).unwrap();
+        let store = Store::open_unchecked(directory);
+        // The copied owner is the only evidence beside a handle of a kind this OS runs.
+        let kind = if shape == "copied owner" {
+            terminal::TerminalKind::Herdr
+        } else {
+            foreign_kind
+        };
+        store
+            .write_terminal(
+                &terminal::TerminalSession::new(kind, "bound".into()).with_binding(Some(id.into())),
+            )
+            .unwrap();
+        let kind_refusal = || {
+            json!(
+                CopyEvidence::Kind(foreign_kind)
+                    .observation_refusal()
+                    .to_string()
+            )
+        };
+        let error = match shape {
+            "copied owner" => {
+                store
+                    .write_owner(&session::test_support::copied_owner(id))
+                    .unwrap();
+                json!(format!(
+                    "This session was recorded on {origin}. Its processes and terminal cannot be verified on this system."
+                ))
+            }
+            "no owner record" => Value::Null,
+            "unbound" => {
+                store.write_owner(&pid_only(None)).unwrap();
+                kind_refusal()
+            }
+            "another session" => {
+                store.write_owner(&pid_only(Some("session-other"))).unwrap();
+                kind_refusal()
+            }
+            _ => {
+                fs::create_dir(store.record(CoreRecord::Owner).path()).unwrap();
+                let session::owner::OwnerRecord::Unreadable(error) =
+                    session::owner::observe(&store)
+                else {
+                    panic!("a directory is an unreadable Owner record");
+                };
+                json!(format!("{error:#}"))
+            }
+        };
+        let reader = Reader::open_unchecked(directory);
+        let root = directory.parent().unwrap();
+        let request = reader.snapshot().unwrap().receipts[0].request_id.clone();
+        let before = entries(directory);
+        let inspected = super::super::inspect_value(&reader, id).unwrap();
+        let waited = super::super::wait::one(root, id, &request, Duration::ZERO).unwrap();
+        let status = super::super::status::test_value_in(root)["sessions"][0].clone();
+        let (checks, _) = doctor_records(&reader);
+        assert_eq!(entries(directory), before, "{shape}");
+        let owner = json!({"process_alive": null, "identity_matches": null, "error": error});
+        assert_eq!(waited["request_state"], "pending", "{shape}");
+        for (renderer, value) in [
+            ("inspect", &inspected),
+            ("wait", &waited),
+            ("status", &status),
+        ] {
+            assert_eq!(value["owner"], owner, "{shape}: {renderer}");
+        }
+        assert!(inspected["owner_process_alive"].is_null(), "{shape}");
+        assert!(waited["owner_process_alive"].is_null(), "{shape}");
+        assert!(
+            status["attention"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("owner_unverified")),
+            "{shape}"
+        );
+        assert_eq!(reason(&checks, "owner"), doctor_reason, "{shape}");
+    }
+}

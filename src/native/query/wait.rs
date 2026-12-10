@@ -164,14 +164,13 @@ pub(super) fn pending_owner(
     reader: &Reader,
     observers: &judgment::Observers<'_>,
 ) -> judgment::OwnerJudgment {
-    let owner = crate::native::terminal::foreign::OwnerEvidence::read(reader);
-    if owner.copy.is_some() {
-        return judgment::OwnerJudgment::Absent;
-    }
-    judgment::owner(&owner, observers)
+    judgment::owner(
+        &crate::native::terminal::foreign::OwnerEvidence::read(reader),
+        observers,
+    )
 }
 
-/// Each pending native poll judges the Owner record afresh. Only a verified-gone owner ends the wait:
+/// Each pending poll judges the Owner record afresh. Only a verified-gone owner ends the wait:
 /// a changed control identity, an Unknown attestation and a foreign record keep it (B2).
 fn observe_with_owner_state(
     snapshot: &Snapshot,
@@ -640,13 +639,14 @@ mod tests {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_pending_copy_wait_uses_no_local_owner_observation() {
+        use crate::native::terminal::{TerminalKind, foreign::CopyEvidence};
+        let kind = if cfg!(windows) {
+            TerminalKind::Tmux
+        } else {
+            TerminalKind::WindowsConsole
+        };
         let (value, ended) = pending_with_owner_written(
             |directory| {
-                let kind = if cfg!(windows) {
-                    "tmux"
-                } else {
-                    "windows-console"
-                };
                 write_json_atomic(&directory.join("terminal.json"), &json!({"terminal":kind,"session_id":"surface","managed_session_id":"session-fault"})).unwrap();
                 write_json_atomic(&directory.join("native-session.json"), &json!({"pid":42}))
                     .unwrap();
@@ -657,6 +657,11 @@ mod tests {
         );
         assert!(!ended);
         assert!(value["owner_process_alive"].is_null());
+        assert_eq!(
+            value["owner"],
+            json!({"process_alive": null, "identity_matches": null,
+                "error": CopyEvidence::Kind(kind).observation_refusal().to_string()})
+        );
     }
 
     #[test]

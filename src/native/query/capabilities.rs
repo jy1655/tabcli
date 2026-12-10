@@ -534,15 +534,19 @@ mod tests {
         if shape.starts_with("copy-") {
             let observers =
                 crate::native::query::observation::judgment::Observers { attest: &attest };
-            let local = evidence.repair_owner_with(&observers);
-            assert!(local.is_none());
+            assert!(evidence.repair_owner_with(&observers).is_none());
+            let observed = evidence.judge_owner_with(&observers);
             assert_eq!(
-                super::super::status::owner_flag(local.unwrap_or(&OwnerJudgment::Absent)),
+                super::super::status::owner_flag(observed),
                 Some(super::super::status::AttentionFlag::OwnerUnverified)
             );
             let poll = super::super::wait::pending_owner(&reader, &observers);
             assert!(!poll.gone());
             assert_eq!(poll.observation().process_alive, None);
+            assert_eq!(
+                serde_json::to_value(poll.observation()).unwrap(),
+                serde_json::to_value(observed.observation()).unwrap()
+            );
         }
         // The macOS delivery wait has already passed delivery admission. Exercise it
         // on native rows. Copies exercise the public pending-poll classifier above.
