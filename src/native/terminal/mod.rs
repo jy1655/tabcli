@@ -957,8 +957,10 @@ pub(in crate::native) use windows::observe_process_identity as observe_windows_p
 #[cfg(any(windows, test))]
 #[path = "windows/incarnation.rs"]
 mod windows_incarnation;
+#[cfg(any(windows, all(test, any(target_os = "macos", target_os = "linux"))))]
+pub(in crate::native) use windows_incarnation::WindowsIdentityMatch;
 #[cfg(any(windows, test))]
-pub(in crate::native) use windows_incarnation::{WindowsIdentityMatch, WindowsIncarnation};
+pub(in crate::native) use windows_incarnation::WindowsIncarnation;
 
 #[cfg(windows)]
 pub(super) use windows::query_process_identity as windows_process_identity;

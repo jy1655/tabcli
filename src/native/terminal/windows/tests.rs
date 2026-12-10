@@ -183,6 +183,14 @@ fn a_close_ends_the_tab_host_last_and_without_a_failure_code() {
     assert_eq!(other.wait().unwrap().code(), Some(1));
 }
 
+fn change_ascii_path_case(path: &mut str) {
+    if path.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        path.make_ascii_uppercase();
+    } else {
+        path.make_ascii_lowercase();
+    }
+}
+
 #[test]
 fn the_tab_host_is_the_console_process_that_recorded_itself() {
     let (mut host, host_process) = console_process();
@@ -195,7 +203,7 @@ fn the_tab_host_is_the_console_process_that_recorded_itself() {
         Some(host.id())
     );
     let mut different_case = recorded.clone();
-    different_case.1.executable_path.make_ascii_uppercase();
+    change_ascii_path_case(&mut different_case.1.executable_path);
     assert_ne!(different_case, recorded);
     assert_eq!(
         super::tab_host_among(&in_tab, Some(&different_case)),
@@ -1021,7 +1029,7 @@ fn a_stalled_tab_host_that_exits_after_a_refused_termination_is_no_failure() {
     let (mut host, _pin) = console_process();
     let mut recorded = (host.id(), query_process_identity(host.id()).unwrap());
     let original = recorded.clone();
-    recorded.1.executable_path.make_ascii_uppercase();
+    change_ascii_path_case(&mut recorded.1.executable_path);
     assert_ne!(recorded, original);
     let ending = host.handle(PROCESS_TERMINATE | SYNCHRONIZE);
     let _refused = TerminationsRefused::new();

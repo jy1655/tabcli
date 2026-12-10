@@ -956,7 +956,6 @@ fn read_request(directory: &Path) -> Result<Option<HostRequest>> {
     .filter(|request| request.schema == 1 && !request.attempt.is_empty()))
 }
 
-// An offer of another attempt is a leftover and is not this launch's.
 fn verify_offered_root(pid: u32, recorded: &WindowsProcessIdentity) -> Result<()> {
     let live = super::query_process_identity(pid)
         .context("the offered managed console root could not be inspected")?;
@@ -964,6 +963,7 @@ fn verify_offered_root(pid: u32, recorded: &WindowsProcessIdentity) -> Result<()
         .map_err(|reason| anyhow::anyhow!("the offered managed console root is gone: {reason}"))
 }
 
+// An offer of another attempt is a leftover and is not this launch's.
 fn read_offer(directory: &Path, attempt: &str) -> Result<Option<HostOffer>> {
     Ok(
         read_record::<HostOffer>(Reader::open_unchecked(directory).private(OFFER_FILE).path())?

@@ -1988,6 +1988,10 @@ fn incomplete_windows_owner_keeps_herdr_refusal_detail_without_recording_death()
         diagnosis.starts_with("pre-close session repair failed: process 4242 cannot be judged: the recorded Windows process identity is incomplete"),
         "{diagnosis}"
     );
+    assert!(
+        !diagnosis.contains(&session::close::gone_owner_reason(owner.pid)),
+        "{diagnosis}"
+    );
 }
 
 // The stored diagnosis survives a close interrupted after its handle
