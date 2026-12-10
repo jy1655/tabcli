@@ -979,7 +979,7 @@ struct CloseRecords {
     closed: Result<Option<SessionStatus>>,
     marker: Result<Option<MarkerFacts>>,
     /// Handed to the closer whole after the handle is claimed: the close decision judges this
-    /// read and reads the Owner record no more.
+    /// read instead of reading the record again; its fresh ownership proofs still read it.
     owner: super::owner::Reading,
     active: HandleSlot,
     closing: HandleSlot,
