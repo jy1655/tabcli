@@ -2408,6 +2408,22 @@ fn claim_dispatch_refuses_replaced_claim_and_keeps_not_ended_policy() {
         .unwrap(),
         None::<()>
     );
+    let status = store.record(CoreRecord::Status);
+    status.remove().unwrap();
+    status.write_private(b"{").unwrap();
+    let error = super::dispatch_with_claim(
+        directory.path(),
+        Some("successor"),
+        None,
+        || true,
+        || -> anyhow::Result<()> { panic!("unreadable status reached writer") },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "could not verify claim currency before input"
+    );
+    assert!(error.chain().nth(1).is_some());
 }
 
 // Windows's own choice is the managed console, or an explicit kind it runs; inside a Herdr

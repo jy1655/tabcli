@@ -1086,10 +1086,13 @@ fn dispatch_with_claim<T>(
     };
     let store = Store::open_unchecked(directory);
     use crate::native::session::turn::ClaimCurrency;
-    Ok(ClaimCurrency::input(expected, expires)
-        .run(&store, || within_budget().then(write).transpose())?
-        .ok()
-        .flatten())
+    let verdict = ClaimCurrency::input(expected, expires)
+        .run(&store, || Ok(within_budget().then(write).transpose()))
+        .context("could not verify claim currency before input")?;
+    match verdict {
+        Ok(result) => result,
+        Err(_) => Ok(None),
+    }
 }
 
 fn guarded_text_write_with(
