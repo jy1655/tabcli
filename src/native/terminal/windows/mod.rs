@@ -1226,6 +1226,12 @@ struct ConsoleProcess {
 }
 
 fn attached_console_processes() -> Result<Vec<ConsoleProcess>> {
+    attached_console_processes_from(console_process_list)
+}
+
+// The PIDs of the processes attached to the console this process is attached to, itself
+// included.
+fn console_process_list() -> Result<Vec<u32>> {
     let mut processes = vec![0u32; 64];
     loop {
         let count =
@@ -1236,36 +1242,44 @@ fn attached_console_processes() -> Result<Vec<ConsoleProcess>> {
         }
         if count as usize <= processes.len() {
             processes.truncate(count as usize);
-            let current_pid = std::process::id();
-            return processes
-                .into_iter()
-                .filter(|pid| *pid != current_pid)
-                .filter_map(|pid| {
-                    let handle = unsafe {
-                        // allow-end-by-pid: no identity check after GetConsoleProcessList; tracked in #508.
-                        OpenProcess(
-                            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-                            0,
-                            pid,
-                        )
-                    };
-                    if handle.is_null() {
-                        if agent_bridge::process_is_alive(pid) {
-                            return Some(Err(std::io::Error::last_os_error()).with_context(|| {
-                                format!("failed to retain managed console process {pid}")
-                            }));
-                        }
-                        return None;
-                    }
-                    Some(Ok(ConsoleProcess {
-                        pid,
-                        handle: unsafe { OwnedHandle::from_raw_handle(handle) },
-                    }))
-                })
-                .collect();
+            return Ok(processes);
         }
         processes.resize(count as usize, 0);
     }
+}
+
+// The console's processes, each held by a handle opened by the PID that `list` gives. A test
+// gives the PIDs (`tests::a_listed_pid_that_names_a_process_outside_the_console_...`).
+fn attached_console_processes_from(
+    mut list: impl FnMut() -> Result<Vec<u32>>,
+) -> Result<Vec<ConsoleProcess>> {
+    let current_pid = std::process::id();
+    list()?
+        .into_iter()
+        .filter(|pid| *pid != current_pid)
+        .filter_map(|pid| {
+            let handle = unsafe {
+                // allow-end-by-pid: no identity check after GetConsoleProcessList; tracked in #508.
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                if agent_bridge::process_is_alive(pid) {
+                    return Some(Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("failed to retain managed console process {pid}")
+                    }));
+                }
+                return None;
+            }
+            Some(Ok(ConsoleProcess {
+                pid,
+                handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            }))
+        })
+        .collect()
 }
 
 // The host of a Windows Terminal tab creates the console root in the tab's console and
