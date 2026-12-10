@@ -962,7 +962,7 @@ fn input_claim_pi_withholds_surface_handoff_after_replacement() {
             let directory = tempfile::tempdir().unwrap();
             let pending = super::test_support::claim_pending_turn(directory.path());
             let store = Store::open_unchecked(directory.path());
-            update_status(directory.path(), SessionState::Working, None, None).unwrap();
+            super::test_support::stored_state(directory.path(), &SessionState::Working);
             let surface = serde_json::from_value(serde_json::json!({
                 "terminal": kind, "session_id": surface_id,
             }))
