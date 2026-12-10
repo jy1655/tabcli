@@ -21,8 +21,9 @@ class TestProcessHandlesTest(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.git("init", "-q")
 
-    def git(self, *arguments):
-        subprocess.run(["git", *arguments], cwd=self.root, check=True, capture_output=True)
+    def git(self, *arguments, input=None):
+        return subprocess.run(["git", *arguments], cwd=self.root, env=subject.git_environment(),
+                              check=True, capture_output=True, input=input).stdout
 
     def track(self, name, text):
         path = self.root / name
@@ -158,6 +159,60 @@ class TestProcessHandlesTest(unittest.TestCase):
             "src/lib.rs:2: exemption marker exempts nothing",
             "src/lib.rs:3: ends a process by PID or name (`taskkill`)" + subject.REMEDY,
         ])
+
+    def test_marker_text_before_a_finding_does_not_exempt_it(self):
+        self.track("src/lib.rs", """
+            fn end(pid: u32) {
+                let note = "// allow-end-by-pid: in a string"; OpenProcess(PROCESS_TERMINATE, 0, pid);
+            }
+        """)
+        self.assertEqual(self.errors(), [
+            "src/lib.rs:2: exemption marker exempts nothing",
+            "src/lib.rs:2: " + OPEN,
+        ])
+
+    def test_a_comment_that_only_contains_a_marker_does_not_exempt_the_next_line(self):
+        self.track("src/lib.rs", """
+            fn end(pid: u32) {
+                // example: // allow-end-by-pid: a stated reason
+                OpenProcess(PROCESS_TERMINATE, 0, pid);
+            }
+        """)
+        self.assertEqual(self.errors(), [
+            "src/lib.rs:2: exemption marker exempts nothing",
+            "src/lib.rs:3: " + OPEN,
+        ])
+
+    def test_a_command_named_in_a_marker_does_not_use_it(self):
+        self.track("src/lib.rs", """
+            // allow-end-by-pid: nothing here calls taskkill
+            fn f() {}
+        """)
+        self.assertEqual(self.errors(), ["src/lib.rs:1: exemption marker exempts nothing"])
+
+    def test_a_symbolic_link_in_the_index_is_refused_as_a_regular_file(self):
+        self.track("src/lib.rs", "fn f() {}\n")
+        # What a checkout with `core.symlinks=false` makes of a link: a regular file that holds
+        # the target's name, and an index entry of mode 120000.
+        target = self.git("hash-object", "-w", "--stdin", input=b"lib.rs").decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", f"120000,{target},src/link.rs")
+        (self.root / "src/link.rs").write_bytes(b"lib.rs")
+        self.assertEqual(self.errors(), ["src/link.rs: is a symbolic link in the Git index"])
+
+    def test_variables_that_select_another_index_are_ignored(self):
+        self.track("src/lib.rs", "fn f() { Command::new(\"taskkill\"); }\n")
+        scratch = self.root.parent / (self.root.name + "-scratch-index")
+        scratch.write_bytes(b"not an index")
+        self.addCleanup(scratch.unlink)
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(scratch)}):
+            self.track("src/other.rs", "fn g() {}\n")
+            self.assertEqual([error.split(": ", 1)[0] for error in self.errors()],
+                             ["src/lib.rs:1"])
+            result = subprocess.run([sys.executable, str(Path(subject.__file__).resolve()),
+                                     "--root", str(self.root)], capture_output=True, text=True)
+        self.assertIn("src/lib.rs:1: ", result.stderr)
+        self.assertIn("Test process handles: FAIL (1 findings)", result.stderr)
+        self.assertEqual(scratch.read_bytes(), b"not an index")
 
     def test_a_symbolic_link_is_refused(self):
         self.track("src/lib.rs", "fn f() {}\n")

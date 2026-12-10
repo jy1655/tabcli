@@ -9,8 +9,10 @@ mod support;
 
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
     fs,
     os::windows::{
+        ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
@@ -19,22 +21,27 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+    Foundation::{
+        FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, TRUE,
+        WAIT_OBJECT_0,
+    },
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+            TH32CS_SNAPPROCESS,
         },
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, SetInformationJobObject,
+            CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
         },
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-            OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess,
-            WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessTimes,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
 };
@@ -238,24 +245,7 @@ struct Console {
 
 fn console() -> Console {
     let job = kill_on_close_job();
-    // Suspended until it is in the job, so that everything it starts is in the job too.
-    let shell = Process::of(
-        Command::new(std::env::var_os("ComSpec").unwrap())
-            .args(["/d", "/c", PING])
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    assert_ne!(
-        unsafe { AssignProcessToJobObject(job.as_raw_handle(), shell.raw()) },
-        0,
-        "{}",
-        std::io::Error::last_os_error()
-    );
-    resume(shell.pid);
+    let shell = shell_in_job(&job);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let ping = processes()
@@ -298,28 +288,89 @@ fn kill_on_close_job() -> OwnedHandle {
     job
 }
 
-/// Starts the suspended process `pid`. This test holds it by the handle from its creation and it
-/// has not run, so its one thread is still there and every thread listed with its PID is its own.
-fn resume(pid: u32) {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    assert_ne!(snapshot, INVALID_HANDLE_VALUE);
-    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-    let mut entry = THREADENTRY32 {
-        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
+/// Starts `cmd.exe /d /c PING` as `std::process::Command` would with `CREATE_NO_WINDOW` and null
+/// standard handles (a console of its own without a window, the null device inherited as each
+/// standard handle), but created in `job` (`PROC_THREAD_ATTRIBUTE_JOB_LIST`, as
+/// `src/native/terminal/windows/mod.rs` creates a console root): it is in the job from its
+/// creation, and so is every process it starts. The test holds it by its creation handle.
+fn shell_in_job(job: &OwnedHandle) -> Process {
+    let shell = std::env::var_os("ComSpec").unwrap();
+    let application = shell.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let mut command_line = OsString::from("\"");
+    command_line.push(&shell);
+    command_line.push(format!("\" /d /c \"{PING}\""));
+    let mut command_line = command_line
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<u16>>();
+    let null = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("NUL")
+        .unwrap();
+    assert_ne!(
+        unsafe {
+            SetHandleInformation(
+                null.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let mut size = 0;
+    // The first call only reports the size.
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+    let list: LPPROC_THREAD_ATTRIBUTE_LIST = buffer.as_mut_ptr().cast();
+    assert_ne!(
+        unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let jobs = [job.as_raw_handle()];
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = null.as_raw_handle();
+    startup.StartupInfo.hStdOutput = null.as_raw_handle();
+    startup.StartupInfo.hStdError = null.as_raw_handle();
+    startup.lpAttributeList = list;
+    let mut process = PROCESS_INFORMATION::default();
+    let created = unsafe {
+        UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+            jobs.as_ptr().cast(),
+            std::mem::size_of_val(&jobs),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        ) != 0
+            && CreateProcessW(
+                application.as_ptr(),
+                command_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                TRUE,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup.StartupInfo,
+                &mut process,
+            ) != 0
     };
-    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == pid {
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            assert!(!thread.is_null(), "{}", std::io::Error::last_os_error());
-            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-            assert_eq!(unsafe { ResumeThread(thread.as_raw_handle()) }, 1);
-            return;
-        }
-        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+    let error = std::io::Error::last_os_error();
+    unsafe { DeleteProcThreadAttributeList(list) };
+    assert!(created, "{error}");
+    drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
+    Process {
+        pid: process.dwProcessId,
+        handle: unsafe { OwnedHandle::from_raw_handle(process.hProcess) },
     }
-    panic!("the suspended process {pid} has no thread");
 }
 
 /// Every process Windows lists now: its PID, the PID it names as its parent, and its image name.

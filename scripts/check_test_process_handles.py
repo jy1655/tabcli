@@ -9,26 +9,32 @@ only a process it holds by a handle from where it created the process: the handl
 The check reads every tracked `.rs` file (`git ls-files`) as plain text, test and production
 code alike, and reports the file and line where each of these starts:
 
-- an `OpenProcess(` call whose argument text, up to the matching parenthesis and across lines,
-  names `PROCESS_TERMINATE` or `PROCESS_ALL_ACCESS`;
+- a call spelled `OpenProcess(` whose argument text, up to the matching parenthesis and across
+  lines, names `PROCESS_TERMINATE` or `PROCESS_ALL_ACCESS`;
 - `taskkill` or `stop-process` anywhere in a file, in any case, comments included: both end
   processes by PID or by image name.
 
-A finding is exempted by a comment `// allow-end-by-pid: <reason>` at the end of the line where
-it starts, or alone on the line directly above it. A marker without a reason fails the check,
-and so does a marker that exempts nothing. The reason must be true: it names the identity check
-the line relies on or, where there is none yet, the issue that tracks one.
+A finding is exempted by the comment `// allow-end-by-pid: <reason>`: alone on the line directly
+above it (only indentation before it), or ending the line where the finding starts, after the
+finding. A command named inside that comment is not reported. A marker without a reason fails
+the check, and so does a marker that exempts nothing. The reason must be true: it names the
+identity check the line relies on or, where there is none yet, the issue that tracks one.
 
 The check also fails when the root is not the top of a Git work tree, Git fails, no `.rs` file
-is tracked, or a tracked `.rs` path is a symbolic link or lies under one, is not a regular file,
-cannot be read or is not UTF-8.
+is tracked, or a tracked `.rs` path is a symbolic link in the Git index or in the work tree, lies
+under one, is not a regular file, cannot be read or is not UTF-8. Git runs without the variables
+that select another repository or index, so a run from a Git hook reads this work tree's own.
 
 It does not see:
 
 - an access mask held in a variable or a constant, passed through another function such as
   `open_observed_process(pid, PROCESS_TERMINATE)`, or written as a number;
-- `OpenProcess` under another name (an alias, a function value, `NtOpenProcess`), or the end of
-  its argument text when a parenthesis inside a string or a comment unbalances it;
+- `OpenProcess` under another spelling or name (`OpenProcess::<>(`, an alias, a function value,
+  `NtOpenProcess`), or the end of its argument text when a parenthesis inside a string or a
+  comment unbalances it;
+- marker text inside a string, which counts as a marker comment to the end of its line: after a
+  finding it exempts the finding, and a command after it is taken as the comment's own text
+  (the marker then exempts nothing, which fails the check);
 - other ways to end a process by PID or name: .NET `Process.GetProcessById(..).Kill()`, the
   PowerShell aliases `kill` and `spps`, `wmic`, a CIM `Terminate` call, or a command name
   assembled at run time;
@@ -51,7 +57,12 @@ OPEN_PROCESS = re.compile(r"\bOpenProcess\s*\(")
 TERMINATE_ACCESS = re.compile(r"\bPROCESS_(?:TERMINATE|ALL_ACCESS)\b")
 COMMAND = re.compile(r"taskkill|stop-process", re.IGNORECASE)
 PARENTHESIS = re.compile(r"[()]")
-MARKER = re.compile(r"//[ \t]*allow-end-by-pid:(.*)$")
+MARKER = re.compile(r"//[ \t]*allow-end-by-pid:")
+# The variables with which Git would read another repository, index or object store.
+REPOSITORY_VARIABLES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+                        "GIT_PREFIX"}
+SYMBOLIC_LINK_MODE = "120000"
 OPEN_PROCESS_FINDING = ("opens a process by PID with the right to end it "
                         "(`OpenProcess` with `PROCESS_TERMINATE` or `PROCESS_ALL_ACCESS`)")
 COMMAND_FINDING = "ends a process by PID or name (`{}`)"
@@ -63,16 +74,24 @@ class CheckError(Exception):
     pass
 
 
+def git_environment():
+    """This process's environment without the variables that select another repository."""
+    return {name: value for name, value in os.environ.items()
+            if name.upper() not in REPOSITORY_VARIABLES}
+
+
+def git(root, *arguments):
+    return subprocess.run(["git", *arguments], cwd=root, env=git_environment(), check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+
 def tracked_rust_files(root):
-    """The tracked `.rs` paths of the work tree whose top is `root`."""
+    """Each tracked `.rs` path of the work tree whose top is `root`, with its index mode."""
     if not root.is_dir():
         raise CheckError(f"{root} is not a directory")
     try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, check=True,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        listing = subprocess.run(["git", "ls-files", "-z", "--", "*.rs"], cwd=root, check=True,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        top, listing = top.stdout.decode("utf-8").strip(), listing.stdout.decode("utf-8")
+        top = git(root, "rev-parse", "--show-toplevel").decode("utf-8").removesuffix("\n")
+        listing = git(root, "ls-files", "--stage", "-z", "--", "*.rs").decode("utf-8")
         same = os.path.samefile(top, root)
     except subprocess.CalledProcessError as error:
         detail = error.stderr.decode("utf-8", "replace").strip()
@@ -81,14 +100,19 @@ def tracked_rust_files(root):
         raise CheckError(f"cannot list the tracked files of {root}: {error}") from error
     if not same:
         raise CheckError(f"{root} is not the top of a Git work tree")
-    names = [name for name in listing.split("\0") if name]
-    if not names:
+    modes = {}
+    for entry in filter(None, listing.split("\0")):
+        stage, name = entry.split("\t", 1)
+        modes.setdefault(name, set()).add(stage.split(" ", 1)[0])
+    if not modes:
         raise CheckError(f"no tracked .rs file in {root}")
-    return names
+    return sorted(modes.items())
 
 
-def read(root, name):
+def read(root, name, modes):
     """The text of a tracked file, or the reason it cannot be read as one."""
+    if SYMBOLIC_LINK_MODE in modes:
+        return None, "is a symbolic link in the Git index"
     path = root / name
     real_root = os.path.normcase(os.path.realpath(root))
     if os.path.normcase(os.path.realpath(path)) != os.path.normcase(
@@ -109,7 +133,7 @@ def read(root, name):
 
 
 def findings(text):
-    """(offset, message) of each rejected form in the text."""
+    """(offset, message, whether a marker comment's own text is searched) of each rejected form."""
     closing, open_at = {}, []
     for parenthesis in PARENTHESIS.finditer(text):
         if parenthesis.group() == "(":
@@ -122,31 +146,43 @@ def findings(text):
         end = closing.get(start, len(text))
         index = bisect.bisect_left(access, start)
         if index < len(access) and access[index] < end:
-            yield call.start(), OPEN_PROCESS_FINDING
+            yield call.start(), OPEN_PROCESS_FINDING, True
     for command in COMMAND.finditer(text):
-        yield command.start(), COMMAND_FINDING.format(command.group())
+        yield command.start(), COMMAND_FINDING.format(command.group()), False
+
+
+def markers(lines):
+    """Line number to (column, reason, alone) of the marker comment that ends that line."""
+    found = {}
+    for number, line in enumerate(lines, 1):
+        last = None
+        for last in MARKER.finditer(line):
+            pass
+        if last is not None:
+            found[number] = (last.start(), line[last.end():].strip(),
+                             not line[:last.start()].strip())
+    return found
 
 
 def check_text(name, text):
     """Error lines for one file's text."""
     lines = text.split("\n")
-    newlines = [match.start() for match in re.finditer("\n", text)]
-    markers, own_line = {}, {}
-    for number, line in enumerate(lines, 1):
-        marker = MARKER.search(line)
-        if marker:
-            markers[number] = marker.group(1).strip()
-            own_line[number] = line.strip().startswith("//")
+    starts = [0] + [match.end() for match in re.finditer("\n", text)]
+    marked = markers(lines)
     errors, used = [], set()
-    for offset, message in findings(text):
-        line = bisect.bisect_left(newlines, offset) + 1
-        if markers.get(line):
+    for offset, message, in_markers in findings(text):
+        line = bisect.bisect_right(starts, offset)
+        column = offset - starts[line - 1]
+        here, above = marked.get(line), marked.get(line - 1)
+        if here and column >= here[0] and not in_markers:
+            continue  # A command named in the marker comment's own text.
+        if here and here[1] and column < here[0]:
             used.add(line)
-        elif markers.get(line - 1) and own_line[line - 1]:
+        elif above and above[1] and above[2]:
             used.add(line - 1)
         else:
             errors.append((line, message + REMEDY))
-    for line, reason in markers.items():
+    for line, (_, reason, _) in marked.items():
         if not reason:
             errors.append((line, "exemption marker without a reason"))
         elif line not in used:
@@ -156,15 +192,15 @@ def check_text(name, text):
 
 def check(root):
     errors = []
-    names = tracked_rust_files(root)
-    for name in names:
-        text, problem = read(root, name)
+    tracked = tracked_rust_files(root)
+    for name, modes in tracked:
+        text, problem = read(root, name, modes)
         if problem:
             errors.append((name, 0, problem))
         else:
             errors.extend(check_text(name, text))
-    return len(names), [f"{name}:{line}: {message}" if line else f"{name}: {message}"
-                        for name, line, message in sorted(errors)]
+    return len(tracked), [f"{name}:{line}: {message}" if line else f"{name}: {message}"
+                          for name, line, message in sorted(errors)]
 
 
 def main():
