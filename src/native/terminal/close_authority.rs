@@ -2380,16 +2380,14 @@ mod projected_authority_tests {
             |_| live(),
             |surface, reading| {
                 let mut reading = Some(reading);
+                // The decision's observation of the owner's process is where the record changes.
+                let replace = || store.write_owner(&foreign).unwrap();
                 let observation = TestObservation::on_records(&directory, ID, surface, deadline)
                     .with_read_owner(move || {
                         reading
                             .take()
                             .expect("the decision consults its Owner once")
                             .into()
-                    })
-                    .with_owner_record(|_| {
-                        store.write_owner(&foreign).unwrap();
-                        live()
                     })
                     .with_presence(|| Ok(false));
                 #[cfg(windows)]
@@ -2405,7 +2403,10 @@ mod projected_authority_tests {
                         }
                     }
                     let observation = observation
-                        .with_console_owner(|_| ProcessObservation::Live(Attested::Incarnation))
+                        .with_console_owner(|_| {
+                            replace();
+                            ProcessObservation::Live(Attested::Incarnation)
+                        })
                         .with_proof(|| {
                             terminal::ownership::verified_windows_native_owner(&directory, ID)
                                 .map(|_| ())
@@ -2444,6 +2445,10 @@ mod projected_authority_tests {
                             .map(|_| ())
                     };
                     let observation = observation
+                        .with_owner_record(|_| {
+                            replace();
+                            live()
+                        })
                         .with_evidence(terminal::close_evidence(kind))
                         .with_proof(verify)
                         .with_attest(verify);
