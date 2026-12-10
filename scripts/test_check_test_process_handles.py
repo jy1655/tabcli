@@ -94,9 +94,38 @@ class TestProcessHandlesTest(unittest.TestCase):
             fn shell() { Command::new("taskkill.exe").args(["/F", "/PID", "1"]); }
         """)
         self.assertEqual([error.split(": ", 1) for error in self.errors()], [
-            ["src/lib.rs:1", "ends a process by PID or name (`TASKKILL`)" + subject.REMEDY],
-            ["src/lib.rs:2", "ends a process by PID or name (`Stop-Process`)" + subject.REMEDY],
-            ["src/lib.rs:3", "ends a process by PID or name (`taskkill`)" + subject.REMEDY],
+            ["src/lib.rs:1", subject.COMMAND_FINDING.format("TASKKILL")],
+            ["src/lib.rs:2", subject.COMMAND_FINDING.format("Stop-Process")],
+            ["src/lib.rs:3", subject.COMMAND_FINDING.format("taskkill")],
+        ])
+
+    def test_no_marker_exempts_a_command(self):
+        self.track("src/lib.rs", """
+            fn shell() {
+                Command::new("taskkill"); // allow-end-by-pid: a stated reason
+                // allow-end-by-pid: a stated reason
+                Command::new("Stop-Process");
+            }
+        """)
+        self.assertEqual(self.errors(), [
+            "src/lib.rs:2: " + subject.COMMAND_FINDING.format("taskkill"),
+            "src/lib.rs:2: exemption marker exempts nothing",
+            "src/lib.rs:3: exemption marker exempts nothing",
+            "src/lib.rs:4: " + subject.COMMAND_FINDING.format("Stop-Process"),
+        ])
+
+    def test_a_command_inside_a_marker_is_reported(self):
+        self.track("src/lib.rs", """
+            // allow-end-by-pid: original taskkill exception: // allow-end-by-pid: see #508
+            fn f() {}
+            // allow-end-by-pid: nothing here calls taskkill
+            fn g() {}
+        """)
+        self.assertEqual(self.errors(), [
+            "src/lib.rs:1: " + subject.COMMAND_FINDING.format("taskkill"),
+            "src/lib.rs:1: exemption marker exempts nothing",
+            "src/lib.rs:3: " + subject.COMMAND_FINDING.format("taskkill"),
+            "src/lib.rs:3: exemption marker exempts nothing",
         ])
 
     def test_a_marker_at_the_end_of_the_line_exempts_it(self):
@@ -150,25 +179,30 @@ class TestProcessHandlesTest(unittest.TestCase):
 
     def test_a_marker_on_a_code_line_does_not_exempt_the_next_line(self):
         self.track("src/lib.rs", """
-            fn shell() -> bool {
+            fn end(pid: u32) -> bool {
                 "unrelated" // allow-end-by-pid: this line holds no finding
-                    .contains("taskkill")
+                    .contains(OpenProcess(PROCESS_TERMINATE, 0, pid))
             }
         """)
         self.assertEqual(self.errors(), [
             "src/lib.rs:2: exemption marker exempts nothing",
-            "src/lib.rs:3: ends a process by PID or name (`taskkill`)" + subject.REMEDY,
+            "src/lib.rs:3: " + OPEN,
         ])
 
     def test_marker_text_before_a_finding_does_not_exempt_it(self):
+        # The marker starts at the first marker prefix on the line, so a trailing one after it
+        # is part of its reason.
         self.track("src/lib.rs", """
             fn end(pid: u32) {
                 let note = "// allow-end-by-pid: in a string"; OpenProcess(PROCESS_TERMINATE, 0, pid);
+                let s = "// allow-end-by-pid: s"; OpenProcess(PROCESS_TERMINATE, 0, pid); // allow-end-by-pid: r
             }
         """)
         self.assertEqual(self.errors(), [
             "src/lib.rs:2: exemption marker exempts nothing",
             "src/lib.rs:2: " + OPEN,
+            "src/lib.rs:3: exemption marker exempts nothing",
+            "src/lib.rs:3: " + OPEN,
         ])
 
     def test_a_comment_that_only_contains_a_marker_does_not_exempt_the_next_line(self):
@@ -182,13 +216,6 @@ class TestProcessHandlesTest(unittest.TestCase):
             "src/lib.rs:2: exemption marker exempts nothing",
             "src/lib.rs:3: " + OPEN,
         ])
-
-    def test_a_command_named_in_a_marker_does_not_use_it(self):
-        self.track("src/lib.rs", """
-            // allow-end-by-pid: nothing here calls taskkill
-            fn f() {}
-        """)
-        self.assertEqual(self.errors(), ["src/lib.rs:1: exemption marker exempts nothing"])
 
     def test_a_symbolic_link_in_the_index_is_refused_as_a_regular_file(self):
         self.track("src/lib.rs", "fn f() {}\n")

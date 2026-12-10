@@ -11,14 +11,15 @@ code alike, and reports the file and line where each of these starts:
 
 - a call spelled `OpenProcess(` whose argument text, up to the matching parenthesis and across
   lines, names `PROCESS_TERMINATE` or `PROCESS_ALL_ACCESS`;
-- `taskkill` or `stop-process` anywhere in a file, in any case, comments included: both end
-  processes by PID or by image name.
+- `taskkill` or `stop-process` anywhere in a file, in any case, comments and markers included:
+  both end processes by PID or by image name, and no marker exempts them.
 
-A finding is exempted by the comment `// allow-end-by-pid: <reason>`: alone on the line directly
-above it (only indentation before it), or ending the line where the finding starts, after the
-finding. A command named inside that comment is not reported. A marker without a reason fails
-the check, and so does a marker that exempts nothing. The reason must be true: it names the
-identity check the line relies on or, where there is none yet, the issue that tracks one.
+An `OpenProcess(` finding is exempted by the comment `// allow-end-by-pid: <reason>`: alone on
+the line directly above it (only indentation before it), or ending the line where the finding
+starts, after the finding. A marker starts at the first `// allow-end-by-pid:` on its line, and
+the rest of the line is its reason. A marker without a reason fails the check, and so does a
+marker that exempts nothing. The reason must be true: it names the identity check the line
+relies on or, where there is none yet, the issue that tracks one.
 
 The check also fails when the root is not the top of a Git work tree, Git fails, no `.rs` file
 is tracked, or a tracked `.rs` path is a symbolic link in the Git index or in the work tree, lies
@@ -32,9 +33,8 @@ It does not see:
 - `OpenProcess` under another spelling or name (`OpenProcess::<>(`, an alias, a function value,
   `NtOpenProcess`), or the end of its argument text when a parenthesis inside a string or a
   comment unbalances it;
-- marker text inside a string, which counts as a marker comment to the end of its line: after a
-  finding it exempts the finding, and a command after it is taken as the comment's own text
-  (the marker then exempts nothing, which fails the check);
+- marker text inside a string, which counts as a marker comment to the end of its line: after an
+  `OpenProcess(` finding on that line it exempts the finding;
 - other ways to end a process by PID or name: .NET `Process.GetProcessById(..).Kill()`, the
   PowerShell aliases `kill` and `spps`, `wmic`, a CIM `Terminate` call, or a command name
   assembled at run time;
@@ -65,7 +65,8 @@ REPOSITORY_VARIABLES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJEC
 SYMBOLIC_LINK_MODE = "120000"
 OPEN_PROCESS_FINDING = ("opens a process by PID with the right to end it "
                         "(`OpenProcess` with `PROCESS_TERMINATE` or `PROCESS_ALL_ACCESS`)")
-COMMAND_FINDING = "ends a process by PID or name (`{}`)"
+COMMAND_FINDING = ("ends a process by PID or name (`{}`); end it through a handle from its "
+                   "creation (no marker exempts this name)")
 REMEDY = ("; end it through a handle from its creation, or mark the line with "
           "`// allow-end-by-pid: <reason>`")
 
@@ -133,7 +134,7 @@ def read(root, name, modes):
 
 
 def findings(text):
-    """(offset, message, whether a marker comment's own text is searched) of each rejected form."""
+    """(offset, message, whether a marker can exempt it) of each rejected form in the text."""
     closing, open_at = {}, []
     for parenthesis in PARENTHESIS.finditer(text):
         if parenthesis.group() == "(":
@@ -146,21 +147,20 @@ def findings(text):
         end = closing.get(start, len(text))
         index = bisect.bisect_left(access, start)
         if index < len(access) and access[index] < end:
-            yield call.start(), OPEN_PROCESS_FINDING, True
+            yield call.start(), OPEN_PROCESS_FINDING + REMEDY, True
     for command in COMMAND.finditer(text):
         yield command.start(), COMMAND_FINDING.format(command.group()), False
 
 
 def markers(lines):
-    """Line number to (column, reason, alone) of the marker comment that ends that line."""
+    """Line number to (column, reason, alone) of the marker comment on that line: it starts at
+    the line's first marker prefix, and the rest of the line is its reason."""
     found = {}
     for number, line in enumerate(lines, 1):
-        last = None
-        for last in MARKER.finditer(line):
-            pass
-        if last is not None:
-            found[number] = (last.start(), line[last.end():].strip(),
-                             not line[:last.start()].strip())
+        marker = MARKER.search(line)
+        if marker:
+            found[number] = (marker.start(), line[marker.end():].strip(),
+                             not line[:marker.start()].strip())
     return found
 
 
@@ -170,18 +170,16 @@ def check_text(name, text):
     starts = [0] + [match.end() for match in re.finditer("\n", text)]
     marked = markers(lines)
     errors, used = [], set()
-    for offset, message, in_markers in findings(text):
+    for offset, message, exemptible in findings(text):
         line = bisect.bisect_right(starts, offset)
         column = offset - starts[line - 1]
         here, above = marked.get(line), marked.get(line - 1)
-        if here and column >= here[0] and not in_markers:
-            continue  # A command named in the marker comment's own text.
-        if here and here[1] and column < here[0]:
+        if exemptible and here and here[1] and column < here[0]:
             used.add(line)
-        elif above and above[1] and above[2]:
+        elif exemptible and above and above[1] and above[2]:
             used.add(line - 1)
         else:
-            errors.append((line, message + REMEDY))
+            errors.append((line, message))
     for line, (_, reason, _) in marked.items():
         if not reason:
             errors.append((line, "exemption marker without a reason"))

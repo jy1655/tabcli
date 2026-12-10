@@ -269,10 +269,10 @@ these rules when you write or change a test:
   `Child`, or a handle duplicated from that one), because Windows gives a PID to another process
   once the last handle to the process that had it is closed;
   `scripts/check_test_process_handles.py`, which CI runs, rejects in any tracked Rust file a call
-  spelled `OpenProcess(` whose arguments name `PROCESS_TERMINATE` or `PROCESS_ALL_ACCESS`, and
-  `taskkill` or `Stop-Process`, unless the line carries `// allow-end-by-pid: <reason>`. The reason
-  must be true: it names the identity check the line relies on or, where there is none yet, the
-  issue that tracks one.
+  spelled `OpenProcess(` whose arguments name `PROCESS_TERMINATE` or `PROCESS_ALL_ACCESS` unless
+  the line carries `// allow-end-by-pid: <reason>`, and any `taskkill` or `Stop-Process`, which no
+  marker exempts. The reason must be true: it names the identity check the line relies on or,
+  where there is none yet, the issue that tracks one.
 - Before you push a change that can affect tests compiled on macOS, run the whole suite on a Mac
   with `--no-fail-fast`:
 

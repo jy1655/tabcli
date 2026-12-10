@@ -16,7 +16,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -293,9 +293,20 @@ fn kill_on_close_job() -> OwnedHandle {
 /// standard handle), but created in `job` (`PROC_THREAD_ATTRIBUTE_JOB_LIST`, as
 /// `src/native/terminal/windows/mod.rs` creates a console root): it is in the job from its
 /// creation, and so is every process it starts. The test holds it by its creation handle.
+/// It relies on the serial test harness the repository requires: it lets the shell inherit
+/// handles outside the lock that `Command` takes around its own spawns, so a spawn running at the
+/// same time in this test process could have its inheritable handles inherited by the shell.
 fn shell_in_job(job: &OwnedHandle) -> Process {
-    let shell = std::env::var_os("ComSpec").unwrap();
-    let application = shell.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let mut shell = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    if shell.parent() == Some(Path::new("")) {
+        // A bare name, which `Command` would have searched for: the system's own `cmd.exe`.
+        shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+    }
+    let application = shell
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<u16>>();
     let mut command_line = OsString::from("\"");
     command_line.push(&shell);
     command_line.push(format!("\" /d /c \"{PING}\""));
