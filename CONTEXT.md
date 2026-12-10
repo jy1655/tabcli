@@ -95,6 +95,7 @@ _Avoid_: cleanup, teardown
 **Claim currency**:
 Whether a claim still identifies the current delivery right under the caller's session-state,
 close-tombstone, and expiry policies. An advisory observation does not reserve that right.
+A Surface input attempt checks the Claim that Delivery holds.
 _Avoid_: liveness, validity, ownership
 
 **Request**:

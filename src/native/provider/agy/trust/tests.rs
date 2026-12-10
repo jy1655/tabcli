@@ -118,13 +118,19 @@ fn the_trust_wait_ends_when_the_session_has_ended() {
     let closing = session_with_status(&root, "session-closing", "awaiting-initial-input");
     let mut clock = FakeClock::new(start);
     let mut polls = 0;
-    let error = wait_for_workspace_trust_evidence(&closing, start + wait, &mut clock, &mut || {
-        polls += 1;
-        if polls == 2 {
-            write_status(&closing, "closed");
-        }
-        Ok(Some(TRUST_STORE_MISSING))
-    })
+    let error = wait_for_workspace_trust_evidence(
+        &closing,
+        start + wait,
+        &mut clock,
+        || Ok(()),
+        &mut || {
+            polls += 1;
+            if polls == 2 {
+                write_status(&closing, "closed");
+            }
+            Ok(Some(TRUST_STORE_MISSING))
+        },
+    )
     .unwrap_err()
     .to_string();
     assert_eq!(
@@ -140,13 +146,18 @@ fn the_trust_wait_ends_when_the_session_has_ended() {
         let ended = session_with_status(&root, &format!("session-{state}"), state);
         let mut clock = FakeClock::new(start);
         let mut looked = false;
-        let error =
-            wait_for_workspace_trust_evidence(&ended, start + wait, &mut clock, &mut || {
+        let error = wait_for_workspace_trust_evidence(
+            &ended,
+            start + wait,
+            &mut clock,
+            || Ok(()),
+            &mut || {
                 looked = true;
                 Ok(None)
-            })
-            .unwrap_err()
-            .to_string();
+            },
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             error,
             format!(
@@ -187,12 +198,15 @@ fn a_paste_is_withheld_until_the_store_and_this_sessions_log_show_trust() {
     let wait = Duration::from_secs(30);
     let refused = |expected: &str, availability: Availability, reason_code: &str| {
         let mut clock = FakeClock::new(start);
-        let error =
-            wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, &mut || {
-                workspace_trust_missing(&workspace, &env, &directory)
-            })
-            .unwrap_err()
-            .to_string();
+        let error = wait_for_workspace_trust_evidence(
+            &directory,
+            start + wait,
+            &mut clock,
+            || Ok(()),
+            &mut || workspace_trust_missing(&workspace, &env, &directory),
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(clock.slept, wait, "the wait ends only at the deadline");
         assert_eq!(
             error,
@@ -222,9 +236,13 @@ fn a_paste_is_withheld_until_the_store_and_this_sessions_log_show_trust() {
     };
     let passes = |what: &str| {
         let mut clock = FakeClock::new(start);
-        wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, &mut || {
-            workspace_trust_missing(&workspace, &env, &directory)
-        })
+        wait_for_workspace_trust_evidence(
+            &directory,
+            start + wait,
+            &mut clock,
+            || Ok(()),
+            &mut || workspace_trust_missing(&workspace, &env, &directory),
+        )
         .unwrap();
         assert_eq!(clock.slept, Duration::ZERO, "{what}");
         let check = workspace_trust_check(&workspace, &env, &directory);
@@ -272,7 +290,7 @@ fn a_paste_is_withheld_until_the_store_and_this_sessions_log_show_trust() {
     ]
     .into_iter();
     let mut clock = FakeClock::new(start);
-    wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, &mut || {
+    wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, || Ok(()), &mut || {
         answers.next().unwrap()
     })
     .unwrap();
@@ -290,6 +308,7 @@ fn a_paste_is_withheld_until_the_store_and_this_sessions_log_show_trust() {
         &directory,
         start + STARTUP_POLL_INTERVAL,
         &mut clock,
+        || Ok(()),
         &mut || answers.next().unwrap(),
     )
     .unwrap_err()
@@ -305,12 +324,15 @@ fn a_paste_is_withheld_until_the_store_and_this_sessions_log_show_trust() {
     // An unreadable store is not an approval, and the report says why.
     fs::write(&store, b"{\"trustedWorkspaces\":true}").unwrap();
     let mut clock = FakeClock::new(start);
-    let error =
-        wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, &mut || {
-            workspace_trust_missing(&workspace, &env, &directory)
-        })
-        .unwrap_err()
-        .to_string();
+    let error = wait_for_workspace_trust_evidence(
+        &directory,
+        start + wait,
+        &mut clock,
+        || Ok(()),
+        &mut || workspace_trust_missing(&workspace, &env, &directory),
+    )
+    .unwrap_err()
+    .to_string();
     let read_error = format!(
         "{:#}",
         workspace_trust_missing(&workspace, &env, &directory).unwrap_err()
@@ -395,11 +417,14 @@ fn the_session_only_setting_stands_for_the_store_entry_but_not_for_the_log_line(
     let wait = Duration::from_secs(30);
     let gate = || {
         let mut clock = FakeClock::new(start);
-        let outcome =
-            wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, &mut || {
-                workspace_trust_missing(&workspace, &env, &directory)
-            })
-            .map_err(|error| error.to_string());
+        let outcome = wait_for_workspace_trust_evidence(
+            &directory,
+            start + wait,
+            &mut clock,
+            || Ok(()),
+            &mut || workspace_trust_missing(&workspace, &env, &directory),
+        )
+        .map_err(|error| error.to_string());
         (outcome, workspace_trust_check(&workspace, &env, &directory))
     };
     let refused = |reason: &str| {
@@ -572,12 +597,15 @@ fn the_session_only_setting_stands_for_the_store_entry_but_not_for_the_log_line(
     )
     .unwrap();
     let mut clock = FakeClock::new(start);
-    let outcome =
-        wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, &mut || {
-            workspace_trust_missing(&workspace, &env, &directory)
-        })
-        .unwrap_err()
-        .to_string();
+    let outcome = wait_for_workspace_trust_evidence(
+        &directory,
+        start + wait,
+        &mut clock,
+        || Ok(()),
+        &mut || workspace_trust_missing(&workspace, &env, &directory),
+    )
+    .unwrap_err()
+    .to_string();
     assert_eq!(clock.slept, wait);
     assert!(
         outcome.contains("Agy's trust evidence could not be read"),

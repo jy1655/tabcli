@@ -11,6 +11,7 @@ use crate::native::session::schema::SessionManifest;
 use crate::native::session::{SessionState, update_status};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Instant;
 
 const TRUSTED_STARTUP: &str = "I0924 16:42:24.081497     200 hooks_manager.go:53] loaded 0 named hooks from 0 hooks.json file(s)\nI0924 16:42:24.080467       1 analytics.go:187] CLI startup completed (took 230.2044ms)\n";
 const REDRAW: &str = "I0924 16:42:24.127839     402 manager.go:934] Full redraw completed (rerenderAll) for conversation  (epoch 0, items 1)\n";
@@ -41,12 +42,9 @@ struct FakeIo {
     expected_deadline: Instant,
     // Runs at every read of the log before the paste, to change the world at that point.
     on_offset: Option<Box<dyn FnMut()>>,
+    on_receipt: Option<Box<dyn FnOnce()>>,
 }
 impl Io for FakeIo {
-    fn session_directory(&mut self, _: &terminal::TerminalSession) -> Result<PathBuf> {
-        self.order.push("session");
-        Ok(self.directory.clone())
-    }
     fn environment(&mut self) -> Environment {
         self.order.push("environment");
         Environment::at_home(&self.home)
@@ -60,20 +58,26 @@ impl Io for FakeIo {
         {
             hook();
         }
+        if self.sent
+            && let Some(hook) = self.on_receipt.take()
+        {
+            hook();
+        }
         Ok(if self.sent { &self.after } else { &self.before }.clone())
     }
     fn send(
         &mut self,
-        surface: &terminal::TerminalSession,
+        turn: &crate::native::delivery::TurnContext<'_>,
         prompt: &Path,
-        deadline: Instant,
     ) -> terminal::TerminalSendResult {
         assert!(!self.sent, "one paste only");
         assert_eq!(
-            serde_json::to_value(surface).unwrap(),
+            serde_json::to_value(turn.surface).unwrap(),
             self.expected_surface
         );
-        assert_eq!(deadline, self.expected_deadline);
+        assert_eq!(turn.deadline, self.expected_deadline);
+        assert_eq!(turn.input_claim().directory, self.directory);
+        assert_eq!(turn.input_claim().token, self.pending.claim_token);
         assert_eq!(prompt, self.directory.join("prompt.txt"));
         let trace = trace(&self.directory, &self.pending);
         assert_eq!(trace["outcome"], "prepared");
@@ -172,25 +176,13 @@ impl Fixture {
             expected_surface: serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
             expected_deadline: self.start + Duration::from_secs(20),
             on_offset: None,
+            on_receipt: None,
         };
         FakeRuntime { clock, io }
     }
     fn send(&self, runtime: FakeRuntime, initial: bool) -> (Outcome, FakeRuntime) {
-        let surface = serde_json::from_value(
-            serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
-        )
-        .unwrap();
-        let mut turn = super::super::transport_test_context(
-            &self.directory,
-            &surface,
-            if initial {
-                TurnKind::Initial
-            } else {
-                TurnKind::FollowUp
-            },
-        );
-        turn.claim_token = &self.pending.claim_token;
-        turn.deadline = self.start + Duration::from_secs(20);
+        let surface = serde_json::from_value(runtime.io.expected_surface.clone()).unwrap();
+        let turn = self.context(&surface, initial);
         let prepared = Prepared {
             prompt: "fixture prompt".into(),
             correlation_id: None,
@@ -209,6 +201,24 @@ impl Fixture {
             let outcome = Transport::send(&transport, &turn, &prepared, Some(&file));
             (outcome, transport.runtime.into_inner())
         }
+    }
+    fn context<'a>(
+        &'a self,
+        surface: &'a terminal::TerminalSession,
+        initial: bool,
+    ) -> crate::native::delivery::TurnContext<'a> {
+        let mut turn = super::super::transport_test_context(
+            &self.directory,
+            surface,
+            if initial {
+                TurnKind::Initial
+            } else {
+                TurnKind::FollowUp
+            },
+        );
+        turn.claim_token = &self.pending.claim_token;
+        turn.deadline = self.start + Duration::from_secs(20);
+        turn
     }
     fn assert_retained(&self) {
         assert_eq!(
@@ -232,7 +242,7 @@ fn native_transport_success_preserves_read_environment_and_send_order() {
     // Windows initial / macOS follow-up, through the actual transport.
     let (outcome, runtime) = fixture.send(runtime, cfg!(windows));
     assert!(matches!(outcome, Outcome::Sent));
-    let mut expected = vec!["session", "environment"];
+    let mut expected = vec!["environment"];
     expected.extend(std::iter::repeat_n("offset", 36));
     expected.extend(["send", "receipt"]);
     assert_eq!(runtime.io.order, expected);
@@ -275,7 +285,7 @@ fn windows_follow_up_waits_for_trust_but_not_readiness_and_reads_offset_once() {
     assert!(matches!(outcome, Outcome::Sent));
     assert_eq!(
         runtime.io.order,
-        ["session", "environment", "offset", "send", "receipt"]
+        ["environment", "offset", "send", "receipt"]
     );
     assert_eq!(runtime.clock.slept, Duration::ZERO);
     assert_eq!(
@@ -300,8 +310,8 @@ fn windows_initial_withholds_paste_without_redraw() {
             .contains("`Full redraw completed` after `CLI startup completed`")
     );
     assert!(!runtime.io.sent);
-    assert_eq!(&runtime.io.order[..2], &["session", "environment"]);
-    assert!(runtime.io.order[2..].iter().all(|&event| event == "offset"));
+    assert_eq!(&runtime.io.order[..1], &["environment"]);
+    assert!(runtime.io.order[1..].iter().all(|&event| event == "offset"));
 }
 
 #[test]
@@ -342,7 +352,7 @@ fn missing_log_is_not_sent() {
     assert!(matches!(outcome, Outcome::NotSent(_)));
     assert!(!runtime.io.sent);
     if cfg!(windows) {
-        assert_eq!(runtime.io.order, ["session", "environment", "offset"]);
+        assert_eq!(runtime.io.order, ["environment", "offset"]);
     }
 }
 
@@ -366,7 +376,7 @@ fn trust_failure_precedes_pending_and_readiness() {
             .to_string()
             .contains("this session's agy.log does not show")
     );
-    assert_eq!(runtime.io.order, ["session", "environment"]);
+    assert_eq!(runtime.io.order, ["environment"]);
 }
 
 #[test]
@@ -378,7 +388,7 @@ fn missing_pending_stops_after_trust_before_readiness() {
         panic!("{outcome:?}")
     };
     assert_eq!(error.to_string(), "Agy turn correlation state is missing");
-    assert_eq!(runtime.io.order, ["session", "environment"]);
+    assert_eq!(runtime.io.order, ["environment"]);
     assert_eq!(runtime.clock.slept, Duration::ZERO);
 }
 
@@ -439,14 +449,13 @@ fn a_paste_without_readiness_still_waits_for_the_trust_evidence() {
     )
     .unwrap();
     let prompt = fixture.directory.join("prompt.txt");
-    let deadline = fixture.start + Duration::from_secs(20);
+    let turn = fixture.context(&surface, false);
     // A log that has lost, or never had, the customization load line.
     std::fs::remove_file(fixture.directory.join(AGY_LOG_FILE)).unwrap();
     write_private(&fixture.directory.join(AGY_LOG_FILE), b"ordinary log\n").unwrap();
     let mut runtime = fixture.runtime();
     let error =
-        super::delivery::deliver_terminal_turn(&surface, &prompt, deadline, None, &mut runtime)
-            .unwrap_err();
+        super::delivery::deliver_terminal_turn(&turn, &prompt, None, &mut runtime).unwrap_err();
     assert!(!error.delivery_may_have_occurred());
     assert!(
         error
@@ -457,7 +466,7 @@ fn a_paste_without_readiness_still_waits_for_the_trust_evidence() {
         error.error()
     );
     assert!(!runtime.io.sent);
-    assert_eq!(runtime.io.order, ["session", "environment"]);
+    assert_eq!(runtime.io.order, ["environment"]);
 
     // With the line, the same paste goes ahead at once: no readiness wait.
     std::fs::remove_file(fixture.directory.join(AGY_LOG_FILE)).unwrap();
@@ -467,11 +476,10 @@ fn a_paste_without_readiness_still_waits_for_the_trust_evidence() {
     )
     .unwrap();
     let mut runtime = fixture.runtime();
-    super::delivery::deliver_terminal_turn(&surface, &prompt, deadline, None, &mut runtime)
-        .unwrap();
+    super::delivery::deliver_terminal_turn(&turn, &prompt, None, &mut runtime).unwrap();
     assert_eq!(
         runtime.io.order,
-        ["session", "environment", "offset", "send", "receipt"]
+        ["environment", "offset", "send", "receipt"]
     );
     assert_eq!(runtime.clock.slept, Duration::ZERO);
 }
@@ -504,9 +512,8 @@ fn trust_is_consumed_immediately_before_the_paste() {
             )
             .unwrap();
             let result = super::delivery::deliver_terminal_turn(
-                &surface,
+                &fixture.context(&surface, false),
                 &fixture.directory.join("prompt.txt"),
-                fixture.start + Duration::from_secs(20),
                 None,
                 &mut runtime,
             )
@@ -554,4 +561,89 @@ fn a_qualifying_log_without_the_load_line_supplies_no_offset() {
         "{error}"
     );
     assert!(!runtime.io.sent);
+}
+
+#[test]
+fn input_claim_agy_refuses_replacement_in_the_qualifying_read() {
+    use crate::native::session::CoreRecord;
+    let fixture = Fixture::new();
+    let mut runtime = fixture.runtime();
+    let directory = fixture.directory.clone();
+    let now = runtime.clock.shared();
+    let replace_at = fixture.start + Duration::from_millis(if cfg!(windows) { 0 } else { 3500 });
+    runtime.io.on_offset = Some(Box::new(move || {
+        if now.get() == replace_at {
+            let store = Store::open_unchecked(&directory);
+            let _lock = store.lock().unwrap();
+            let claim = store.record(CoreRecord::TurnClaim);
+            claim.remove().unwrap();
+            claim.write_private(b"successor").unwrap();
+        }
+    }));
+    let (outcome, runtime) = fixture.send(runtime, false);
+    assert!(!runtime.io.sent, "a replaced Claim reached the Surface");
+    let Outcome::NotSent(error) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        error.to_string(),
+        "Agy turn claim changed or retired; the prompt was not pasted"
+    );
+    assert_eq!(
+        session_turn::current_claim_token(&Reader::open_unchecked(&fixture.directory))
+            .unwrap()
+            .as_deref(),
+        Some("successor"),
+    );
+}
+
+#[test]
+fn input_claim_agy_close_with_live_status_withholds_the_herdr_paste() {
+    let fixture = Fixture::new();
+    let store = Store::open_unchecked(&fixture.directory);
+    let mut closed = store.status().unwrap();
+    closed.state = SessionState::Closed;
+    store.write_closed(&closed).unwrap();
+    let mut runtime = fixture.runtime();
+    runtime.io.expected_surface = serde_json::json!({"terminal":"herdr","session_id":"t7"});
+    let (outcome, runtime) = fixture.send(runtime, false);
+    let Outcome::NotSent(error) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        error.to_string(),
+        "Agy session ended; the prompt was not pasted"
+    );
+    assert!(!runtime.io.sent);
+    fixture.assert_retained();
+    assert_eq!(store.status().unwrap().state, SessionState::Working);
+}
+
+#[test]
+fn input_claim_agy_receipt_after_retirement_confirms_the_one_paste() {
+    use crate::native::session::CoreRecord;
+    let fixture = Fixture::new();
+    let mut runtime = fixture.runtime();
+    let directory = fixture.directory.clone();
+    runtime.io.on_receipt = Some(Box::new(move || {
+        let store = Store::open_unchecked(&directory);
+        let _lock = store.lock().unwrap();
+        store.record(CoreRecord::TurnClaim).remove().unwrap();
+    }));
+    let (outcome, runtime) = fixture.send(runtime, cfg!(windows));
+    assert!(matches!(outcome, Outcome::Sent));
+    assert_eq!(
+        runtime
+            .io
+            .order
+            .iter()
+            .filter(|&&event| event == "send")
+            .count(),
+        1
+    );
+    assert!(
+        session_turn::current_claim_token(&Reader::open_unchecked(&fixture.directory))
+            .unwrap()
+            .is_none()
+    );
 }

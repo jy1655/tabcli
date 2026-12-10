@@ -1,5 +1,29 @@
 use super::*;
 use crate::native::clock::FakeClock;
+use crate::native::session::{Reader, turn};
+
+fn initial_readiness_with(
+    directory: &Path,
+    deadline: Instant,
+    clock: &mut impl Clock,
+    read_screen: &mut impl FnMut() -> Result<String>,
+    legacy: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let injected =
+        super::super::launch_decision::lifecycle(directory).lifecycle_hooks_injected()?;
+    let token = turn::current_claim_token(&Reader::open_unchecked(directory))?.unwrap();
+    super::initial_readiness_with(
+        InputClaim {
+            directory,
+            token: &token,
+        },
+        injected,
+        deadline,
+        clock,
+        read_screen,
+        legacy,
+    )
+}
 
 #[cfg(windows)]
 mod positive_gate {
@@ -466,4 +490,77 @@ fn windows_codex_inherits_the_exact_workspace_without_a_c_override() {
         non_windows.last(),
         Some(&OsString::from(correlated_prompt("prompt", &pending)))
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn input_claim_codex_refuses_replacement_before_both_readiness_routes() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::{CoreRecord, SessionState, Store, turn, update_status};
+    use std::cell::Cell;
+
+    for decision in [
+        LaunchDecisionFixture::LIFECYCLE_INJECTED,
+        LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = launch_session(root.path(), Some("0.163.0"));
+        let store = Store::open_unchecked(&directory);
+        update_status(&directory, SessionState::Working, None, None).unwrap();
+        decision.write(&directory);
+        let original = turn::current_claim_token(&store).unwrap().unwrap();
+        let surface = serde_json::from_value(
+            serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+        )
+        .unwrap();
+        let mut delivery = super::super::super::transport_test_context(
+            &directory,
+            &surface,
+            crate::native::delivery::TurnKind::Initial,
+        );
+        delivery.claim_token = &original;
+        use crate::native::delivery::Transport;
+        super::super::install_pending_turn(&directory, &original).unwrap();
+        let frame = super::super::CodexInitialPaste
+            .prepare(&delivery)
+            .unwrap()
+            .prompt;
+        assert!(frame.contains(&original));
+        let claim = store.record(CoreRecord::TurnClaim);
+        claim.remove().unwrap();
+        claim.write_private(b"successor").unwrap();
+        let start = Instant::now();
+        let calls = Cell::new(0);
+        let submitted = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let outcome = send_initial_console_with(
+            delivery.input_claim(),
+            start + Duration::from_secs(30),
+            &mut FakeClock::new(start),
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(COMPOSER_ROW.into())
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+            submitted,
+            submitted,
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "{decision:?}: a replaced Claim reached readiness or dispatch"
+        );
+        let error = outcome.unwrap_err();
+        assert!(!error.delivery_may_have_occurred());
+        assert_eq!(error.error().to_string(), "Codex claim changed");
+        assert_ne!(
+            turn::current_claim_token(&store).unwrap().as_deref(),
+            Some(original.as_str())
+        );
+    }
 }

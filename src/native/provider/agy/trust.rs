@@ -6,6 +6,7 @@ use super::{
 };
 use crate::native::clock::Clock;
 use crate::native::consent::{self, LaunchOptionCheck, LaunchOptionRead, TrustReadiness};
+use crate::native::delivery::InputClaim;
 use crate::native::provider::NativeProviderAdapter;
 use crate::native::session::Reader;
 use agent_bridge::FirstPartyCli;
@@ -57,6 +58,7 @@ fn wait_for_workspace_trust_evidence<C: Clock>(
     directory: &Path,
     deadline: Instant,
     clock: &mut C,
+    before_evidence: impl Fn() -> Result<()>,
     missing: &mut dyn FnMut() -> Result<Option<&'static str>>,
 ) -> Result<()> {
     consent::wait_until_trusted(
@@ -73,6 +75,7 @@ fn wait_for_workspace_trust_evidence<C: Clock>(
             )
         },
         &mut || {
+            before_evidence()?;
             Ok(match missing() {
                 Ok(None) => TrustReadiness::Ready,
                 Ok(Some(missing)) => TrustReadiness::Pending(missing.to_owned()),
@@ -190,16 +193,21 @@ pub(super) fn trust_at_dispatch(directory: &Path, env: &consent::Environment) ->
 // The gate takes the caller's environment once per delivery; the user home is required
 // after the manifest, as before.
 pub(super) fn wait_for_workspace_trust<C: Clock>(
-    directory: &Path,
+    claim: InputClaim<'_>,
     deadline: Instant,
     env: &consent::Environment,
     clock: &mut C,
 ) -> Result<()> {
+    let directory = claim.directory;
     let workspace = Reader::open_unchecked(directory).manifest()?.workspace;
     consent::user_home(env)?;
-    wait_for_workspace_trust_evidence(directory, deadline, clock, &mut || {
-        workspace_trust_missing(&workspace, env, directory)
-    })
+    wait_for_workspace_trust_evidence(
+        directory,
+        deadline,
+        clock,
+        || super::delivery::check_input_claim(claim),
+        &mut || workspace_trust_missing(&workspace, env, directory),
+    )
 }
 
 #[cfg(test)]

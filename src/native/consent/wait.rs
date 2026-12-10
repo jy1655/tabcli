@@ -1,8 +1,14 @@
+#[cfg(any(windows, test))]
 use super::authority::{LaunchOptionCheck, LaunchOptionRead, check_recorded_launch_option};
-use super::store::{Environment, Trust, user_home};
-use crate::native::clock::{Clock, SystemClock};
-use crate::native::provider;
+#[cfg(windows)]
+use super::store::user_home;
+#[cfg(any(windows, test))]
+use super::store::{Environment, Trust};
+use crate::native::clock::Clock;
 use crate::native::session::Reader;
+#[cfg(any(windows, test))]
+use crate::native::{clock::SystemClock, provider};
+#[cfg(any(windows, test))]
 use agent_bridge::FirstPartyCli;
 use anyhow::{Result, bail};
 use std::path::Path;
@@ -70,21 +76,28 @@ pub(in crate::native) fn wait_until_trusted<R, C: Clock>(
     }
 }
 
+#[cfg(any(windows, test))]
 const NATIVE_TRUST_TIMEOUT: &str = "workspace trust is not verified; no initial console input was sent. Approve the exact workspace in the managed provider and start a new request after a timeout";
 
 // A provider's positive input-readiness evidence may open the paste gate without exact stored trust.
 // It never widens shared consent; see AGENTS.md, Trust Store Boundary.
+#[cfg(windows)]
 pub(in crate::native) fn wait_for_native_trust(
     directory: &Path,
     target: FirstPartyCli,
     deadline: Instant,
     env: &Environment,
+    before_evidence: impl Fn() -> Result<()>,
     ready: &mut dyn FnMut() -> bool,
 ) -> Result<()> {
     user_home(env)?;
-    wait_for_native_trust_with(directory, target, deadline, env, ready)
+    wait_for_native_trust_checked_with(directory, target, deadline, env, ready, &mut || {
+        before_evidence()?;
+        check_recorded_launch_option(directory, target, env, LaunchOptionRead::Observed)
+    })
 }
 
+#[cfg(test)]
 fn wait_for_native_trust_with(
     directory: &Path,
     target: FirstPartyCli,
@@ -101,6 +114,7 @@ fn wait_for_native_trust_with(
 // again in the one typed authority result together with its yes (an authority error is
 // fatal), then the adapter's exact stored trust (a lookup error is not trust), then the
 // adapter's own readiness evidence. Another adapter's marker is not the target's option.
+#[cfg(any(windows, test))]
 fn wait_for_native_trust_checked_with(
     directory: &Path,
     target: FirstPartyCli,

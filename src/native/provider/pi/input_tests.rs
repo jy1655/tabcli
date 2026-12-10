@@ -925,3 +925,61 @@ fn input_ack_receipt_observed_after_the_original_deadline_cannot_report_sent() {
     );
     assert!(error.contains("deadline"), "{error}");
 }
+
+#[cfg(not(windows))]
+#[test]
+fn input_claim_pi_withholds_posix_and_herdr_handoff_after_replacement() {
+    struct RecordingInput<'a>(&'a std::cell::Cell<usize>);
+    impl input::Runtime for RecordingInput<'_> {
+        fn send(&mut self, _: &TurnContext<'_>, _: &Path) -> terminal::TerminalSendResult {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+    }
+
+    for (kind, surface_id) in [("tmux", "pane"), ("herdr", "t7")] {
+        for initial in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let pending = super::test_support::claim_pending_turn(directory.path());
+            let store = Store::open_unchecked(directory.path());
+            update_status(directory.path(), SessionState::Working, None, None).unwrap();
+            let surface = serde_json::from_value(serde_json::json!({
+                "terminal": kind, "session_id": surface_id,
+            }))
+            .unwrap();
+            let mut turn = super::super::transport_test_context(
+                directory.path(),
+                &surface,
+                if initial {
+                    delivery::TurnKind::Initial
+                } else {
+                    delivery::TurnKind::FollowUp
+                },
+            );
+            turn.claim_token = &pending.claim_token;
+            let writes = std::cell::Cell::new(0);
+            let transport: Box<dyn Transport + '_> = if initial {
+                Box::new(PiInitialPaste {
+                    input: RefCell::new(RecordingInput(&writes)),
+                })
+            } else {
+                Box::new(PiPaste {
+                    input: RefCell::new(RecordingInput(&writes)),
+                })
+            };
+            let prepared = transport.prepare(&turn).unwrap();
+            let path = directory.path().join("prompt.txt");
+            fs::write(&path, &prepared.prompt).unwrap();
+            let record = store.record(CoreRecord::TurnClaim);
+            record.remove().unwrap();
+            record.write_private(b"successor").unwrap();
+            let outcome = transport.send(&turn, &prepared, Some(&path));
+            let Outcome::NotSent(error) = outcome else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(error.to_string(), "Pi turn claim retired or changed");
+            assert_eq!(writes.get(), 0);
+            assert_eq!(fs::read(record.path()).unwrap(), b"successor");
+        }
+    }
+}

@@ -107,12 +107,23 @@ impl<H: HelperProcess> Client<H> {
         session: &TerminalSession,
         prompt_path: &Path,
         deadline: Instant,
+        claim: Option<crate::native::delivery::InputClaim<'_>>,
     ) -> TerminalSendResult {
-        let prompt_path = prompt_path
+        let payload = claim
+            .map(|claim| {
+                guarded_prompt_file(claim.directory, session, prompt_path, claim.token, deadline)
+            })
+            .transpose()
+            .map_err(TerminalSendFailure::not_sent)?;
+        let (path, mode) = match &payload {
+            Some(file) => (file.path(), SendMode::ClaimedDefault),
+            None => (prompt_path, SendMode::ProviderDefault),
+        };
+        let path = path
             .to_str()
             .context("prompt path is not valid UTF-8")
             .map_err(TerminalSendFailure::not_sent)?;
-        self.run_console_send_helper(session, prompt_path, deadline, SendMode::ProviderDefault)
+        self.run_console_send_helper(session, path, deadline, mode)
             .map(|_| ())
     }
 
@@ -123,21 +134,13 @@ impl<H: HelperProcess> Client<H> {
         expected_claim: &str,
         deadline: Instant,
     ) -> std::result::Result<usize, TerminalSendFailure> {
-        let payload = (|| -> Result<_> {
-            let input = GuardedTextInput {
-                text: std::fs::read_to_string(prompt_path)?,
-                expected_claim: Some(expected_claim.to_owned()),
-                expires_unix_ms: Some(
-                    crate::native::session::primitives::unix_ms()
-                        + deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis(),
-                ),
-            };
-            dialog_input_file(
+        let payload = (|| {
+            guarded_prompt_file(
                 prompt_path.parent().context("missing payload directory")?,
                 session,
-                &input,
+                prompt_path,
+                expected_claim,
+                deadline,
             )
         })()
         .map_err(TerminalSendFailure::not_sent)?;
@@ -364,4 +367,24 @@ pub(super) fn dialog_input_file(
     file.write_all(&serde_json::to_vec(input)?)?;
     file.flush()?;
     Ok(file)
+}
+
+fn guarded_prompt_file(
+    directory: &Path,
+    session: &TerminalSession,
+    prompt_path: &Path,
+    expected_claim: &str,
+    deadline: Instant,
+) -> Result<tempfile::NamedTempFile> {
+    let input = GuardedTextInput {
+        text: std::fs::read_to_string(prompt_path)?,
+        expected_claim: Some(expected_claim.to_owned()),
+        expires_unix_ms: Some(
+            crate::native::session::primitives::unix_ms()
+                + deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+        ),
+    };
+    dialog_input_file(directory, session, &input)
 }

@@ -24,6 +24,8 @@
   setting's marker with current consent
   (`the_session_only_setting_stands_for_the_store_entry_but_not_for_the_log_line`).
   A paste missing either fact is not sent: it ends `not_sent`, at the latest when the deadline expires.
+  Agy checks Delivery's Claim during readiness and before a paste. A later matching receipt
+  can still confirm that paste.
   A refusal immediately before the paste is also `not_sent`.
   The store is shared by every Agy process, so a dialog approved in one session leaves another
   session's dialog open; the log line is per process and appears at startup in a workspace

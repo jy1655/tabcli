@@ -141,21 +141,34 @@ impl InProcessHelper {
         self.calls += 1;
         let stale = self.calls == self.phase;
         let (bytes, action) = match action {
-            ResolvedAction::Dialog { input } => {
-                (RecordReader::at(&input).raw_bytes()?, AttachedInput::Dialog)
-            }
+            ResolvedAction::Dialog { input, timeout } => (
+                RecordReader::at(&input).raw_bytes()?,
+                AttachedInput::Dialog {
+                    deadline: Instant::now() + timeout,
+                },
+            ),
             ResolvedAction::Send {
                 input,
                 submit_count,
                 newline,
                 timeout,
+                claimed,
             } => {
                 let (input, deadline) = read_send_payload(&input, submit_count, timeout)?;
-                assert_eq!(submit_count, 0, "this fixture expects guarded text input");
-                (
-                    input.into_bytes(),
-                    AttachedInput::Text { newline, deadline },
-                )
+                let action = if claimed {
+                    AttachedInput::ClaimedSend {
+                        newline,
+                        deadline,
+                        submit_count,
+                    }
+                } else {
+                    assert_eq!(
+                        submit_count, 0,
+                        "the fixture only reads structured payloads"
+                    );
+                    AttachedInput::Text { newline, deadline }
+                };
+                (input.into_bytes(), action)
             }
             _ => bail!("the race fixture expects console input"),
         };
@@ -175,7 +188,7 @@ impl InProcessHelper {
             }
         }
         let bytes = match action {
-            AttachedInput::Dialog => {
+            AttachedInput::Dialog { .. } => {
                 let mut input = decode_dialog_payload(&bytes)?;
                 assert_eq!(input.expected_claim.as_deref(), Some(token.as_str()));
                 assert!(input.expires_unix_ms.is_some());
@@ -184,7 +197,7 @@ impl InProcessHelper {
                 }
                 serde_json::to_vec(&input)?
             }
-            AttachedInput::Text { .. } => {
+            AttachedInput::Text { .. } | AttachedInput::ClaimedSend { .. } => {
                 let mut input = decode_text_payload(&bytes)?;
                 assert_eq!(input.expected_claim.as_deref(), Some(token.as_str()));
                 assert!(input.expires_unix_ms.is_some());
@@ -491,6 +504,7 @@ fn process_start_evidence_and_prewrite_refusals_classify_delivery() {
                 &session,
                 Path::new("pending-prompt-source.txt"),
                 Instant::now() + Duration::from_secs(5),
+                None,
             )
             .unwrap_err();
         assert_eq!(failure.delivery_may_have_occurred(), started);
@@ -608,10 +622,12 @@ fn provider_facts_resolve_from_the_manifest_after_surface_verification() {
                         submit_count,
                         newline: actual,
                         timeout,
+                        claimed,
                     } = action
                     else {
                         panic!("wrong action");
                     };
+                    assert!(!claimed);
                     assert_eq!(submit_count, override_count.unwrap_or(count));
                     assert_eq!(actual, newline);
                     assert_eq!(timeout, Duration::from_secs(5));
@@ -859,7 +875,7 @@ fn client_operations_use_the_owned_helper_and_retire_private_payloads() {
     };
     let mut first = client::Client::new(replies("first screen"));
     let mut second = client::Client::new(replies("second screen"));
-    first.send_file(&session, &prompt, deadline).unwrap();
+    first.send_file(&session, &prompt, deadline, None).unwrap();
     assert_eq!(
         first
             .send_file_text_only(&session, &prompt, "1-2-3", deadline)
@@ -1291,4 +1307,121 @@ fn console_control_requests_preserve_surface_verification_and_handle_selection()
             directory.path().join(expected)
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn claimed_send_round_trips_original_address_and_provider_input() {
+    use crate::native::delivery::InputClaim;
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+
+    let Some(root) = isolated_root(
+        "native::console_control::tests::claimed_send_round_trips_original_address_and_provider_input",
+        "AB_CLAIMED_SEND_FIXTURE",
+    ) else {
+        return;
+    };
+    for (provider, returns) in [("codex", 2), ("agy", 1), ("pi", 1)] {
+        let (directory, session) = session_fixture(&root, &format!("session-{provider}"), provider);
+        let store = Store::open_unchecked(&directory);
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(b"original")
+            .unwrap();
+        update_status(&directory, SessionState::Working, None, None).unwrap();
+        let prompt = directory.join("pending-prompt-source.txt");
+        fs::write(&prompt, "first\nsecond").unwrap();
+        let claim = InputClaim {
+            directory: &directory,
+            token: "original",
+        };
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let (_, helper) = with_helper(
+            InProcessHelper {
+                directory: directory.clone(),
+                phase: usize::MAX,
+                change: "",
+                screen: String::new(),
+                calls: 0,
+                refused: false,
+                written: Vec::new(),
+            },
+            |client| {
+                let mut foreign = session.clone();
+                foreign.managed_session_id = Some("session-other".into());
+                let error = client
+                    .send_file(&foreign, &prompt, deadline, Some(claim))
+                    .unwrap_err();
+                assert!(!error.delivery_may_have_occurred());
+                client
+                    .send_file(&session, &prompt, deadline, Some(claim))
+                    .unwrap();
+            },
+        );
+        assert_eq!(helper.calls, 1);
+        let keys = helper
+            .written
+            .iter()
+            .map(|record| unsafe { record.Event.KeyEvent });
+        let count = keys
+            .filter(|key| {
+                key.bKeyDown != 0 && key.wVirtualKeyCode == 0x0d && key.dwControlKeyState == 0
+            })
+            .count();
+        assert_eq!(count, returns);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn an_older_helper_refuses_the_claimed_action_once_and_delivery_is_uncertain() {
+    use crate::native::delivery::InputClaim;
+    use crate::native::process_env::CommandOutputFailure;
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::{Command, ExitStatus, Output};
+
+    #[derive(Default)]
+    struct OldHelper(usize);
+    impl HelperProcess for OldHelper {
+        fn output(
+            &mut self,
+            command: &mut Command,
+            _: Instant,
+            _: &str,
+        ) -> std::result::Result<Output, CommandOutputFailure> {
+            self.0 += 1;
+            let args = command.get_args().collect::<Vec<_>>();
+            assert_eq!(args[1], "send-claimed");
+            Ok(Output {
+                status: ExitStatus::from_raw(1),
+                stdout: Vec::new(),
+                stderr: b"Error: unsupported native console action: send-claimed\n".to_vec(),
+            })
+        }
+    }
+
+    let Some(root) = isolated_root(
+        "native::console_control::tests::an_older_helper_refuses_the_claimed_action_once_and_delivery_is_uncertain",
+        "AB_OLDER_CLAIM_HELPER_FIXTURE",
+    ) else {
+        return;
+    };
+    let (directory, session) = session_fixture(&root, "session-old-helper", "codex");
+    let prompt = directory.join("pending-prompt-source.txt");
+    fs::write(&prompt, "prompt").unwrap();
+    let claim = InputClaim {
+        directory: &directory,
+        token: "original",
+    };
+    let mut client = Client::new(OldHelper::default());
+    let error = client
+        .send_file(
+            &session,
+            &prompt,
+            Instant::now() + Duration::from_secs(6),
+            Some(claim),
+        )
+        .unwrap_err();
+    assert!(error.delivery_may_have_occurred());
+    assert_eq!(client.into_helper().0, 1);
 }

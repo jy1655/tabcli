@@ -33,7 +33,13 @@ impl WindowsTerminalAdapter for Recording {
         bind(&mut session)?;
         Ok(session)
     }
-    fn send_file(&self, _: &TerminalSession, _: &Path, _: Instant) -> TerminalSendResult {
+    fn send_file(
+        &self,
+        _: &TerminalSession,
+        _: &Path,
+        _: Instant,
+        _: Option<InputClaim<'_>>,
+    ) -> TerminalSendResult {
         self.record("send");
         Ok(())
     }
@@ -126,7 +132,7 @@ fn every_operation(adapters: &dyn Adapters, kind: TerminalKind) -> Vec<String> {
             }),
         ),
         answer(
-            send_file(adapters, &session, Path::new("unused"), deadline())
+            send_file(adapters, &session, Path::new("unused"), deadline(), None)
                 .map_err(|failure| failure.into_error()),
         ),
         answer(read_screen(adapters, &session, deadline()).map(|_| ())),
@@ -234,7 +240,7 @@ fn every_other_kind_is_refused_by_the_lookup_before_any_adapter() {
         // The refusal is a platform gate (unsupported), and a refused send is known unsent.
         let directory = Path::new("unused");
         let session = TerminalSession::new(kind, "handle".into());
-        let failure = send_file(&dispatch, &session, directory, deadline()).unwrap_err();
+        let failure = send_file(&dispatch, &session, directory, deadline(), None).unwrap_err();
         assert!(!failure.delivery_may_have_occurred(), "{kind:?}");
         let opened = open_bound_tab(
             &dispatch,
@@ -529,7 +535,7 @@ mod herdr_core {
             format!("{error:#}").contains("the Herdr terminal was not created"),
             "{error:#}"
         );
-        let failure = send_file(&dispatch, &handle, &prompt, deadline()).unwrap_err();
+        let failure = send_file(&dispatch, &handle, &prompt, deadline(), None).unwrap_err();
         assert!(!failure.delivery_may_have_occurred());
         let mut errors = vec![failure.into_error()];
         errors.push(read_screen(&dispatch, &handle, deadline()).unwrap_err());

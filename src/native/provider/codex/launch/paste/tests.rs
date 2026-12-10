@@ -516,7 +516,7 @@ fn protocol_reserve_and_proven_prewrite_refusal_release_claim() {
     }
 }
 #[test]
-fn unrelated_provider_routes_keep_send_file_and_single_return_facts() {
+fn unrelated_provider_routes_keep_single_return_facts() {
     // Pin the dispatch seam as well as the record-level Windows tests from R1.
     use agent_bridge::FirstPartyCli;
     for provider in [FirstPartyCli::Agy, FirstPartyCli::Pi] {
@@ -538,23 +538,6 @@ fn unrelated_provider_routes_keep_send_file_and_single_return_facts() {
             .submit_count,
             1
         );
-    }
-    for (source, console_source, dispatch) in [
-        (
-            include_str!("../../../agy/mod.rs"),
-            include_str!("../../../agy/delivery.rs"),
-            "terminal::send_file(session, prompt, deadline)",
-        ),
-        (
-            include_str!("../../../pi/mod.rs"),
-            include_str!("../../../pi/input.rs"),
-            "terminal::send_file(turn.surface, path, turn.deadline)",
-        ),
-    ] {
-        assert!(console_source.contains(dispatch));
-        assert!(source.contains("submit_count: 1"));
-        assert!(!source.contains("send_file_text_only"));
-        assert!(!console_source.contains("send_file_text_only"));
     }
 }
 
@@ -622,21 +605,6 @@ fn no_binding_diagnostic_distinguishes_all_final_screen_classes() {
         assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
         settle(claim, Err(error));
     }
-    let agy_delivery = include_str!("../../../agy/delivery.rs");
-    let console_io = agy_delivery
-        .split_once("impl Io for ConsoleIo {")
-        .unwrap()
-        .1
-        .split_once("// Only preparation")
-        .unwrap()
-        .0;
-    assert!(console_io.contains("terminal::send_file(session, prompt, deadline)"));
-    assert!(
-        agy_delivery.contains("|runtime| runtime.split().1.send(session, prompt_path, deadline)")
-    );
-    assert!(!agy_delivery.contains("send_file_text_only"));
-    let agy_transport = include_str!("../../../agy/mod.rs");
-    assert!(agy_transport.contains("&mut *self.runtime.borrow_mut()"));
 }
 
 #[test]
@@ -1296,8 +1264,10 @@ fn real_console_payload_to_helper_seam_fences_late_retirement() {
                     let mut io = Console {
                         client,
                         session: &session,
-                        directory: &directory,
-                        claim: &token,
+                        claim: crate::native::delivery::InputClaim {
+                            directory: &directory,
+                            token: &token,
+                        },
                         deadline,
                     };
                     let error = run(&mut io, &prompt, &token, deadline).unwrap_err();

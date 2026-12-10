@@ -752,3 +752,48 @@ fn copied_tell_admission_never_calls_the_ownership_proof() {
         Some(crate::native::failure_kind::FailureKind::Unsupported)
     );
 }
+
+#[test]
+fn input_claim_observation_uses_the_exact_record_without_acquiring_the_lifecycle_lock() {
+    let f = Fixture::new();
+    let claim = f.claim(false);
+    let input = InputClaim {
+        directory: f.store.directory(),
+        token: claim.token(),
+    };
+    update_status(input.directory, SessionState::Working, None, None).unwrap();
+    let lock = f.store.lock().unwrap();
+    assert_eq!(input.check().unwrap(), Ok(()));
+    assert_eq!(
+        InputClaim {
+            token: "other",
+            ..input
+        }
+        .check()
+        .unwrap(),
+        Err(turn::StaleClaim::Changed)
+    );
+
+    let mut closed = f.store.status().unwrap();
+    closed.state = SessionState::Closed;
+    f.store.write_closed(&closed).unwrap();
+    assert_eq!(input.check().unwrap(), Err(turn::StaleClaim::Tombstone));
+    f.store.record(CoreRecord::Closed).remove().unwrap();
+    update_status(input.directory, SessionState::Failed, None, None).unwrap();
+    assert_eq!(
+        input.check().unwrap(),
+        Err(turn::StaleClaim::State(SessionState::Failed))
+    );
+
+    let record = f.store.record(CoreRecord::TurnClaim);
+    record.remove().unwrap();
+    assert_eq!(input.check().unwrap(), Err(turn::StaleClaim::Changed));
+    fs::create_dir(record.path()).unwrap();
+    assert_eq!(
+        input.check().unwrap_err().to_string(),
+        "could not verify claim currency before input"
+    );
+    fs::remove_dir(record.path()).unwrap();
+    drop(lock);
+    assert!(f.store.try_lock().unwrap().is_some());
+}

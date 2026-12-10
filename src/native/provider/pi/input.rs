@@ -33,6 +33,8 @@ impl Fingerprint {
     }
 }
 
+#[cfg(windows)]
+use super::Prepared;
 use super::TurnContext;
 #[cfg(any(windows, test))]
 use super::startup_ready::valid_session_id;
@@ -41,11 +43,10 @@ use super::startup_ready::{self, WindowsInput};
 #[cfg(any(windows, test))]
 use super::turn::PendingPiTurn;
 #[cfg(windows)]
-use super::{Prepared, session_turn};
-#[cfg(windows)]
 use crate::native::clock::{Clock, SystemClock};
 #[cfg(any(windows, test))]
 use crate::native::session::Reader;
+use crate::native::session::turn::StaleClaim;
 use crate::native::terminal;
 #[cfg(any(windows, test))]
 use anyhow::Context;
@@ -111,22 +112,27 @@ pub(super) fn read_accepted(
     Ok(true)
 }
 
-#[cfg(windows)]
 pub(super) fn current(turn: &TurnContext<'_>) -> Result<()> {
-    let reader = Reader::open_unchecked(turn.directory);
-    match (session_turn::ClaimCurrency {
-        expected: Some(turn.claim_token),
-        state: session_turn::ClaimState::NotEnded,
-        tombstone: session_turn::ClaimTombstone::Refused,
-        expires: None,
-    })
-    .check(&reader)?
-    {
-        Ok(()) => {}
-        Err(session_turn::StaleClaim::Changed) => bail!("Pi turn claim retired or changed"),
+    match turn.input_claim().check()? {
+        Ok(()) => Ok(()),
+        Err(StaleClaim::Changed) => bail!("Pi turn claim retired or changed"),
         Err(_) => bail!("Pi session ended"),
     }
-    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(super) fn send_posix(
+    turn: &TurnContext<'_>,
+    path: &Path,
+    runtime: &mut impl Runtime,
+) -> terminal::TerminalSendResult {
+    current(turn).map_err(terminal::TerminalSendFailure::not_sent)?;
+    if std::time::Instant::now() >= turn.deadline {
+        return Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
+            "delivery refused: the input deadline expired"
+        )));
+    }
+    runtime.send(turn, path)
 }
 
 // Pi's input operation owns the ordering of observations. Its runtime supplies only
@@ -161,7 +167,7 @@ impl Runtime for Console {
         &mut self.clock
     }
     fn send(&mut self, turn: &TurnContext<'_>, path: &Path) -> terminal::TerminalSendResult {
-        terminal::send_file(turn.surface, path, turn.deadline)
+        terminal::send_file(turn.surface, path, turn.deadline, Some(turn.input_claim()))
     }
     #[cfg(windows)]
     fn accepted(&mut self, turn: &TurnContext<'_>, fingerprint: &Fingerprint) -> Result<bool> {

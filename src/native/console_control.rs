@@ -43,6 +43,7 @@ enum Operation {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SendMode {
     ProviderDefault,
+    ClaimedDefault,
     Submit(NonZeroUsize),
     TextOnly,
 }
@@ -59,7 +60,7 @@ impl SendMode {
     #[cfg(windows)]
     fn override_count(self) -> Option<usize> {
         match self {
-            Self::ProviderDefault => None,
+            Self::ProviderDefault | Self::ClaimedDefault => None,
             Self::TextOnly => Some(0),
             Self::Submit(count) => Some(count.get()),
         }
@@ -90,7 +91,7 @@ fn decode_arguments(rest: &[String]) -> Result<(String, ConsoleControlRequest)> 
     require_valid_session_id(id)?;
     if !matches!(
         action.as_str(),
-        "send" | "close" | "screen" | "dialog" | "window"
+        "send" | "send-claimed" | "close" | "screen" | "dialog" | "window"
     ) {
         bail!("unsupported native console action: {action}");
     }
@@ -115,6 +116,13 @@ fn decode_arguments(rest: &[String]) -> Result<(String, ConsoleControlRequest)> 
                         .transpose()
                         .context("invalid native console control arguments")?,
                 ),
+                input_name: input.clone(),
+                timeout: timeout(timeout_ms)?,
+            }
+        }
+        ("send-claimed", [input, timeout_ms]) if valid_pending_prompt_name(input) => {
+            Operation::Send {
+                mode: SendMode::ClaimedDefault,
                 input_name: input.clone(),
                 timeout: timeout(timeout_ms)?,
             }
@@ -155,7 +163,11 @@ fn encode_arguments(id: &str, request: &ConsoleControlRequest) -> Vec<OsString> 
             timeout,
             mode,
         } => (
-            "send",
+            if *mode == SendMode::ClaimedDefault {
+                "send-claimed"
+            } else {
+                "send"
+            },
             Some(input_name),
             Some(*timeout),
             mode.override_count(),
@@ -179,12 +191,14 @@ pub(in crate::native) enum ResolvedAction {
     Screen,
     Send {
         input: PathBuf,
+        claimed: bool,
         submit_count: usize,
         newline: terminal::ConsoleNewline,
         timeout: Duration,
     },
     Dialog {
         input: PathBuf,
+        timeout: Duration,
     },
     Window {
         timeout: Duration,
@@ -269,13 +283,18 @@ fn resolve_action(
                     });
             ResolvedAction::Send {
                 input: input_path(&input_name),
+                claimed: mode == SendMode::ClaimedDefault,
                 submit_count: mode.override_count().unwrap_or(submit_count),
                 newline,
                 timeout,
             }
         }
-        Operation::Dialog { input_name, .. } => ResolvedAction::Dialog {
+        Operation::Dialog {
+            input_name,
+            timeout,
+        } => ResolvedAction::Dialog {
             input: input_path(&input_name),
+            timeout,
         },
         Operation::Window { timeout } => ResolvedAction::Window { timeout },
         Operation::Close => ResolvedAction::Close,

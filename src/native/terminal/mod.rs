@@ -728,10 +728,13 @@ pub(super) fn send_file(
     session: &TerminalSession,
     prompt_path: &Path,
     deadline: Instant,
+    #[cfg_attr(not(windows), allow(unused_variables))] claim: Option<
+        super::delivery::InputClaim<'_>,
+    >,
 ) -> TerminalSendResult {
     #[cfg(windows)]
     {
-        windows_dispatch::send_file(windows_installed(), session, prompt_path, deadline)
+        windows_dispatch::send_file(windows_installed(), session, prompt_path, deadline, claim)
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -1037,6 +1040,7 @@ mod tests {
             &macos_test_iterm_session(),
             std::path::Path::new("/private/tmp/agent-bridge-expired-prompt"),
             std::time::Instant::now(),
+            None,
         )
         .unwrap_err();
 
@@ -1055,6 +1059,7 @@ mod tests {
             &macos_test_iterm_session(),
             &path,
             std::time::Instant::now() + std::time::Duration::from_secs(1),
+            None,
         )
         .unwrap_err();
 
@@ -1099,7 +1104,7 @@ mod tests {
         let handle = absent_windows_herdr_handle();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let missing = "no Herdr Core is running";
-        let failure = super::send_file(&handle, &prompt, deadline).unwrap_err();
+        let failure = super::send_file(&handle, &prompt, deadline, None).unwrap_err();
         assert!(!failure.delivery_may_have_occurred());
         assert!(format!("{:#}", failure.error()).contains(missing));
         let error = super::read_screen(&handle, deadline).unwrap_err();

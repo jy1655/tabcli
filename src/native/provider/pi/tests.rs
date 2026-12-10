@@ -31,10 +31,7 @@ fn declared_transports_preserve_framing_and_pending_cleanup() {
     initial.claim_token = &pending.claim_token;
     let prepared = initial_transport.prepare(&initial).unwrap();
     let before = std::fs::read(directory.path().join(PENDING_TURN_FILE)).unwrap();
-    assert_eq!(
-        prepared.prompt,
-        terminal_initial_prompt(directory.path(), initial.prompt).unwrap()
-    );
+    assert_eq!(prepared.prompt, terminal_initial_prompt(&initial).unwrap());
     assert!(prepared.correlation_id.is_none());
     initial_transport.discard_prepared(&initial, Some(&prepared));
     assert_eq!(

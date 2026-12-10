@@ -10,6 +10,7 @@ use super::{
     CloseOutcome, GuardedDialogInput, OsTerminals, TerminalKind, TerminalSendFailure,
     TerminalSendResult, TerminalSession,
 };
+use crate::native::delivery::InputClaim;
 use anyhow::{Result, bail};
 use std::{
     path::Path,
@@ -37,6 +38,7 @@ pub(in crate::native) trait WindowsTerminalAdapter {
         session: &TerminalSession,
         prompt_path: &Path,
         deadline: Instant,
+        claim: Option<InputClaim<'_>>,
     ) -> TerminalSendResult;
     fn read_screen(&self, session: &TerminalSession, deadline: Instant) -> Result<String>;
     // A kind that declares this refusal in its registration is refused by the shared
@@ -173,12 +175,13 @@ pub(in crate::native::terminal) fn send_file(
     session: &TerminalSession,
     prompt_path: &Path,
     deadline: Instant,
+    claim: Option<InputClaim<'_>>,
 ) -> TerminalSendResult {
     // Nothing is sent to a kind without an adapter.
     adapters
         .adapter(session.kind)
         .map_err(TerminalSendFailure::not_sent)?
-        .send_file(session, prompt_path, deadline)
+        .send_file(session, prompt_path, deadline, claim)
 }
 
 // The declared refusals answer before any adapter is looked up.

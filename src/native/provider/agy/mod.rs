@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod delivery;
 mod diagnostics;
@@ -154,16 +154,14 @@ impl crate::native::consent::LaunchDialogPolicy for AgyDialogPolicy<'_> {
 const AGY_REOPEN_UNSUPPORTED: &str = "reopen unsupported: Agy exposes no verifiable ownership evidence for a conversation (presence locks are not held by the running process) and its transcript monitor binds only to a newly created conversation";
 
 fn send_initial_prompt<R: Runtime>(
-    session: &terminal::TerminalSession,
+    turn: &TurnContext<'_>,
     prompt_path: &Path,
-    deadline: Instant,
     runtime: &mut R,
 ) -> terminal::TerminalSendResult {
     if cfg!(windows) {
         deliver_terminal_turn(
-            session,
+            turn,
             prompt_path,
-            deadline,
             Some(WINDOWS_STARTUP_READINESS_TIMING),
             runtime,
         )
@@ -171,34 +169,36 @@ fn send_initial_prompt<R: Runtime>(
         // Unreachable while the initial Transport is `LAUNCH_ARGUMENT` off
         // Windows; kept as the plain paste so the transport decision stays in one
         // place.
-        runtime.split().1.send(session, prompt_path, deadline)
+        let (clock, io) = runtime.split();
+        delivery::check_before_input(turn.input_claim(), turn.deadline, clock)
+            .map_err(terminal::TerminalSendFailure::not_sent)?;
+        io.send(turn, prompt_path)
     }
 }
 
-fn terminal_initial_prompt(directory: &Path, prompt: &str) -> Result<String> {
-    let pending =
-        read_pending_turn(directory)?.context("Agy initial turn correlation state is missing")?;
-    terminal_correlated_prompt(prompt, &pending, cfg!(windows))
+fn terminal_initial_prompt(turn: &TurnContext<'_>) -> Result<String> {
+    let pending = read_pending_turn(turn.directory)?
+        .context("Agy initial turn correlation state is missing")?;
+    delivery::check_pending_claim(&pending, turn.input_claim())?;
+    terminal_correlated_prompt(turn.prompt, &pending, cfg!(windows))
 }
 
 fn send_terminal_follow_up<R: Runtime>(
-    session: &terminal::TerminalSession,
+    turn: &TurnContext<'_>,
     prompt_path: &Path,
-    deadline: Instant,
     runtime: &mut R,
 ) -> terminal::TerminalSendResult {
     if cfg!(windows) {
         // The Windows initial paste already waited for startup readiness, so a
         // follow-up waits only for the trust evidence, as every paste does, then takes its
         // receipt offset and pastes.
-        deliver_terminal_turn(session, prompt_path, deadline, None, runtime)
+        deliver_terminal_turn(turn, prompt_path, None, runtime)
     } else {
         // Argument prompts run behind the trust dialog; each macOS follow-up needs trust, readiness
         // and a receipt before it can count as delivered. See AGENTS.md, Current Agy Boundary.
         deliver_terminal_turn(
-            session,
+            turn,
             prompt_path,
-            deadline,
             Some(MACOS_FOLLOW_UP_READINESS_TIMING),
             runtime,
         )
@@ -235,15 +235,14 @@ impl<R: Runtime> Transport for AgyInitialPaste<R> {
     }
     fn prepare(&self, turn: &TurnContext<'_>) -> Result<Prepared> {
         Ok(Prepared {
-            prompt: terminal_initial_prompt(turn.directory, turn.prompt)?,
+            prompt: terminal_initial_prompt(turn)?,
             correlation_id: None,
         })
     }
     fn send(&self, turn: &TurnContext<'_>, _: &Prepared, file: Option<&Path>) -> Outcome {
         send_initial_prompt(
-            turn.surface,
+            turn,
             file.expect("surface transport has a prompt file"),
-            turn.deadline,
             &mut *self.runtime.borrow_mut(),
         )
         .into()
@@ -283,9 +282,8 @@ impl<R: Runtime> Transport for AgyPaste<R> {
     }
     fn send(&self, turn: &TurnContext<'_>, _: &Prepared, file: Option<&Path>) -> Outcome {
         send_terminal_follow_up(
-            turn.surface,
+            turn,
             file.expect("surface transport has a prompt file"),
-            turn.deadline,
             &mut *self.runtime.borrow_mut(),
         )
         .into()

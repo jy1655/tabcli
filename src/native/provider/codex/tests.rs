@@ -75,10 +75,7 @@ fn declared_transports_preserve_framing_and_pending_cleanup() {
     install_pending_turn(directory.path(), initial.claim_token).unwrap();
     let before = std::fs::read(directory.path().join(PENDING_TURN_FILE)).unwrap();
     let prepared = CodexInitialPaste.prepare(&initial).unwrap();
-    assert_eq!(
-        prepared.prompt,
-        terminal_initial_prompt(directory.path(), initial.prompt).unwrap()
-    );
+    assert_eq!(prepared.prompt, terminal_initial_prompt(&initial).unwrap());
     assert!(prepared.correlation_id.is_none());
     CodexInitialPaste.discard_prepared(&initial, Some(&prepared));
     assert_eq!(

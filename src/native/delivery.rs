@@ -76,6 +76,30 @@ pub(super) struct TurnContext<'a> {
     pub prompt: &'a str,
     pub deadline: Instant,
 }
+impl<'a> TurnContext<'a> {
+    pub fn input_claim(&self) -> InputClaim<'a> {
+        InputClaim {
+            directory: self.directory,
+            token: self.claim_token,
+        }
+    }
+}
+
+/// An advisory view of the exact Claim Delivery holds. It acquires no lifecycle authority.
+#[derive(Clone, Copy)]
+pub(super) struct InputClaim<'a> {
+    pub directory: &'a Path,
+    pub token: &'a str,
+}
+
+impl InputClaim<'_> {
+    pub fn check(self) -> Result<std::result::Result<(), turn::StaleClaim>> {
+        turn::ClaimCurrency::input(self.token, None)
+            .check(&Reader::open_unchecked(self.directory))
+            .context("could not verify claim currency before input")
+    }
+}
+
 pub(super) struct Prepared {
     pub prompt: String,
     pub correlation_id: Option<String>,

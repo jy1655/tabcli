@@ -5,10 +5,12 @@ use super::turn::{PendingAgyTurn, read_pending_turn};
 use super::{AGY_LOG_FILE, INPUT_RECEIPT_WINDOW, STARTUP_POLL_INTERVAL};
 
 use crate::native::consent::Environment;
+use crate::native::delivery::{InputClaim, TurnContext};
+use crate::native::session::turn::StaleClaim;
 use crate::native::session::{Reader, RecordReader, Store};
 use crate::native::terminal;
-use anyhow::{Context, Result, ensure};
-use std::path::{Path, PathBuf};
+use anyhow::{Context, Result, bail, ensure};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 // Paste only after exact trust, per-process customization load, startup and quiet log evidence.
@@ -33,15 +35,9 @@ pub(super) fn read_log_bytes(log_path: &Path) -> Result<Option<Vec<u8>>> {
 // Agy owns these effects; the gates borrow clock and I/O independently so each
 // poll remains a fresh read. Trust deliberately keeps its real store/log reads.
 pub(super) trait Io {
-    fn session_directory(&mut self, session: &terminal::TerminalSession) -> Result<PathBuf>;
     fn environment(&mut self) -> Environment;
     fn read_log(&mut self, path: &Path) -> Result<Option<Vec<u8>>>;
-    fn send(
-        &mut self,
-        session: &terminal::TerminalSession,
-        prompt: &Path,
-        deadline: Instant,
-    ) -> terminal::TerminalSendResult;
+    fn send(&mut self, turn: &TurnContext<'_>, prompt: &Path) -> terminal::TerminalSendResult;
 }
 
 pub(super) trait Runtime {
@@ -74,22 +70,19 @@ impl Runtime for Console {
 
 pub(super) struct ConsoleIo;
 impl Io for ConsoleIo {
-    fn session_directory(&mut self, session: &terminal::TerminalSession) -> Result<PathBuf> {
-        session_directory_of(session)
-    }
     fn environment(&mut self) -> Environment {
         Environment::current()
     }
     fn read_log(&mut self, path: &Path) -> Result<Option<Vec<u8>>> {
         read_log_bytes(path)
     }
-    fn send(
-        &mut self,
-        session: &terminal::TerminalSession,
-        prompt: &Path,
-        deadline: Instant,
-    ) -> terminal::TerminalSendResult {
-        terminal::send_file(session, prompt, deadline)
+    fn send(&mut self, turn: &TurnContext<'_>, prompt: &Path) -> terminal::TerminalSendResult {
+        terminal::send_file(
+            turn.surface,
+            prompt,
+            turn.deadline,
+            Some(turn.input_claim()),
+        )
     }
 }
 
@@ -103,17 +96,18 @@ struct PreparedTerminalTurn<'a> {
 
 impl<'a> PreparedTerminalTurn<'a> {
     fn prepare_with<R>(
-        directory: &'a Path,
+        claim: InputClaim<'a>,
         runtime: &mut R,
         trust: impl FnOnce(&mut R) -> Result<()>,
         readiness: impl FnOnce(&mut R) -> Result<usize>,
     ) -> Result<Self> {
         trust(runtime)?;
         let pending =
-            read_pending_turn(directory)?.context("Agy turn correlation state is missing")?;
+            read_pending_turn(claim.directory)?.context("Agy turn correlation state is missing")?;
+        check_pending_claim(&pending, claim)?;
         let pre_paste_len = readiness(runtime)?;
         Ok(Self {
-            directory,
+            directory: claim.directory,
             pending,
             pre_paste_len,
         })
@@ -128,7 +122,7 @@ impl<'a> PreparedTerminalTurn<'a> {
         self,
         terminal: &str,
         runtime: &mut R,
-        at_dispatch: impl FnOnce() -> Result<()>,
+        at_dispatch: impl FnOnce(&mut R) -> Result<()>,
         send: impl FnOnce(&mut R) -> terminal::TerminalSendResult,
         confirm: impl FnOnce(&mut R, &PendingAgyTurn, usize) -> terminal::TerminalSendResult,
     ) -> terminal::TerminalSendResult {
@@ -150,27 +144,24 @@ impl<'a> PreparedTerminalTurn<'a> {
 // already passed startup readiness in its initial paste and skips only that wait; all other
 // pastes also wait for readiness before preparing the turn.
 pub(super) fn deliver_terminal_turn<R: Runtime>(
-    session: &terminal::TerminalSession,
+    turn: &TurnContext<'_>,
     prompt_path: &Path,
-    deadline: Instant,
     readiness: Option<ReadinessTiming>,
     runtime: &mut R,
 ) -> terminal::TerminalSendResult {
     use terminal::TerminalSendFailure;
-    let directory = runtime
-        .split()
-        .1
-        .session_directory(session)
-        .map_err(TerminalSendFailure::not_sent)?;
-    let log_path = Reader::open_unchecked(&directory)
+    let claim = turn.input_claim();
+    let directory = claim.directory;
+    let deadline = turn.deadline;
+    let log_path = Reader::open_unchecked(directory)
         .private(AGY_LOG_FILE)
         .path()
         .to_owned();
     let env = runtime.split().1.environment();
     let prepared = PreparedTerminalTurn::prepare_with(
-        &directory,
+        claim,
         runtime,
-        |runtime| wait_for_workspace_trust(&directory, deadline, &env, runtime.split().0),
+        |runtime| wait_for_workspace_trust(claim, deadline, &env, runtime.split().0),
         |runtime| {
             let (clock, io) = runtime.split();
             // The receipt offset and the very contents it was measured on, from one read: the
@@ -179,7 +170,10 @@ pub(super) fn deliver_terminal_turn<R: Runtime>(
             let (offset, qualifying) = if let Some(timing) = readiness {
                 // No later log read may replace the gate's receipt offset.
                 wait_for_startup_readiness_observed(
-                    &mut || io.read_log(&log_path),
+                    &mut || {
+                        check_input_claim(claim)?;
+                        io.read_log(&log_path).context("Agy startup readiness could not be observed")
+                    },
                     deadline,
                     timing,
                     STARTUP_POLL_INTERVAL,
@@ -191,6 +185,7 @@ pub(super) fn deliver_terminal_turn<R: Runtime>(
                     .context("Agy log could not be read before the console paste")?;
                 (follow_up_pre_paste_offset(log.as_deref())?, log)
             };
+            check_input_claim(claim)?;
             // This process's own load line, in the very contents whose length is the receipt
             // offset: a replaced or rotated log that lost it supplies no offset.
             ensure!(
@@ -205,11 +200,14 @@ pub(super) fn deliver_terminal_turn<R: Runtime>(
     )
     .map_err(TerminalSendFailure::not_sent)?;
     prepared.deliver(
-        session.kind.as_str(),
+        turn.surface.kind.as_str(),
         runtime,
         // The trust is consumed here, after every wait and immediately before the paste.
-        || trust_at_dispatch(&directory, &env),
-        |runtime| runtime.split().1.send(session, prompt_path, deadline),
+        |runtime| {
+            trust_at_dispatch(directory, &env)?;
+            check_before_input(claim, deadline, runtime.split().0)
+        },
+        |runtime| runtime.split().1.send(turn, prompt_path),
         |runtime, pending, pre_paste_len| {
             let (clock, io) = runtime.split();
             // The composer after an unconfirmed paste is unknown; never paste again.
@@ -244,7 +242,7 @@ fn trace_terminal_delivery<R, A, S, C>(
     confirm: C,
 ) -> terminal::TerminalSendResult
 where
-    A: FnOnce() -> Result<()>,
+    A: FnOnce(&mut R) -> Result<()>,
     S: FnOnce(&mut R) -> terminal::TerminalSendResult,
     C: FnOnce(&mut R) -> terminal::TerminalSendResult,
 {
@@ -257,7 +255,7 @@ where
         "paste_returned_unix_ms":null, "receipt_finished_unix_ms":null, "error":null,
     });
     let _ = record.write_json(&trace);
-    let result = match at_dispatch() {
+    let result = match at_dispatch(runtime) {
         Err(error) => Err(terminal::TerminalSendFailure::not_sent(error)),
         Ok(()) => {
             trace["paste_started_unix_ms"] =
@@ -292,12 +290,35 @@ fn follow_up_pre_paste_offset(log: Option<&[u8]>) -> Result<usize> {
     )
 }
 
-fn session_directory_of(session: &terminal::TerminalSession) -> Result<PathBuf> {
-    let id = session
-        .managed_session_id
-        .as_deref()
-        .context("Agy terminal handle is missing its managed session binding")?;
-    Reader::session_directory(id)
+pub(super) fn check_pending_claim(pending: &PendingAgyTurn, claim: InputClaim<'_>) -> Result<()> {
+    ensure!(
+        pending.claim_token == claim.token,
+        "Agy pending turn does not identify this delivery claim; the prompt was not pasted"
+    );
+    Ok(())
+}
+
+pub(super) fn check_input_claim(claim: InputClaim<'_>) -> Result<()> {
+    match claim.check()? {
+        Ok(()) => Ok(()),
+        Err(StaleClaim::Changed) => {
+            bail!("Agy turn claim changed or retired; the prompt was not pasted")
+        }
+        Err(_) => bail!("Agy session ended; the prompt was not pasted"),
+    }
+}
+
+pub(super) fn check_before_input(
+    claim: InputClaim<'_>,
+    deadline: Instant,
+    clock: &mut impl Clock,
+) -> Result<()> {
+    check_input_claim(claim)?;
+    ensure!(
+        clock.now() < deadline,
+        "delivery refused: the input deadline expired"
+    );
+    Ok(())
 }
 
 pub(super) fn input_receipt_window_end(now: Instant, deadline: Instant) -> Instant {

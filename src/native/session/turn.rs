@@ -77,7 +77,16 @@ pub(in crate::native) struct ClaimCurrency<'a> {
     pub(in crate::native) expires: Option<u128>,
 }
 
-impl ClaimCurrency<'_> {
+impl<'a> ClaimCurrency<'a> {
+    pub(in crate::native) fn input(expected: &'a str, expires: Option<u128>) -> Self {
+        Self {
+            expected: Some(expected),
+            state: ClaimState::NotEnded,
+            tombstone: ClaimTombstone::Refused,
+            expires,
+        }
+    }
+
     /// Caller holds the lifecycle lock, or explicitly accepts an advisory observation.
     pub(in crate::native) fn check(
         &self,
