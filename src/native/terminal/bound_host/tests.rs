@@ -385,43 +385,10 @@ fn a_tmux_handoff_failure_is_logged_without_a_host_record() {
     );
 }
 
-// Every kind whose host runs the admission, and the Windows console, whose host does not.
-#[cfg(unix)]
-const KINDS: [TerminalKind; 8] = [
-    TerminalKind::Herdr,
-    TerminalKind::Tmux,
-    TerminalKind::Iterm2,
-    TerminalKind::WezTerm,
-    TerminalKind::AppleTerminal,
-    TerminalKind::Ghostty,
-    TerminalKind::Warp,
-    TerminalKind::WindowsConsole,
-];
-
-// The launch hosts whose admission the launcher runs before it opens a surface: the hosts
-// this platform runs, which run as this process's account (tmux), an account TAB does not
-// attest (the macOS applications) or the core's (Herdr, judged here only for what needs no
-// account, and by the adapter for the rest on the connection that creates the terminal). A
-// host this platform cannot run judges nothing, so an unsupported surface keeps its own
-// refusal.
-#[cfg(unix)]
-fn judged_by_the_launcher(kind: TerminalKind) -> bool {
-    match kind {
-        TerminalKind::Tmux => cfg!(target_os = "linux"),
-        TerminalKind::Iterm2
-        | TerminalKind::WezTerm
-        | TerminalKind::AppleTerminal
-        | TerminalKind::Ghostty
-        | TerminalKind::Warp => cfg!(target_os = "macos"),
-        TerminalKind::Herdr => true,
-        TerminalKind::WindowsConsole => false,
-    }
-}
-
-// The launcher's check is the host's own admission: it refuses exactly the directories that
-// admission refuses, with the host's reason, for a host this platform runs and whose account
-// is not another process's; any other kind is not judged here. (A read that fails other than
-// by the directory's absence is left to the host:
+// The launcher's check is the host's own admission: for every kind the launcher judges
+// (`judged_by_the_launcher`), it refuses exactly the directories that admission refuses, with
+// the host's reason; any other kind is not judged here. (A read that fails other than by the
+// directory's absence is left to the host:
 // `a_session_directory_the_launcher_cannot_read_is_left_to_the_launch_host`.)
 #[cfg(unix)]
 #[test]
@@ -447,13 +414,13 @@ fn the_launcher_refuses_exactly_what_the_launch_host_would_refuse() {
         &missing,
         Path::new("session-relative"),
     ] {
-        for kind in KINDS {
+        for kind in TerminalKind::ALL {
             let spec = BoundHostSpec {
                 name: kind.display_name(),
             };
             let host = run_bound_host(directory, &spec, |_| Ok(()));
             let launcher = refuse_before_launch(directory, kind);
-            if !judged_by_the_launcher(kind) {
+            if judged_by_the_launcher(kind).is_none() {
                 launcher.unwrap();
                 continue;
             }
@@ -504,7 +471,7 @@ fn a_session_directory_the_launcher_cannot_read_is_left_to_the_launch_host() {
         run_bound_host(&directory, &spec, |_| Ok(())).unwrap_err()
     );
     assert!(host.starts_with("no such Herdr launch directory"), "{host}");
-    for kind in KINDS {
+    for kind in TerminalKind::ALL {
         refuse_before_launch(&directory, kind).unwrap();
     }
     let own = HostAccount::of_uid(unsafe { libc::geteuid() });
@@ -650,12 +617,12 @@ fn a_session_directory_that_cannot_be_sent_as_text_is_refused_before_any_surface
 #[test]
 fn the_launcher_judges_tmux_for_this_process_and_herdr_without_an_account() {
     assert!(matches!(
-        super::judged_by_the_launcher(TerminalKind::Herdr),
+        judged_by_the_launcher(TerminalKind::Herdr),
         Some(Judged::AccountUnknown)
     ));
     if cfg!(target_os = "linux") {
         assert!(matches!(
-            super::judged_by_the_launcher(TerminalKind::Tmux),
+            judged_by_the_launcher(TerminalKind::Tmux),
             Some(Judged::Own)
         ));
     }
@@ -683,47 +650,6 @@ fn a_tmux_pane_host_is_given_the_bytes_of_a_directory_that_is_not_text() {
             directory.display()
         )
     );
-}
-
-// Temporary: the registration's readers give, for every kind on this OS, what the per-kind
-// tables they replaced gave (copied verbatim from `bound_host.rs` at 5ea6d9b). Removed before
-// merge, so that no second table stays in the tree.
-#[test]
-fn the_registration_judges_as_the_table_it_replaced() {
-    fn label(judged: Option<Judged<'_>>) -> Option<&'static str> {
-        judged.map(|judged| match judged {
-            Judged::Own => "own",
-            Judged::For(_) => "for",
-            Judged::AccountUnknown => "account unknown",
-        })
-    }
-    fn table_judged_by_the_launcher(kind: TerminalKind) -> Option<Judged<'static>> {
-        match kind {
-            TerminalKind::Tmux => cfg!(target_os = "linux").then_some(Judged::Own),
-            TerminalKind::Iterm2
-            | TerminalKind::WezTerm
-            | TerminalKind::AppleTerminal
-            | TerminalKind::Ghostty
-            | TerminalKind::Warp => cfg!(target_os = "macos").then_some(Judged::AccountUnknown),
-            TerminalKind::Herdr => Some(Judged::AccountUnknown),
-            TerminalKind::WindowsConsole => None,
-        }
-    }
-    const fn table_sends_directory_as_text(kind: TerminalKind) -> bool {
-        !matches!(kind, TerminalKind::Tmux | TerminalKind::WindowsConsole)
-    }
-    for kind in TerminalKind::ALL {
-        let registration = (
-            label(super::judged_by_the_launcher(kind)),
-            super::sends_directory_as_text(kind),
-        );
-        let table = (
-            label(table_judged_by_the_launcher(kind)),
-            table_sends_directory_as_text(kind),
-        );
-        eprintln!("{kind:?}: registration {registration:?}, table {table:?}");
-        assert_eq!(registration, table, "{kind:?}");
-    }
 }
 
 // A macOS terminal application's host is given its session directory as text.

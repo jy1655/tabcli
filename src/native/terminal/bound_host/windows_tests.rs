@@ -160,10 +160,10 @@ fn a_junction_or_a_file_is_never_a_session_directory() {
     );
 }
 
-// Windows runs one bound host, Herdr's, which runs as its core: the launcher judges no kind
-// itself, and the Herdr adapter judges a directory that another account can change for the
-// core's account. Without that account only the path is judged: a real directory, never a
-// junction; who may change it is left to the host.
+// Windows runs one bound host, Herdr's, which runs as its core: the launcher judges it only
+// for what needs no account, and the Herdr adapter judges a directory that another account can
+// change for the core's account. Without that account only the path is judged: a real
+// directory, never a junction; who may change it is left to the host.
 #[test]
 fn the_herdr_check_refuses_a_directory_the_launch_host_would_refuse() {
     let root = tempfile::tempdir().unwrap();
