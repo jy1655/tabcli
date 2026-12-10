@@ -249,18 +249,28 @@ fn unreadable_evidence_below_a_parent_repository_stays_unreadable() {
             UNVERIFIED
         );
         std::fs::remove_file(&git).unwrap();
-        // The folder's own `.git` cannot be inspected: the folder is not searchable (for a user
-        // other than root).
+        // A folder without search permission: the answer follows what this process can see of
+        // the folder's own `.git`. A process that may not search it gets the I/O error; one that
+        // may search it anyway (root, for example) sees no `.git` there, and the parent repository
+        // sets the scope.
         std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let probe = std::fs::symlink_metadata(&git).map_err(|error| error.kind());
         let answer = consent_target(&workspace, &env);
         std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(
-            answer
-                .unwrap_err()
-                .downcast_ref::<std::io::Error>()
-                .map(std::io::Error::kind),
-            Some(std::io::ErrorKind::PermissionDenied)
-        );
+        match probe {
+            Err(std::io::ErrorKind::PermissionDenied) => assert_eq!(
+                answer
+                    .unwrap_err()
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::PermissionDenied)
+            ),
+            Err(std::io::ErrorKind::NotFound) => assert_eq!(
+                answer.unwrap(),
+                consent::ConsentTarget::Excludes(PARENT_SCOPE.to_owned())
+            ),
+            probe => panic!("the folder's own .git was observed as {probe:?}"),
+        }
     }
 }
 
