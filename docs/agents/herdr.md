@@ -103,7 +103,7 @@
   (below), the refusal writes nothing: the status, the Claim and the launch log stay as they
   were (for example a `Launching` status and the `launch_pending` line TAB wrote when the launch
   began), and the returned error holds the refusal. On established facts the refusal settles the
-  launch through the existing settlement (`fail_locked`, as in 0.4.49) with a fixed reason that
+  launch with a fixed reason that
   names no path (`terminal launch failed: the Herdr launch host would refuse the session
   directory; no surface handle was recorded and no prompt was sent`): it writes the failed status
   with that reason, then releases the Claim, then appends the same line to the launch log. An
@@ -128,11 +128,11 @@
   ordinary poll's reading that it requires is read without its write: a launch-host Record's
   failure (`input_flush_failed`, `launch_shell_exec_failed`) is left to the ordinary poll to
   publish, and a Record that cannot be read is no evidence (`host_record_pending`). Then the
-  launch fails through the deadline's settlement (`settle_locked`). A deferred decision writes
+  launch fails through the same settlement as a launch deadline. A deferred decision writes
   nothing and returns the wait to its ordinary polling, as in 0.4.49, while the launch budget
   lasts, also when the receipt's deadline deferred it (that deadline is not the launch
-  deadline). A terminal the core then reports absent is handled by the ordinary settlement
-  (`settle`), as in 0.4.49: it keeps a confirmed or ended outcome it reads under the lock, can
+  deadline). If the core reports the terminal absent, ordinary settlement keeps a confirmed
+  or ended outcome it reads under the lock, can
   return a record error, and uses the disappeared-surface reason for a launch that is still
   pending and that it can settle. Finished-terminal probes that keep deferring leave the launch
   to the ordinary poll and its deadline. On a completed settlement the Session records the
@@ -184,17 +184,10 @@
   successful close without a terminal handle writes its closed record and status without that
   error. The returned refusal keeps the directory, the error of a completed finished-terminal
   settlement keeps the terminal and the launch log's path, and reopen's refusal record can keep
-  that full error as its detail (`record_failed_launch`), as for a failed launch since 0.4.49.
-  Reopen can copy that detail into the status error of a refused launch still launching with
-  its Claim in two places: the original `reopen` command itself, which passes the detail to
-  `fence_failed_start` once it gets the lifecycle lock (`fail_reopen_launch`, after
-  `record_failed_launch`), for example when a reader held the lock through the refusal's
-  deadline and then released it; and a later reopen of the same source
-  (`retry_interrupted_launch_fence`, through `retry_failed_start_fence`). Whether reopen
-  copies it is decided by `fence_failed_start_locked` when reopen holds the lock, not by the
-  refusal or by lock contention: it can copy the detail when it finds `Launching` with the
-  matching Claim and otherwise copies nothing, so a repair that settles the launch and
-  releases its Claim first keeps its own failed status.
+  that full error as its detail. The original Reopen or a later Reopen of the same source
+  can copy the detail into the child status only when it finds `Launching` with the matching
+  Claim under the lifecycle lock. A Repair that settles the launch and releases its Claim
+  first keeps its own failed status.
 - On Linux and Windows, `bound_host` logs a startup-input flush or launch-shell start
   failure before attempting to record it. Publication requires the host's live birth to
   match the birth in its proven binding and rechecks the pending Claim and exact Surface

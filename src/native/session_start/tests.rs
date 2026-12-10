@@ -451,7 +451,7 @@ fn a_start_failure_without_a_receipt_records_only_the_failed_status() {
         Failure::Launch {
             deadline: Instant::now(),
             claim: &mut claim,
-            error: anyhow::anyhow!("injected receipt failure"),
+            failure: launch::StartFailure::preparation(anyhow::anyhow!("injected receipt failure")),
         },
     );
     drop(claim);
@@ -1438,7 +1438,9 @@ fn a_fenced_launch_failure_is_left_to_the_launchers_settlement() {
         Failure::Launch {
             deadline: Instant::now(),
             claim: &mut claim,
-            error: anyhow::anyhow!("startup is still holding the lifecycle lock"),
+            failure: launch::StartFailure::launcher(anyhow::anyhow!(
+                "startup is still holding the lifecycle lock"
+            )),
         },
     );
     drop(claim);

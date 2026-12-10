@@ -141,10 +141,10 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   operation for an already prepared Session. Fresh and Reopen resolution and creation finish
   before that operation; their explicit `InitialSource` implementations supply result fields,
   holder gates, and phase-specific failure handling. Consent failure remains separate from
-  launcher and Delivery failures. A Fresh launch failure before the launcher fences the
-  initial Claim is settled in `session::launch` (`settle_unfenced_start`) as a fenced launch
-  failure is; a failure after the fence keeps the launcher's own settlement, and Reopen
-  settles its launch failures itself. The launchable-spec resolution that `ask` and `reopen`
+  launcher and Delivery failures. Launch failure publication and Claim retirement use the
+  same lifecycle lock. A refused Reopen keeps its source marker until the launch records
+  and, where needed, process verification establish that the launch cannot still hold the
+  conversation. The launchable-spec resolution that `ask` and `reopen`
   share lives here. It admits the selected surface through `provider::admit_surface` before probing (refusing
   unconditionally unsupported platform/surface pairs) and again with the probed version right
   after the provider version probe (refusing surface-specific version requirements before title,

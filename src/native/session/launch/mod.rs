@@ -1,16 +1,12 @@
 //! Provider-neutral startup receipt and fencing. A terminal accepting a command is not
 //! evidence that its wrapper ran. The lifecycle lock serializes cancellation with spawn.
 use crate::native::session::primitives::unix_ms;
-use crate::native::session::state::{
-    ResidualSurface, SessionState, SessionStatus, update_status, update_status_with_residual,
-};
+use crate::native::session::state::{SessionState, SessionStatus};
 
 use crate::native::clock::Clock;
+#[cfg(test)]
 use crate::native::failure_kind::TimedOut;
-use crate::native::session::turn::{recover_pending_completion_locked, remove_turn_claim_locked};
-use crate::native::session::{
-    CoreRecord, ExistingLock, Reader, RecordReader, RecordStore, Store, record, turn,
-};
+use crate::native::session::{CoreRecord, Reader, RecordReader, RecordStore, Store, record, turn};
 use crate::native::terminal;
 use crate::native::terminal::ownership::NativeSessionOwner;
 #[cfg(unix)]
@@ -32,6 +28,25 @@ pub(in crate::native) const LOG: &str = "launch.log";
 pub(in crate::native) mod host;
 pub(in crate::native) mod launcher;
 pub(in crate::native) mod pending;
+mod settlement;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+use crate::native::session::state::ResidualSurface;
+#[cfg(test)]
+use crate::native::session::state::update_status;
+#[cfg(test)]
+pub(in crate::native) use settlement::fail;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+pub(in crate::native) use settlement::terminal_failed;
+pub(in crate::native) use settlement::{
+    FailedStartEvidence, StartFailure, StartPolicy, failed_start_evidence_locked,
+    retry_failed_start_fence, settle_start_failure, terminal_failure,
+};
+use settlement::{
+    HostDecision, fail_locked, finalize_locked, finished_before_startup, host_decision_locked,
+    settle,
+};
+#[cfg(test)]
+use settlement::{refused_before_surface, report_handoff, terminal_handoff};
 pub(in crate::native) mod wrapper;
 // The bootstrap records the wrapper exit. A wrapper also records its own settlement,
 // including an early failure that settles an ownerless pending launch.
@@ -272,534 +287,6 @@ pub(in crate::native) fn begin(
     Ok(deadline)
 }
 
-fn fail_locked(store: &Store, record: &Record, reason: &str) -> Result<()> {
-    fail_locked_with_residual(store, record, reason, None)
-}
-
-pub(in crate::native) fn fence_failed_start(
-    store: &Store,
-    expected_token: &str,
-    reason: &str,
-    deadline: Option<Instant>,
-) -> Result<()> {
-    #[cfg(test)]
-    super::primitives::close_io_test::at(super::primitives::close_io_test::Point::BeforeLock(
-        "failed launch fence",
-    ));
-    let _lock = loop {
-        let Some(deadline) = deadline else {
-            // Without a published refusal the next reopen cannot retry this fence.
-            break store.lock()?;
-        };
-        if let Some(lock) = store.try_lock()? {
-            break lock;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(remaining.min(WAIT_POLL));
-        if Instant::now() >= deadline {
-            bail!("the request deadline passed waiting for the child's lifecycle lock");
-        }
-    };
-    fence_failed_start_locked(store, expected_token, reason)
-}
-
-pub(in crate::native) fn retry_failed_start_fence(
-    store: &Store,
-    expected_token: &str,
-    reason: &str,
-) -> Result<()> {
-    let Some(_lock) = store.try_lock()? else {
-        return Ok(());
-    };
-    fence_failed_start_locked(store, expected_token, reason)
-}
-
-fn fence_failed_start_locked(store: &Store, expected_token: &str, reason: &str) -> Result<()> {
-    let status = store.status()?;
-    if status.state != SessionState::Launching
-        || turn::current_claim_token(store)?.as_deref() != Some(expected_token)
-    {
-        return Ok(());
-    }
-    let reason = status.error.map_or_else(
-        || reason.to_owned(),
-        |earlier| format!("{earlier}; {reason}"),
-    );
-    if let Ok(Some(record)) = read(store)
-        && record.claim_token == expected_token
-    {
-        return fail_locked(store, &record, &reason);
-    }
-    update_status(store.directory(), SessionState::Failed, None, Some(reason))
-}
-
-/// Settles a fresh start whose launch failed before the launcher fenced its Claim, as a
-/// fenced launch failure is settled. The Claim is fenced first, so that this settlement and
-/// not the Claim's Drop owns its release. Under the lifecycle lock, and only while the
-/// Session is still launching with this Claim current, a receipt for the Claim fails through
-/// the launch failure publication; without one, the status alone records the failure (the
-/// receipt's read error follows the launch error when the receipt cannot be read) and the
-/// Claim is released. A settlement that cannot write the failure keeps the Claim installed,
-/// so that repair past the receipt's deadline still settles it. Returns the launch error,
-/// with the settlement's own failure as context when it did not complete.
-pub(in crate::native) fn settle_unfenced_start(
-    store: &Store,
-    claim: &mut turn::Claim,
-    error: anyhow::Error,
-) -> anyhow::Error {
-    claim.fence_launch();
-    let reason = format!("{error:#}");
-    let settled = store
-        .lock()
-        .and_then(|_lock| settle_unfenced_start_locked(store, claim.token(), &reason));
-    match settled {
-        Ok(()) => error,
-        Err(settlement) => error.context(format!(
-            "the failed launch could not be settled: {settlement:#}"
-        )),
-    }
-}
-
-fn settle_unfenced_start_locked(store: &Store, token: &str, reason: &str) -> Result<()> {
-    if turn::current_claim_token(store)?.as_deref() != Some(token) {
-        return Ok(());
-    }
-    let claim_path = Reader::open_unchecked(store.directory())
-        .record(CoreRecord::TurnClaim)
-        .path()
-        .to_owned();
-    if store.status()?.state != SessionState::Launching {
-        // Another writer ended the Session first; release the Claim as its Drop would.
-        return remove_turn_claim_locked(&claim_path);
-    }
-    let reason = match read(store) {
-        Ok(Some(record)) if record.claim_token == token => {
-            return fail_locked(store, &record, reason);
-        }
-        Ok(_) => reason.to_owned(),
-        Err(receipt_error) => format!("{reason}; {receipt_error:#}"),
-    };
-    update_status(store.directory(), SessionState::Failed, None, Some(reason))?;
-    remove_turn_claim_locked(&claim_path)
-}
-
-pub(in crate::native) enum FailedStartEvidence {
-    NoUnresolvedSpawn,
-    SpawnAttempted,
-    Pending(String),
-}
-
-pub(in crate::native) fn failed_start_evidence_locked(
-    reader: &Reader,
-    expected_token: &str,
-) -> Result<FailedStartEvidence> {
-    let pending = |reason: &str| Ok(FailedStartEvidence::Pending(reason.to_owned()));
-    let state = reader.status()?.state;
-    if state.accepts_prompt() || state == SessionState::Working {
-        return pending("the session can already accept or execute prompts");
-    }
-    if turn::current_claim_token(reader)?.is_some_and(|token| token != expected_token) {
-        return pending("the current claim belongs to another request");
-    }
-    let Some(record) = read(reader)? else {
-        return pending("the failed launch has no receipt");
-    };
-    if record.claim_token != expected_token {
-        return pending("the launch receipt belongs to another claim");
-    }
-    match record.phase {
-        Phase::Pending if state.ended() => {
-            if reader
-                .record(CoreRecord::ProviderProcess)
-                .bytes()?
-                .is_none()
-            {
-                Ok(FailedStartEvidence::NoUnresolvedSpawn)
-            } else {
-                Ok(FailedStartEvidence::SpawnAttempted)
-            }
-        }
-        Phase::Pending => pending("the pending launch is not fenced by an ended status"),
-        Phase::Spawning | Phase::Spawned => Ok(FailedStartEvidence::SpawnAttempted),
-    }
-}
-
-fn fail_locked_with_residual(
-    store: &Store,
-    record: &Record,
-    reason: &str,
-    residual_surface: Option<ResidualSurface>,
-) -> Result<()> {
-    let directory = store.directory();
-    if turn::current_claim_token(&Reader::open_unchecked(directory))?.as_deref()
-        != Some(&record.claim_token)
-    {
-        return Ok(());
-    }
-    fail_current_launch_locked(store, record, reason, residual_surface, store.status()?).map(|_| ())
-}
-
-// The caller holds the lifecycle lock and verified the current Claim. Return whether
-// the failure was published or an interrupted Pending failure released its Claim.
-fn fail_current_launch_locked(
-    store: &Store,
-    record: &Record,
-    reason: &str,
-    residual_surface: Option<ResidualSurface>,
-    status: SessionStatus,
-) -> Result<bool> {
-    let directory = store.directory();
-    if status.state != SessionState::Launching {
-        if status.state == SessionState::Failed && record.phase == Phase::Pending {
-            remove_turn_claim_locked(
-                Reader::open_unchecked(directory)
-                    .record(CoreRecord::TurnClaim)
-                    .path(),
-            )?;
-            return Ok(true);
-        }
-        return Ok(false);
-    }
-    let reason = if record.phase == Phase::Spawning {
-        format!("{reason}; provider spawn is uncertain; the claim is retained, do not resend")
-    } else {
-        reason.to_owned()
-    };
-    update_status_with_residual(
-        directory,
-        SessionState::Failed,
-        None,
-        Some(reason.clone()),
-        residual_surface,
-    )?;
-    if record.phase == Phase::Pending {
-        remove_turn_claim_locked(
-            Reader::open_unchecked(directory)
-                .record(CoreRecord::TurnClaim)
-                .path(),
-        )?;
-    }
-    log(store, &reason);
-    Ok(true)
-}
-
-// The plain form, which the tests of this module and of close use.
-#[cfg(test)]
-pub(in crate::native) fn fail(store: &Store, reason: &str) -> Result<()> {
-    let Some(_lock) = store.try_lock()? else {
-        bail!("{reason}; provider startup is in progress; the claim is retained");
-    };
-    if let Some(record) = read(store)?
-        && record.phase != Phase::Spawned
-    {
-        fail_locked(store, &record, reason)?;
-    }
-    Ok(())
-}
-
-// The error returned by ask, including its JSON error rendering.
-pub(in crate::native) fn terminal_failure(
-    store: &Store,
-    token: &str,
-    error: anyhow::Error,
-    deadline: Instant,
-) -> anyhow::Error {
-    let handoff = terminal_handoff(
-        store,
-        token,
-        &error,
-        deadline,
-        &mut crate::native::clock::SystemClock,
-    );
-    let residual = error
-        .downcast_ref::<terminal::RetainedLaunchSurface>()
-        .is_some_and(|surface| surface.unverified_cleanup || handoff.is_err());
-    let error = report_handoff(error, handoff);
-    if residual && !format!("{error:#}").contains(RESIDUAL_SURFACE_MARKER) {
-        error.context(RESIDUAL_SURFACE_MARKER)
-    } else {
-        error
-    }
-}
-
-fn report_handoff(error: anyhow::Error, handoff: Result<()>) -> anyhow::Error {
-    match handoff {
-        Ok(()) => error,
-        Err(record_error) => {
-            error.context(format!("terminal launch failure handoff: {record_error:#}"))
-        }
-    }
-}
-
-#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
-pub(in crate::native) fn terminal_failed(store: &Store, error: &anyhow::Error) -> Result<()> {
-    let token = read(store)?.context("missing fixture launch")?.claim_token;
-    terminal_handoff(
-        store,
-        &token,
-        error,
-        Instant::now() + START_TIMEOUT,
-        &mut crate::native::clock::SystemClock,
-    )
-}
-
-fn terminal_handoff(
-    store: &Store,
-    token: &str,
-    error: &anyhow::Error,
-    deadline: Instant,
-    clock: &mut dyn Clock,
-) -> Result<()> {
-    let Some(retained) = error.downcast_ref::<terminal::RetainedLaunchSurface>() else {
-        return if let Some(refusal) = error.downcast_ref::<terminal::DirectoryRefusal>() {
-            refused_before_surface(store, token, &refusal.recorded(), deadline, clock)
-        } else {
-            settle_open_failure(store, token, error, deadline, clock)
-        };
-    };
-    let reason = format!("terminal launch failed: {error:#}");
-    let _lock = store.lock()?;
-    let evidence = (|| -> Result<_> {
-        Ok((
-            store.status()?,
-            read(store)?,
-            turn::current_claim_token(store)?,
-            store.closed_if_present()?,
-        ))
-    })();
-    let (status, record, claim, closed) = match evidence {
-        Ok(evidence) => evidence,
-        Err(error) => {
-            let message = format!(
-                "{reason}; exact retained surface={:?}; {RESIDUAL_SURFACE_MARKER}; launch handoff evidence could not be read: {error:#}",
-                retained.surface
-            );
-            // Failed evidence grants no bind or lifecycle transition. Preserve the
-            // residual warning if the status/tombstone can still be read and amended.
-            store
-                .record_residual_surface(&message)
-                .with_context(|| message.clone())?;
-            bail!("{message}");
-        }
-    };
-    if claim.as_deref().is_some_and(|current| current != token)
-        || record
-            .as_ref()
-            .is_some_and(|record| record.claim_token != token)
-    {
-        bail!(
-            "the session is no longer owned by this launch; exact retained surface={:?}; {RESIDUAL_SURFACE_MARKER}; {reason}",
-            retained.surface
-        );
-    }
-    let owns_claim = record
-        .as_ref()
-        .is_some_and(|record| claim.as_deref() == Some(record.claim_token.as_str()));
-    if status.state != SessionState::Launching || !owns_claim || closed.is_some() {
-        let disposition = if status.state == SessionState::Closed || closed.is_some() {
-            "the session was closed during the launch"
-        } else {
-            "the session is no longer owned by this launch"
-        };
-        let message = format!(
-            "{disposition}; exact retained surface={:?}; {RESIDUAL_SURFACE_MARKER}; {reason}",
-            retained.surface
-        );
-        log(store, &message);
-        // Diagnostic-only amendment: never bind or reopen a cancelled launch. The
-        // tombstone must carry the warning too, or later status convergence erases it.
-        // Preserve state, generation, timestamps and exit code under the status lock.
-        store
-            .record_residual_surface(&message)
-            .with_context(|| message.clone())?;
-        bail!("{message}");
-    }
-    let mut surface = retained.surface.clone();
-    surface.managed_session_id = Some(
-        store
-            .directory()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("session directory has no session id")?
-            .to_owned(),
-    );
-    let persisted = store.write_terminal(&surface);
-    let residual =
-        (retained.unverified_cleanup || persisted.is_err()).then_some(ResidualSurface::Unverified);
-    let reason = if residual.is_some() && !reason.contains(RESIDUAL_SURFACE_MARKER) {
-        format!("{reason}; {RESIDUAL_SURFACE_MARKER}")
-    } else {
-        reason
-    };
-    // Even a failed record write must leave the launch failure and exact surface in
-    // status.error. Return the write error as well; never claim persistence succeeded.
-    if let Some(record) = record {
-        fail_locked_with_residual(store, &record, &reason, residual)?;
-    }
-    persisted.context("failed to persist the retained launch surface")
-}
-
-// The recorded wording of a failure to open a Surface that left none.
-fn unbound_wording(store: &Store, record: &Record, reason: &str) -> Result<String> {
-    let reader = Reader::open_unchecked(store.directory());
-    // Only the records' presence counts here; their content is not interpreted.
-    let unbound = reader.record(CoreRecord::Terminal).bytes()?.is_none()
-        && reader
-            .record(CoreRecord::TerminalClosing)
-            .bytes()?
-            .is_none();
-    Ok(if unbound && record.phase == Phase::Pending {
-        format!("{reason}; no surface handle was recorded and no prompt was sent")
-    } else {
-        reason.to_owned()
-    })
-}
-
-fn settle_open_failure(
-    store: &Store,
-    token: &str,
-    error: &anyhow::Error,
-    deadline: Instant,
-    clock: &mut dyn Clock,
-) -> Result<()> {
-    let lock = loop {
-        match store.try_lock_existing() {
-            Ok(ExistingLock::Held(lock)) => break Ok(Some(lock)),
-            Ok(ExistingLock::Unavailable) => break Ok(None),
-            Err(error) => break Err(error),
-            Ok(ExistingLock::Busy) => wait_for_open_lock(store, token, deadline, clock)?,
-        }
-    };
-    if turn::current_claim_token(store)?.as_deref() != Some(token) {
-        return Ok(());
-    }
-    let retained = "nothing was recorded; the claim is retained";
-    let record = read(store).context(retained)?;
-    let warning = if record
-        .as_ref()
-        .is_some_and(|record| record.phase != Phase::Pending)
-    {
-        "nothing was recorded; the claim is retained; provider startup may be in progress, do not resend"
-    } else {
-        retained
-    };
-    let Some(_lock) = lock.context(warning)? else {
-        bail!("{warning}")
-    };
-    let Some(record) =
-        record.filter(|record| record.claim_token == token && record.phase != Phase::Spawned)
-    else {
-        bail!("{warning}");
-    };
-    let reason = unbound_wording(
-        store,
-        &record,
-        &format!("terminal launch failed: {error:#}"),
-    )
-    .context(warning)?;
-    let status = store.status().context(warning)?;
-    if !fail_current_launch_locked(store, &record, &reason, None, status)? {
-        bail!("{warning}");
-    }
-    Ok(())
-}
-
-fn wait_for_open_lock(
-    store: &Store,
-    token: &str,
-    deadline: Instant,
-    clock: &mut dyn Clock,
-) -> Result<()> {
-    let remaining = deadline.saturating_duration_since(clock.now());
-    if remaining.is_zero() {
-        let retained = if turn::current_claim_token(store).ok().flatten().as_deref() == Some(token)
-        {
-            "; the claim is retained"
-        } else {
-            ""
-        };
-        bail!("the lifecycle lock was held until the launch deadline{retained}");
-    }
-    clock.sleep(remaining.min(WAIT_POLL));
-    Ok(())
-}
-
-fn refused_before_surface(
-    store: &Store,
-    token: &str,
-    recorded: &str,
-    deadline: Instant,
-    clock: &mut dyn Clock,
-) -> Result<()> {
-    let reason = format!("terminal launch failed: {recorded}");
-    loop {
-        match establish_early_facts(store, token, deadline, clock) {
-            EarlyFacts::Hold(_lock, record) => {
-                let reason = unbound_wording(store, &record, &reason)?;
-                return fail_locked(store, &record, &reason);
-            }
-            EarlyFacts::Busy => wait_for_open_lock(store, token, deadline, clock)?,
-            EarlyFacts::NotEstablished => return Ok(()),
-        }
-    }
-}
-
-/// What `establish_early_facts` found.
-enum EarlyFacts {
-    /// The facts hold: the lifecycle lock under which they were read, for the decision's write.
-    Hold(std::fs::File, Record),
-    /// Another holder has the lifecycle lock.
-    Busy,
-    /// Anything else: nothing is decided.
-    NotEstablished,
-}
-
-/// The facts of the bar for both early launch decisions (docs/agents/herdr.md, "Early launch
-/// decisions"), established in one order and nowhere else, writing nothing: the existing
-/// lifecycle lock (`Store::try_lock_existing`), tried once; under it, this launch's Claim at the
-/// path; the receipt of this Claim, still `Pending`, and the status `Launching` without a
-/// tombstone (`pending::judge`); the launch-host Record, read without its publication
-/// (`host_record_pending`); the ordinary poll's reading of the status and the receipt
-/// (`read_confirmation`); and last, both clocks: the monotonic launch `deadline` on `clock` and
-/// the receipt's deadline. A read that fails or is inconclusive, a fact not as required, a busy
-/// or unavailable lock, or a clock that has run out establishes nothing.
-fn establish_early_facts(
-    store: &Store,
-    token: &str,
-    deadline: Instant,
-    clock: &mut dyn Clock,
-) -> EarlyFacts {
-    let lock = match store.try_lock_existing() {
-        Ok(ExistingLock::Held(lock)) => lock,
-        Ok(ExistingLock::Busy) => return EarlyFacts::Busy,
-        Ok(ExistingLock::Unavailable) | Err(_) => return EarlyFacts::NotEstablished,
-    };
-    let receipt = (|| -> Result<Option<Record>> {
-        if turn::current_claim_token(store)?.as_deref() != Some(token) {
-            return Ok(None);
-        }
-        let Some(receipt) = read(store)? else {
-            return Ok(None);
-        };
-        if pending::judge(store, &receipt, token, pending::Expiry::Unchecked)?.is_err()
-            || !host_record_pending(store, &receipt)
-            || read_confirmation(store)?
-        {
-            return Ok(None);
-        }
-        Ok(Some(receipt))
-    })();
-    let Ok(Some(receipt)) = receipt else {
-        return EarlyFacts::NotEstablished;
-    };
-    #[cfg(test)]
-    early_facts_hook::run();
-    if clock.now() >= deadline || unix_ms() >= receipt.deadline_unix_ms {
-        return EarlyFacts::NotEstablished;
-    }
-    EarlyFacts::Hold(lock, receipt)
-}
-
 /// The ordinary poll's reading of the launch-host Record (`host_decision_locked`), without the
 /// write that publishes a failure: `true` only when it leaves the launch pending. A Record that
 /// cannot be read, or whose schema TAB does not know, is no evidence; a recorded failure is the
@@ -845,55 +332,6 @@ fn confirmed(reader: &Reader, record: &Record, status: &SessionStatus) -> bool {
 
 /// One lifecycle-locked decision for wait and repair. Current confirmed/ended state
 /// wins over a retained diagnostic; an old claim can never settle its successor.
-#[derive(Debug, PartialEq, Eq)]
-enum HostDecision {
-    Confirmed,
-    Ended,
-    Failed,
-    Pending,
-}
-fn host_decision_locked(store: &Store) -> Result<HostDecision> {
-    let Some(receipt) = read(store)? else {
-        return Ok(HostDecision::Pending);
-    };
-    let status = store.status()?;
-    if status.state.ended() || store.closed_if_present()?.is_some() {
-        return Ok(HostDecision::Ended);
-    }
-    if confirmed(store, &receipt, &status) {
-        return Ok(HostDecision::Confirmed);
-    }
-    let claim = turn::current_claim_token(store)?;
-    if status.state != SessionState::Launching
-        || claim.as_deref() != Some(receipt.claim_token.as_str())
-    {
-        return Ok(HostDecision::Pending);
-    }
-    if let host::HostObservation::Recorded(record) = host::observe(store, Some(&receipt))
-        && let Some(failure) = &record.failure
-    {
-        use host::Responsibility::*;
-        let mut message = match failure.reason.responsibility() {
-            StartupFiles => "terminal shell environment could not be prepared",
-            Deadline | SurfaceIdentity | HostStep => "terminal launch host failed",
-        }
-        .to_owned();
-        if let Some(detail) = record.failure_detail() {
-            message.push_str(&format!(": {detail}"));
-        }
-        fail_locked(
-            store,
-            &receipt,
-            &format!(
-                "{message} ({}); last recorded launch stage: {}",
-                failure.reason.word(),
-                record.stage.word()
-            ),
-        )?;
-        return Ok(HostDecision::Failed);
-    }
-    Ok(HostDecision::Pending)
-}
 fn deadline_reason(reader: &Reader, receipt: Option<&Record>) -> String {
     match host::observe(reader, receipt) {
         host::HostObservation::Recorded(record) => format!(
@@ -921,7 +359,7 @@ fn repair_with_owner(
     if confirmed(store, &record, &status) {
         return Ok(false);
     }
-    let Some(_lock) = store.try_lock()? else {
+    let Some(_lock) = settlement::try_once(store)? else {
         return Ok(true);
     };
     repair_locked_with_owner(
@@ -990,11 +428,13 @@ fn repair_locked_with_owner(
         } else if let Some(owner) = observe()? {
             use crate::native::process_identity::ProcessObservation;
             match owner.process {
-                ProcessObservation::Gone(_) => fail_locked(
-                    store,
-                    &record,
-                    "native launch wrapper exited before startup was confirmed",
-                )?,
+                ProcessObservation::Gone(_) => {
+                    fail_locked(
+                        store,
+                        &record,
+                        "native launch wrapper exited before startup was confirmed",
+                    )?;
+                }
                 ProcessObservation::Unknown(reason) => {
                     bail!("cannot verify native launch wrapper: {reason}");
                 }
@@ -1110,7 +550,7 @@ fn wait_with(
 // decision runs only when the lifecycle lock is free; the status and the receipt are read
 // on every poll.
 fn recorded_confirmation(store: &Store) -> Result<bool> {
-    if let Some(_lock) = store.try_lock()?
+    if let Some(_lock) = settlement::try_once(store)?
         && decided_locked(store)?
     {
         return Ok(true);
@@ -1166,84 +606,6 @@ fn read_confirmation(store: &Store) -> Result<bool> {
 // Settles the wait for `reason` under the lifecycle lock: a launch confirmed or settled
 // meanwhile keeps its own outcome; otherwise the launch fails with `reason` (the deadline's
 // reason read again under the lock). A held lock leaves the claim and the records alone.
-fn settle(store: &Store, reason: String, deadline_reached: bool) -> Result<()> {
-    let Some(_lock) = store.try_lock()? else {
-        let message = format!(
-            "{reason}; startup is still holding the lifecycle lock, execution is uncertain; the claim is retained"
-        );
-        if deadline_reached {
-            bail!(TimedOut::new(message));
-        }
-        bail!("{message}");
-    };
-    settle_locked(store, reason, deadline_reached)
-}
-
-fn settle_locked(store: &Store, reason: String, deadline_reached: bool) -> Result<()> {
-    let record = read(store)?.context("launch receipt disappeared")?;
-    let status: SessionStatus = store.status()?;
-    if confirmed(store, &record, &status) {
-        return Ok(());
-    }
-    match host_decision_locked(store)? {
-        HostDecision::Confirmed => return Ok(()),
-        HostDecision::Failed | HostDecision::Ended => bail!(
-            "{}",
-            store
-                .status()?
-                .error
-                .unwrap_or_else(|| "launch has ended".into())
-        ),
-        HostDecision::Pending => {}
-    }
-    let reason = if deadline_reached {
-        deadline_reason(store, Some(&record))
-    } else {
-        reason
-    };
-    fail_locked(store, &record, &reason)?;
-    let status: SessionStatus = store.status()?;
-    let message = status.error.as_deref().unwrap_or(&reason);
-    // The hint needs this wait's own deadline and that reason as the recorded text;
-    // another writer's status text stays a plain message.
-    if deadline_reached && message == reason {
-        bail!(TimedOut::new(message));
-    }
-    bail!("{message}");
-}
-
-/// The decision on a launch whose surface's program its verified core reports finished before
-/// startup was confirmed (a Herdr terminal; owner's decision 2026-11-26, option A). An early
-/// decision (docs/agents/herdr.md, "Early launch decisions"): only when
-/// `establish_early_facts` finds the facts hold (a `Pending` receipt also means that no provider
-/// was started that could still confirm) does the launch fail, at once, under the lock that
-/// established them, through the deadline's settlement, with a fixed reason that names no path;
-/// the error returned to the caller adds the core's report and the launch log's path. Otherwise
-/// this probe decides nothing (`None`) and writes nothing: the wait goes on to its next ordinary
-/// poll, and the existing paths decide.
-fn finished_before_startup(
-    store: &Store,
-    token: &str,
-    finished: &str,
-    deadline: Instant,
-    clock: &mut dyn Clock,
-) -> Option<Result<()>> {
-    let EarlyFacts::Hold(_lock, _) = establish_early_facts(store, token, deadline, clock) else {
-        return None;
-    };
-    Some(
-        settle_locked(store, SURFACE_FINISHED.to_owned(), false).map_err(|error| {
-            if format!("{error:#}") != SURFACE_FINISHED {
-                return error;
-            }
-            anyhow::anyhow!(
-                "{SURFACE_FINISHED} ({finished}); see the launch log {}",
-                store.private(LOG).path().display()
-            )
-        }),
-    )
-}
-
 /// A test's step after the last required read of `establish_early_facts`, before its clocks,
 /// run once on this thread: what happens while that read takes its time, such as the launch
 /// deadline passing.
@@ -1581,7 +943,7 @@ fn finalize_wrapper(
     owner: &NativeSessionOwner,
     result: &Result<()>,
 ) -> Result<bool> {
-    let _lock = store.lock()?;
+    let _lock = settlement::blocking_lock(store)?;
     if recorded_owner_matches(store, owner)? {
         match result {
             Ok(()) => log(store, &format!("{WRAPPER_EXIT_CODE_MARKER}0")),
@@ -1596,52 +958,10 @@ fn finalize_wrapper(
 // Settlement without the wrapper owner check, for tests of settlement itself.
 #[cfg(test)]
 pub(in crate::native) fn finalize(store: &Store, result: &Result<()>) -> Result<()> {
-    let _lock = store.lock()?;
+    let _lock = settlement::blocking_lock(store)?;
     finalize_locked(store, result.as_ref().err())
 }
 
-fn finalize_locked(store: &Store, failure: Option<&anyhow::Error>) -> Result<()> {
-    let directory = store.directory();
-    let claim_path = store.record(CoreRecord::TurnClaim).path().to_owned();
-    if let Some(record) = read(&Reader::open_unchecked(directory))?
-        && record.phase != Phase::Spawned
-        && turn::current_claim_token(&Reader::open_unchecked(directory))?.as_deref()
-            != Some(&record.claim_token)
-    {
-        return Ok(());
-    }
-    recover_pending_completion_locked(directory, &claim_path)?;
-    let status: SessionStatus = Reader::open_unchecked(directory).status()?;
-    if !status.state.ended() {
-        match failure {
-            None => update_status(directory, SessionState::Exited, Some(0), None)?,
-            Some(error) => {
-                let reason = if uncertain(&Reader::open_unchecked(directory)) {
-                    format!(
-                        "{error:#}; provider spawn is uncertain; the claim is retained, do not resend"
-                    )
-                } else {
-                    format!("{error:#}")
-                };
-                update_status(directory, SessionState::Failed, Some(1), Some(reason))?;
-            }
-        }
-    }
-    if uncertain(&Reader::open_unchecked(directory)) && status.state != SessionState::Closed {
-        return Ok(());
-    }
-    remove_turn_claim_locked(&claim_path)
-}
-
-fn uncertain(reader: &Reader) -> bool {
-    read(reader)
-        .ok()
-        .flatten()
-        .is_some_and(|record| record.phase == Phase::Spawning)
-}
-
-/// What [`diagnostic`] concludes about a launch that has not recorded its spawn. A closed
-/// set: each renderer maps it to its own public vocabulary exhaustively.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::native) enum Verdict {
     /// The session failed while the record shows a spawn in progress: a provider may exist.

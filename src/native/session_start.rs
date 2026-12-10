@@ -126,7 +126,7 @@ pub(super) enum Failure<'a> {
     Launch {
         claim: &'a mut turn::Claim,
         deadline: Instant,
-        error: anyhow::Error,
+        failure: launch::StartFailure,
     },
     Delivery {
         error: anyhow::Error,
@@ -153,22 +153,24 @@ impl InitialSource for FreshSource {
         Ok(())
     }
 
-    // A launch failure before the launcher fenced the Claim has no launcher settlement; one
-    // after the fence keeps the launcher's own (the terminal failure handoff or the wait).
     fn failed(&self, created: &CreatedSession, failure: Failure<'_>) -> anyhow::Error {
         match failure {
             Failure::Preparing(error) => {
                 mark_start_failed(created, &error);
                 error
             }
-            Failure::Launch { claim, error, .. } if !claim.launch_fenced() => {
-                launch::settle_unfenced_start(
-                    &Store::open_unchecked(&created.directory),
-                    claim,
-                    error,
-                )
-            }
-            Failure::Launch { error, .. } | Failure::Delivery { error, .. } => error,
+            Failure::Launch {
+                claim,
+                failure,
+                deadline,
+            } => launch::settle_start_failure(
+                &Store::open_unchecked(&created.directory),
+                claim,
+                failure,
+                deadline,
+                launch::StartPolicy::Fresh,
+            ),
+            Failure::Delivery { error, .. } => error,
         }
     }
 }
@@ -710,13 +712,13 @@ impl Start {
             launch_deadline,
         ) {
             Ok(surface) => surface,
-            Err(error) => {
+            Err(failure) => {
                 return Err(source.failed(
                     created,
                     Failure::Launch {
                         claim: &mut initial_claim,
                         deadline,
-                        error,
+                        failure,
                     },
                 ));
             }

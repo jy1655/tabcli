@@ -329,18 +329,21 @@ fn refused_launch_cleanup_with<Lock>(
     } else {
         None
     };
-    let evidence = if generic {
+    let no_unresolved_spawn = if generic {
         let token = refusal
             .claim_token
             .as_deref()
             .context("the launch refusal has no claim token")?;
-        let evidence = session::launch::failed_start_evidence_locked(&reader, token)?;
-        if let session::launch::FailedStartEvidence::Pending(reason) = evidence {
-            return Ok(RefusedLaunchCleanup::Pending(reason));
+        use session::launch::FailedStartEvidence;
+        match session::launch::failed_start_evidence_locked(&reader, token)? {
+            FailedStartEvidence::NoUnresolvedSpawn => true,
+            FailedStartEvidence::VerifyProcess => false,
+            FailedStartEvidence::Pending(reason) => {
+                return Ok(RefusedLaunchCleanup::Pending(reason));
+            }
         }
-        Some(evidence)
     } else {
-        None
+        false
     };
     let refused_session = refused_directory
         .file_name()
@@ -366,10 +369,7 @@ fn refused_launch_cleanup_with<Lock>(
     let Some(record) = record else {
         if refusal.gate == ReopenGate::ProviderUnsupported.as_str()
             || refusal.gate == ReopenGate::StartFailed.as_str()
-            || matches!(
-                evidence,
-                Some(session::launch::FailedStartEvidence::NoUnresolvedSpawn)
-            )
+            || no_unresolved_spawn
         {
             return Ok(RefusedLaunchCleanup::NoProcessSpawned);
         }
