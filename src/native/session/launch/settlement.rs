@@ -667,6 +667,8 @@ fn establish_early_facts(
     EarlyFacts::Hold(lock, receipt)
 }
 
+/// One lifecycle-locked decision for wait and Repair. Confirmed or ended state takes
+/// precedence over a recorded host failure, which can settle only its current Claim.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum HostDecision {
     Confirmed,
@@ -717,6 +719,8 @@ pub(super) fn host_decision_locked(store: &Store) -> Result<HostDecision> {
     Ok(HostDecision::Pending)
 }
 
+// Settle the wait under the lifecycle lock, keeping a confirmed or settled outcome
+// and reading the deadline reason again under the lock. A busy lock leaves the records alone.
 pub(super) fn settle(store: &Store, reason: String, deadline_reached: bool) -> Result<()> {
     let Some(_lock) = try_once(store)? else {
         let message = format!(
@@ -831,4 +835,50 @@ fn uncertain(reader: &Reader) -> bool {
         .ok()
         .flatten()
         .is_some_and(|record| record.phase == Phase::Spawning)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopen_preparation_failure_without_a_receipt_keeps_the_claim() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("events")).unwrap();
+        let store = Store::open_unchecked(directory.path());
+        store
+            .update_status(SessionState::Launching, None, None, None)
+            .unwrap();
+        let mut claim = turn::claim(&store, &[]).unwrap();
+        let token = claim.token().to_owned();
+        let reason = "injected failure before launch receipt";
+        let mut recorded = false;
+        let mut record_refusal = |expected_token: &str, error: &anyhow::Error| {
+            assert_eq!(expected_token, token);
+            assert_eq!(format!("{error:#}"), reason);
+            recorded = true;
+            Ok(())
+        };
+        let error = settle_start_failure(
+            &store,
+            &mut claim,
+            StartFailure::preparation(anyhow::anyhow!(reason)),
+            Instant::now() + START_TIMEOUT,
+            StartPolicy::Reopen(&mut record_refusal),
+        );
+        drop(claim);
+
+        assert!(recorded);
+        assert_eq!(format!("{error:#}"), reason);
+        let status = store.status().unwrap();
+        assert_eq!(
+            (status.state, status.error.as_deref()),
+            (SessionState::Failed, Some(reason))
+        );
+        assert_eq!(
+            turn::current_claim_token(&store).unwrap().as_deref(),
+            Some(token.as_str())
+        );
+        assert!(read(&store).unwrap().is_none());
+    }
 }

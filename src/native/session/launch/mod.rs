@@ -330,8 +330,6 @@ fn confirmed(reader: &Reader, record: &Record, status: &SessionStatus) -> bool {
             }))
 }
 
-/// One lifecycle-locked decision for wait and repair. Current confirmed/ended state
-/// wins over a retained diagnostic; an old claim can never settle its successor.
 fn deadline_reason(reader: &Reader, receipt: Option<&Record>) -> String {
     match host::observe(reader, receipt) {
         host::HostObservation::Recorded(record) => format!(
@@ -603,9 +601,6 @@ fn read_confirmation(store: &Store) -> Result<bool> {
     Ok(read(store)?.is_some_and(|record| confirmed(store, &record, &status)))
 }
 
-// Settles the wait for `reason` under the lifecycle lock: a launch confirmed or settled
-// meanwhile keeps its own outcome; otherwise the launch fails with `reason` (the deadline's
-// reason read again under the lock). A held lock leaves the claim and the records alone.
 /// A test's step after the last required read of `establish_early_facts`, before its clocks,
 /// run once on this thread: what happens while that read takes its time, such as the launch
 /// deadline passing.
@@ -962,6 +957,8 @@ pub(in crate::native) fn finalize(store: &Store, result: &Result<()>) -> Result<
     finalize_locked(store, result.as_ref().err())
 }
 
+/// What [`diagnostic`] concludes about a launch that has not recorded its spawn. Each
+/// renderer maps this closed set exhaustively to its own public vocabulary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::native) enum Verdict {
     /// The session failed while the record shows a spawn in progress: a provider may exist.

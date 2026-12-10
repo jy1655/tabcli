@@ -103,14 +103,14 @@
   (below), the refusal writes nothing: the status, the Claim and the launch log stay as they
   were (for example a `Launching` status and the `launch_pending` line TAB wrote when the launch
   began), and the returned error holds the refusal. On established facts the refusal settles the
-  launch with a fixed reason that names no path (`terminal launch failed: the Herdr launch host would refuse the session
-  directory; no surface handle was recorded and no prompt was sent`): it writes the failed status
-  with that reason, then releases the Claim, then appends the same line to the launch log. An
-  error writing the status or releasing the Claim ends the settlement there and is returned with
-  the refusal (`terminal launch failure handoff: ...`). The log append is best effort: its
-  failure is not reported and changes nothing else. What the status becomes after a refusal that
-  wrote nothing is left to the existing paths: `reopen` can copy the returned error into it, and
-  repair can settle the launch first (below). No terminal exists either way. What the caller
+  launch with a fixed reason that names no path (`terminal launch failed: the Herdr launch host
+  would refuse the session directory; no surface handle was recorded and no prompt was sent`):
+  it writes the failed status with that reason, then releases the Claim, then appends the same
+  line to the launch log. An error writing the status or releasing the Claim ends settlement
+  and is returned with the refusal (`terminal launch failure handoff: ...`). The log append
+  is best effort: its failure is not reported and changes nothing else. After a refusal that
+  wrote nothing, `reopen` can copy the returned error into the status and repair can settle
+  the launch first (below). No terminal exists either way. What the caller
   cannot know stays the host's, unchanged from 0.4.49: the directory changed after the check,
   a program started under another token than the core's own, a read only the host can make.
   A host that refuses the session directory leaves its contents untouched, and the launch ends as below

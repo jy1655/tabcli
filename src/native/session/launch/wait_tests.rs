@@ -1610,6 +1610,52 @@ fn open_error_with_a_failed_host_records_the_open_error() {
 }
 
 #[test]
+fn open_error_with_failed_claim_removal_keeps_the_reason_and_retries_retirement() {
+    use crate::native::session::primitives::with_fault_at;
+
+    let (_dir, store, token) = fixture();
+    let log_path = store.directory().join(LOG);
+    let log_before = std::fs::read(&log_path).unwrap();
+    let open_error = || {
+        ordinary_open_error(
+            &store,
+            &token,
+            Instant::now() + START_TIMEOUT,
+            &mut crate::native::clock::SystemClock,
+        )
+    };
+    let message = with_fault_at("removing a record file", open_error);
+    assert_eq!(
+        message,
+        format!(
+            "terminal launch failure handoff: failed to release native turn claim: injected fault before removing a record file: {OPEN_ERROR}"
+        )
+    );
+    let status = store.status().unwrap();
+    assert_eq!(status.state, SessionState::Failed);
+    assert_eq!(
+        status.error.unwrap(),
+        format!(
+            "terminal launch failed: {OPEN_ERROR}; no surface handle was recorded and no prompt was sent"
+        )
+    );
+    assert_eq!(
+        turn::current_claim_token(&store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert_eq!(std::fs::read(&log_path).unwrap(), log_before);
+
+    let failed_status = store.record(CoreRecord::Status).bytes().unwrap();
+    assert_eq!(open_error(), OPEN_ERROR);
+    assert!(turn::current_claim_token(&store).unwrap().is_none());
+    assert_eq!(
+        store.record(CoreRecord::Status).bytes().unwrap(),
+        failed_status
+    );
+    assert_eq!(std::fs::read(&log_path).unwrap(), log_before);
+}
+
+#[test]
 fn open_error_after_failed_status_finishes_releasing_the_pending_claim() {
     let (_dir, store, token) = fixture();
     update_status(
