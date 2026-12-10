@@ -198,9 +198,10 @@ validate it against the selected Receipt without opening provider history or wri
 A missing record is unknown, and an unreadable record changes no result or delivery authority.
 
 For Claude, `claude-questions-<claim>.json` retains question step and tool positions, titles,
-option labels and whether TAB deflected the call, Request identity, the Claim's binding
-(correlation id, Claude conversation id and turn id), and incompleteness and `full` flags. It
-keeps the same 64 KiB limit, private writer, retention and query rules as the Codex record.
+option labels, Request identity, the Claim's binding (correlation id, Claude conversation id and
+turn id), and the `incomplete` and `full` flags. A retained item can also carry
+`deflected: true` when TAB records a matching refusal. It keeps the same 64 KiB limit, private
+writer, retention and query rules as the Codex record.
 
 TAB reads its own JSON records (`manifest.json`, `status.json`, `closed.json`,
 `turn.completion.json`, `launch.json` and the receipts under `requests/`) through one decoder

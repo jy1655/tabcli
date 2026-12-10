@@ -312,11 +312,10 @@
   under that id mark the record incomplete; a flag the adapter records about the call, such as
   Claude's `deflected`, is not content. Once the bound leaves an item out, the record (for Codex,
   the Cursor's memory of it) is full and incomplete and retains nothing more, and incompleteness
-  is never cleared. When a query reads the record and the read fails, past the bound or at the
-  adapter's floor included, it reports the record as unreadable, never absent. Codex measures
-  each item alone against the bound before it applies the duplicate rule, so an oversized
-  repeat of a retained id fills the record. A Codex write keeps every stored item: when the
-  Cursor's items are a prefix of the
+  is never cleared. If reading, decoding, or validating an existing record fails, the provider
+  returns an unreadable question observation to the query. Codex measures each item alone against
+  the bound before it applies the duplicate rule, so an oversized repeat of a retained id fills
+  the record. A Codex write keeps every stored item: when the Cursor's items are a prefix of the
   stored ones it at most marks the record incomplete, when they extend them it writes them, and
   when they diverge it leaves the record as it is. Codex does not store `full`: a fresh Cursor
   merges the stored `incomplete` before it charges the complete record under the publication
