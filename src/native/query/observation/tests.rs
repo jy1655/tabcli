@@ -801,8 +801,11 @@ fn a_copied_ready_session_refuses_predicted_and_actual_delivery_on_a_native_kind
     assert_eq!(entries(&fixture.directory), before);
 }
 
-// status, inspect and a pending wait render the Observation's one owner Judgment of a copy,
-// whatever its Owner record holds; doctor keeps its diagnosis of the record's binding.
+// status, inspect and the waits render the Observation's one owner Judgment of a copy,
+// whatever its Owner record holds: `result --wait` at its timeout while the session is open,
+// and `result --wait` and `wait`'s `ended` when the ended session leaves the request
+// unresolved. doctor keeps its diagnosis of the record's binding. Every renderer is compared
+// before the first mismatch is reported, so one run names each one that differs.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[test]
 fn every_renderer_maps_one_owner_judgment_of_a_copy() {
@@ -820,13 +823,18 @@ fn every_renderer_maps_one_owner_judgment_of_a_copy() {
         managed_session_id: binding.map(str::to_owned),
         ..Default::default()
     };
-    for (shape, doctor_reason) in [
+    let mut mismatches = Vec::new();
+    for (shape, doctor_reason, ended) in [
         ("copied owner", "owner_unverified"),
         ("no owner record", "owner_unverified"),
         ("unbound", "owner_unbound_legacy"),
         ("another session", "owner_session_mismatch"),
         ("unreadable", "owner_unreadable"),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(shape, reason)| [(shape, reason, false), (shape, reason, true)])
+    {
+        let case = format!("{shape}, {}", if ended { "ended" } else { "open" });
         let fixture = seed_close_fixture(JournaledEventState::Absent);
         let directory = &fixture.directory;
         fs::remove_file(directory.join("turn.completion.json")).unwrap();
@@ -877,33 +885,56 @@ fn every_renderer_maps_one_owner_judgment_of_a_copy() {
                 json!(format!("{error:#}"))
             }
         };
+        if ended {
+            session::update_status(directory, SessionState::Exited, None, None).unwrap();
+        }
         let reader = Reader::open_unchecked(directory);
         let root = directory.parent().unwrap();
         let request = reader.snapshot().unwrap().receipts[0].request_id.clone();
+        let address = format!("{id}/{request}");
         let before = entries(directory);
         let inspected = super::super::inspect_value(&reader, id).unwrap();
-        let waited = super::super::wait::one(root, id, &request, Duration::ZERO).unwrap();
+        // `result --wait` and `wait`: an open session times out, an ended one returns at once.
+        let result_wait = super::super::wait::one(root, id, &request, Duration::ZERO).unwrap();
+        let wait = super::super::wait::test_value_in(root, &[&address], Duration::ZERO).unwrap();
         let status = super::super::status::test_value_in(root)["sessions"][0].clone();
         let (checks, _) = doctor_records(&reader);
-        assert_eq!(entries(directory), before, "{shape}");
+        assert_eq!(entries(directory), before, "{case}");
         let owner = json!({"process_alive": null, "identity_matches": null, "error": error});
-        assert_eq!(waited["request_state"], "pending", "{shape}");
-        for (renderer, value) in [
-            ("inspect", &inspected),
-            ("wait", &waited),
-            ("status", &status),
-        ] {
-            assert_eq!(value["owner"], owner, "{shape}: {renderer}");
+        let mut renderers = vec![
+            ("inspect", &inspected["owner"]),
+            ("result --wait", &result_wait["owner"]),
+            ("status", &status["owner"]),
+        ];
+        if ended {
+            assert_eq!(result_wait["request_state"], "unresolved", "{case}");
+            assert!(result_wait["timed_out"].is_null(), "{case}");
+            assert_eq!(wait["ended"]["request_state"], "unresolved", "{case}");
+            renderers.push(("wait ended", &wait["ended"]["owner"]));
+        } else {
+            assert_eq!(result_wait["request_state"], "pending", "{case}");
+            assert_eq!(result_wait["timed_out"], true, "{case}");
+            // The multi-address timeout carries no owner object.
+            assert!(
+                wait["ended"].is_null() && wait.get("owner").is_none(),
+                "{case}"
+            );
         }
-        assert!(inspected["owner_process_alive"].is_null(), "{shape}");
-        assert!(waited["owner_process_alive"].is_null(), "{shape}");
+        for (renderer, value) in renderers {
+            if *value != owner {
+                mismatches.push(format!("{case}: {renderer} {value}, expected {owner}"));
+            }
+        }
+        assert!(inspected["owner_process_alive"].is_null(), "{case}");
+        assert!(result_wait["owner_process_alive"].is_null(), "{case}");
         assert!(
             status["attention"]
                 .as_array()
                 .unwrap()
                 .contains(&json!("owner_unverified")),
-            "{shape}"
+            "{case}"
         );
-        assert_eq!(reason(&checks, "owner"), doctor_reason, "{shape}");
+        assert_eq!(reason(&checks, "owner"), doctor_reason, "{case}");
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

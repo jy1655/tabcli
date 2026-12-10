@@ -2383,10 +2383,10 @@ Single-result fields: `schema_version`, `ok`, `session`, `provider`, `workspace`
 `usage_reason`, and `usage_error` (see [result](#result)). Waiting can add `owner_process_alive`,
 `owner`, and `timed_out`; `owner` is judged and projected as in `inspect`. List JSON has
 `schema_version`, `ok`, `session`, `events`, `requests`, `unreadable_requests`, and
-`request_index_error`; event/request entries omit the result body and carry the same usage fields. A record written by this version can carry `usage` or
-`usage_error`; an older `tabcli` reading the same session drops them and would treat a still
-journaled completion as not published, so do not downgrade `tabcli` while a session it has
-written is open.
+`request_index_error`; event/request entries omit the result body and carry the same usage
+fields. A record written by this version can carry `usage` or `usage_error`; an older `tabcli`
+reading the same session drops them and would treat a still journaled completion as not
+published, so do not downgrade `tabcli` while a session it has written is open.
 
 Ordinary single-result JSON can also have `question_emissions`, `question_emitted`,
 `question_emission_count`, `question_deflected`, `question_deflection_count`, and
