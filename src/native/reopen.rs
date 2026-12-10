@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod cleanup_tests;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+mod copy_cause_tests;
 mod gate;
 mod reservation;
 use gate::reopen_refusal;
