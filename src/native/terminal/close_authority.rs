@@ -1672,9 +1672,13 @@ mod projected_authority_tests {
         }
     }
 
-    #[cfg(unix)]
+    // The owner exits between the two reads of its attestation. A shared decision test: the
+    // Ghostty kind is its fixture on Linux too. The explicit close needs the surface's
+    // absence, and the cleanup close the dead-owner close's checks.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn owner_disappearing_during_control_attestation_requires_independent_absence() {
+        use crate::native::session::owner::tests::exited_between_reads;
         let kind = terminal::TerminalKind::Ghostty;
         let surface =
             TerminalSession::new(kind, "42".into()).with_binding(Some("session-test".into()));
@@ -1685,28 +1689,78 @@ mod projected_authority_tests {
             terminal_process_group: Some(4242),
             ..owner_record(Record::Bound).unwrap()
         };
-        let observation = TestObservation::from_values(RecordValues {
-            owner: Some(owner),
-            state: SessionState::Ready,
-            launch: None,
-        })
-        .with_posix_owner_live(|_| OwnerAttestation {
-            process: ProcessObservation::Live(Attested::Incarnation),
-            control: ControlAttestation::Exited,
-            pid_alive: Some(true),
-        })
-        .with_evidence(terminal::close_evidence(kind))
-        .with_presence(|| Ok(false));
-        assert_eq!(
-            observation
-                .decide(
-                    "session-test",
-                    &surface,
-                    crate::native::session::close::budget::close_deadline()
-                )
-                .unwrap(),
-            TerminalCloseAuthority::Absent
-        );
+        for cause in [CloseCause::Explicit, CloseCause::Cleanup] {
+            let observation = TestObservation::from_values(RecordValues {
+                owner: Some(owner.clone()),
+                state: SessionState::Ready,
+                launch: None,
+            })
+            .with_cause(cause)
+            .with_pid_alive(|_| false)
+            .with_posix_owner_live(exited_between_reads)
+            .with_evidence(terminal::close_evidence(kind))
+            .with_presence(|| Ok(false));
+            assert_eq!(
+                observation
+                    .decide(
+                        "session-test",
+                        &surface,
+                        crate::native::session::close::budget::close_deadline()
+                    )
+                    .map_err(|error| format!("{error:#}")),
+                Ok(TerminalCloseAuthority::Absent),
+                "{cause:?}"
+            );
+        }
+    }
+
+    // A failed launch, its receipt not confirmed, whose bound owner exits between the two reads
+    // of its attestation: the failed-start route reads the owner gone and grants the startup
+    // surface alone, as for an owner the first read finds gone.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_failed_start_whose_owner_exits_between_its_two_reads_closes_its_startup_surface() {
+        use crate::native::session::owner::tests::exited_between_reads;
+        for kind in [
+            terminal::TerminalKind::Ghostty,
+            terminal::TerminalKind::Iterm2,
+        ] {
+            let surface =
+                TerminalSession::new(kind, "4242".into()).with_binding(Some("session-test".into()));
+            let owner = NativeSessionOwner {
+                terminal_tty: Some("/dev/test".into()),
+                terminal_tty_device: Some(1),
+                process_group: Some(4242),
+                terminal_process_group: Some(4242),
+                ..owner_record(Record::Bound).unwrap()
+            };
+            let observation = TestObservation::from_values(RecordValues {
+                owner: Some(owner),
+                state: SessionState::Failed,
+                launch: Some(launch::Record {
+                    schema: 1,
+                    claim_token: "claim-test".into(),
+                    deadline_unix_ms: 1,
+                    phase: launch::Phase::Spawning,
+                }),
+            })
+            .with_owner_record(exited_between_reads)
+            .with_posix_owner_live(exited_between_reads)
+            .with_evidence(terminal::close_evidence(kind))
+            .with_presence(|| Ok(true))
+            .with_proof(|| panic!("a gone owner gives no ownership proof"));
+            assert_eq!(
+                observation
+                    .decide(
+                        "session-test",
+                        &surface,
+                        crate::native::session::close::budget::close_deadline()
+                    )
+                    .map_err(|error| format!("{error:#}")),
+                Ok(TerminalCloseAuthority::SurfaceOnly),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
