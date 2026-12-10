@@ -829,12 +829,13 @@ fn host_record(store: &Store) -> host::HostRecord {
 /// binding observation and record acts, until it refuses; the deadline comes from the
 /// receipt as the host computes it. Returns the host's error and the trace.
 fn refuse(store: &Store, token: &str, captures: Vec<CapturePoll>) -> (String, Vec<Event>) {
-    refuse_after(store, token, captures, || {})
+    refuse_after(store, token, TerminalKind::Iterm2, captures, || {})
 }
 
 fn refuse_after(
     store: &Store,
     token: &str,
+    kind: TerminalKind,
     captures: Vec<CapturePoll>,
     after_deadline_is_set: impl FnOnce(),
 ) -> (String, Vec<Event>) {
@@ -852,39 +853,33 @@ fn refuse_after(
     let recorder = Recorder {
         store,
         token,
-        kind: TerminalKind::Iterm2,
+        kind,
         identity: Some(IDENTITY),
         start,
     };
-    let ready_trace = trace.clone();
-    let outcome = await_handoff(
-        &mut clock,
-        start,
-        deadline,
-        &mut ScriptedCapture {
-            answers: captures.into(),
-            trace: trace.clone(),
-        },
-        &mut TracedBinding {
-            binding: LockedBinding {
-                store,
-                token,
-                identity: IDENTITY,
-                session_id: session_id(store),
-                kind: TerminalKind::Iterm2,
-            },
-            trace: trace.clone(),
-        },
-        &mut |captured, now| {
-            ready_trace.push(Ready);
-            recorder.ready(IDENTITY, captured, now)
-        },
-    );
-    let error = match outcome {
-        Ok(Err(refusal)) => recorder.refuse(refusal, clock.now()),
-        Err(error) => recorder.report_expiry(error),
-        Ok(Ok(_)) => panic!("the host must refuse"),
-    };
+    let error = recorder
+        .with_diagnosis(&mut clock, |clock| {
+            recorder.wait_for_handoff(
+                clock,
+                deadline,
+                IDENTITY,
+                &mut ScriptedCapture {
+                    answers: captures.into(),
+                    trace: trace.clone(),
+                },
+                &mut TracedBinding {
+                    binding: LockedBinding {
+                        store,
+                        token,
+                        identity: IDENTITY,
+                        session_id: session_id(store),
+                        kind,
+                    },
+                    trace: trace.clone(),
+                },
+            )
+        })
+        .unwrap_err();
     (format!("{error:#}"), trace.events.take())
 }
 
@@ -930,9 +925,13 @@ fn receipt_expiry_while_capture_returns_a_result_retains_one_deadline_reason() {
         )),
     ] {
         let (wall, _directory, store, token) = admitted(TerminalKind::Iterm2);
-        let (error, _) = refuse_after(&store, &token, vec![CapturePoll::Finished(result)], || {
-            wall.advance(10_000);
-        });
+        let (error, _) = refuse_after(
+            &store,
+            &token,
+            TerminalKind::Iterm2,
+            vec![CapturePoll::Finished(result)],
+            || wall.advance(10_000),
+        );
         assert_eq!(error, "iTerm2 launch host refused: binding_timeout");
         let record = host_record(&store);
         assert_eq!(record.stage, host::Stage::EnvironmentPreparing);
@@ -959,36 +958,51 @@ fn receipt_expiry_while_capture_returns_a_result_retains_one_deadline_reason() {
 
 #[test]
 fn expired_receipt_preserves_capture_cleanup_failure_in_the_log() {
-    let (wall, _directory, store, token) = admitted(TerminalKind::Iterm2);
-    let (error, trace) = refuse_after(
-        &store,
-        &token,
-        vec![CapturePoll::Finished(Err(capture_failure(
-            host::FailureReason::CleanupFailed,
-            None,
-            Some(9),
-        )))],
-        || wall.advance(10_000),
-    );
-    assert_eq!(trace, [Poll(0)]);
-    assert_eq!(error, "iTerm2 launch host refused: binding_timeout");
-    assert_eq!(
-        host_record(&store).failure.unwrap(),
-        host::Failure {
-            reason: host::FailureReason::BindingTimeout,
-            exit_code: None,
-            signal: None,
-        }
-    );
-    let log = launch_log(&store);
-    assert!(
-        log.contains(" shell_environment_failed reason=cleanup_failed elapsed_ms=1500 budget_ms=9996 signal=9\n"),
-        "{log}"
-    );
-    assert!(
-        log.ends_with(" iterm2_host_refused reason=binding_timeout\n"),
-        "{log}"
-    );
+    for (kind, name, prefix) in [
+        (TerminalKind::Iterm2, "iTerm2", "iterm2"),
+        (TerminalKind::WezTerm, "WezTerm", "wezterm"),
+        (TerminalKind::Herdr, "Herdr", "herdr"),
+    ] {
+        let (wall, _directory, store, token) = admitted(kind);
+        let (error, trace) = refuse_after(
+            &store,
+            &token,
+            kind,
+            vec![CapturePoll::Finished(Err(capture_failure(
+                host::FailureReason::CleanupFailed,
+                None,
+                Some(9),
+            )))],
+            || wall.advance(10_000),
+        );
+        assert_eq!(trace, [Poll(0)]);
+        assert_eq!(
+            error,
+            format!("{name} launch host refused: binding_timeout")
+        );
+        let record = host_record(&store);
+        assert_eq!(record.stage, host::Stage::EnvironmentPreparing);
+        assert_eq!(record.elapsed_ms, 0);
+        assert_eq!(record.capture_elapsed_ms, Some(1500));
+        assert_eq!(record.capture_budget_ms, 9_996);
+        assert_eq!(
+            record.failure.unwrap(),
+            host::Failure {
+                reason: host::FailureReason::BindingTimeout,
+                exit_code: None,
+                signal: None,
+            }
+        );
+        let log = launch_log(&store);
+        assert!(
+            log.contains(" shell_environment_failed reason=cleanup_failed elapsed_ms=1500 budget_ms=9996 signal=9\n"),
+            "{log}"
+        );
+        assert!(
+            log.ends_with(&format!(" {prefix}_host_refused reason=binding_timeout\n")),
+            "{log}"
+        );
+    }
 }
 
 fn assert_expiry_write_fault_keeps_deadline(fault: &str, captures: Vec<CapturePoll>) {
@@ -996,7 +1010,9 @@ fn assert_expiry_write_fault_keeps_deadline(fault: &str, captures: Vec<CapturePo
 
     let (wall, _directory, store, token) = admitted(TerminalKind::Iterm2);
     let (error, _) = with_fault_at(fault, || {
-        refuse_after(&store, &token, captures, || wall.advance(10_000))
+        refuse_after(&store, &token, TerminalKind::Iterm2, captures, || {
+            wall.advance(10_000)
+        })
     });
     assert!(
         error.starts_with("iTerm2 launch host refused: binding_timeout:"),
@@ -1169,7 +1185,6 @@ fn binding_timeout_is_retained_after_receipt_expiry() {
         trace,
         [
             Poll(0),
-            Ready(0),
             Observe(0),
             Sleep(10),
             Observe(10),
@@ -1211,12 +1226,9 @@ fn binding_timeout_is_retained_after_receipt_expiry() {
 
 #[test]
 fn receipt_expiry_during_capture_reports_a_deadline_with_uptime_left() {
+    use crate::native::session::primitives::with_turn_claim_release_hook;
+
     let (wall, _directory, store, token) = admitted(TerminalKind::Iterm2);
-    let mut clock = FakeClock::new(Instant::now());
-    let start = clock.now();
-    let receipt = launch::read(&store).unwrap().unwrap();
-    let deadline = launch::saturating_deadline(start, receipt.remaining(Duration::ZERO));
-    assert!(start < deadline);
     let mut binding = LockedBinding {
         store: &store,
         token: &token,
@@ -1226,37 +1238,38 @@ fn receipt_expiry_during_capture_reports_a_deadline_with_uptime_left() {
     };
     assert_eq!(binding.observe(Duration::ZERO).unwrap(), Binding::Absent);
 
-    // Resume the same host and Session while capture still has no answer.
-    wall.advance(10_000);
-    let error = decide(clock.now(), deadline, false, || {
-        binding.observe(Duration::ZERO)
-    })
-    .unwrap_err();
-    assert!(error.is::<host::ReceiptExpired>(), "{error:#}");
-    let recorder = Recorder {
-        store: &store,
-        token: &token,
-        kind: TerminalKind::Iterm2,
-        identity: Some(IDENTITY),
-        start,
-    };
-    let record = host_record(&store);
-    assert_eq!(record.elapsed_ms, 0);
-    assert_eq!(
-        record.failure.unwrap().reason,
-        host::FailureReason::BindingTimeout
+    let observing_store = Store::open_unchecked(store.directory());
+    let (error, trace) = with_turn_claim_release_hook(
+        move || {
+            let record = host_record(&observing_store);
+            assert_eq!(record.elapsed_ms, 0);
+            assert_eq!(
+                record.failure.unwrap().reason,
+                host::FailureReason::BindingTimeout
+            );
+            assert!(launch::repair(&observing_store).unwrap());
+        },
+        || {
+            // Resume the same host while capture still has no answer and uptime remains.
+            refuse_after(&store, &token, TerminalKind::Iterm2, vec![], || {
+                wall.advance(10_000)
+            })
+        },
     );
-    assert!(launch::repair(&store).unwrap());
-    let error = recorder.report_expiry(error);
-    assert_eq!(
-        error.to_string(),
-        "iTerm2 launch host refused: binding_timeout"
-    );
+    assert_eq!(trace, [Poll(0), Observe(0)]);
+    assert_eq!(error, "iTerm2 launch host refused: binding_timeout");
     assert_eq!(
         store.status().unwrap().error.as_deref(),
         Some(
             "terminal launch host failed (binding_timeout); last recorded launch stage: environment_preparing"
         )
+    );
+    let log = launch_log(&store);
+    assert_eq!(
+        log.matches(" iterm2_host_refused reason=binding_timeout\n")
+            .count(),
+        1,
+        "{log}"
     );
 }
 
