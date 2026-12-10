@@ -94,23 +94,23 @@ The contents of each tar (macOS and Linux) must be exactly `tabcli`, `LICENSE`, 
 contents must be exactly `tabcli.exe`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
 Check archive paths and file types before extracting into a new directory.
 Compare the two text members in each tar byte-for-byte with the Git blobs at
-`$release_commit`. For the Windows ZIP, the checkout uses CRLF for those two files.
-From the repository root, check the expected checkout bytes directly:
+`$release_commit`. The Windows ZIP is packaged from a checkout that converts LF to CRLF, so
+its two text members must equal those blobs with LF converted to CRLF, not the LF blobs.
+Check it with `scripts/verify_windows_archive_text.py`, the script that the Release workflow's
+read-only `windows-text` job runs on the archive it builds before publication can start. Run
+it with Python 3.9 or newer from the root of a checkout that has both that script and
+`$release_commit`, such as a current main checkout, since it reads the tagged text there:
 
 ```bash
-python3 - "$release_commit" "$release_dir/windows/tabcli-${release_tag#v}-x86_64-pc-windows-msvc.zip" <<'PY'
-import subprocess
-import sys
-import zipfile
-
-commit, archive = sys.argv[1:]
-with zipfile.ZipFile(archive) as bundle:
-    for member in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
-        blob = subprocess.check_output(["git", "show", f"{commit}:{member}"])
-        if bundle.read(member) != blob.replace(b"\n", b"\r\n"):
-            raise SystemExit(f"Windows archive differs from the tagged text: {member}")
-PY
+python3 scripts/verify_windows_archive_text.py "$release_commit" \
+  "$release_dir/windows/tabcli-${release_tag#v}-x86_64-pc-windows-msvc.zip"
 ```
+
+For an `agent-bridge` release before 0.2.0, whose archive holds no third-party notices, name
+`agent-bridge-${release_tag#v}-x86_64-pc-windows-msvc.zip` and add `LICENSE` as the last
+argument, so that only that member is checked. The script exits nonzero and names each member
+that differs, is missing at the commit or in the archive, appears more than once, is not a
+regular file or cannot be read.
 
 Keep every comparison between a downloaded asset and its workflow artifact byte-exact,
 including the Windows ZIP and its checksum. Each platform's binary
