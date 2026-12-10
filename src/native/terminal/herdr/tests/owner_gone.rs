@@ -2458,13 +2458,13 @@ fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
 }
 
 // The attestation reads the owner's birth, then its control identity.
-// When the birth matched but the control read finds no process at the PID, the owner exited
-// during attestation: the decision takes the creation record (with the diagnosis), instead of
-// choosing the close with a live owner and refusing there. macOS and Linux only.
+// When the birth matched but the control read finds no process at the PID, the owner exited:
+// the decision takes the creation record (with the diagnosis), instead of choosing the close
+// with a live owner and refusing there. macOS and Linux only.
 #[cfg(unix)]
 #[test]
 fn an_owner_that_exits_between_its_two_reads_takes_the_creation_record() {
-    use crate::native::session::owner::{ControlAttestation, OwnerObservers, attest_owner_with};
+    use crate::native::session::owner::{OwnerObservers, attest_owner_with};
     use crate::native::terminal::close_authority::{
         TerminalCloseAuthority, decide, test_support::TestObservation,
     };
@@ -2501,7 +2501,7 @@ fn an_owner_that_exits_between_its_two_reads_takes_the_creation_record() {
         )
     };
     let attestation = attest(&complete_owner());
-    assert!(matches!(attestation.control, ControlAttestation::Exited));
+    assert_eq!(attestation.process, ProcessObservation::Gone(Gone::Exited));
     reads.borrow_mut().clear();
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
         .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))

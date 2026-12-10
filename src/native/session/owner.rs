@@ -164,6 +164,10 @@ pub(in crate::native) struct OwnerAttestation {
     pub pid_alive: Option<bool>,
 }
 
+/// Control is compared only for an incarnation that both reads observed. A control read that
+/// does not show the attested incarnation (no process at the PID, or another birth) is judged
+/// by `process_identity::classify` and reported as `process` (`Gone(Exited)` or
+/// `Gone(Reused)`), with `NotRecorded` here and the first read's `pid_alive`.
 #[derive(Debug)]
 pub(in crate::native) enum ControlAttestation {
     NotRecorded,
@@ -173,11 +177,6 @@ pub(in crate::native) enum ControlAttestation {
     Changed(String),
     #[cfg(any(target_os = "macos", target_os = "linux", test))]
     Unknown(String),
-    /// The control read found no process at the PID whose birth the read before it matched:
-    /// the process exited during attestation.
-    #[cfg(any(target_os = "macos", target_os = "linux", test))]
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-    Exited,
 }
 
 pub(in crate::native) struct OwnerObservers<'a> {
@@ -350,32 +349,18 @@ pub(in crate::native) fn attest_owner_with(
         && owner.attestation_compares_control()
     {
         match (observers.control)(owner.pid) {
-            Ok(Some(live)) => {
-                // This later snapshot must describe the incarnation whose birth we
-                // just attested. Do not discard positive evidence of intervening reuse.
-                if live.pid != owner.pid {
-                    return OwnerAttestation {
-                        process: ProcessObservation::Unknown(format!(
-                            "control snapshot returned process {} instead of {}",
-                            live.pid, owner.pid
-                        )),
-                        control: ControlAttestation::NotRecorded,
-                        pid_alive: Some(pid_alive),
-                    };
-                }
-                let live_birth = live.birth;
-                if Some(live_birth) != recorded_birth {
-                    return OwnerAttestation {
-                        process: classify(
-                            owner.pid,
-                            recorded_birth.as_ref(),
-                            || pid_alive,
-                            || Ok(Some(live_birth)),
-                        ),
-                        control: ControlAttestation::NotRecorded,
-                        pid_alive: Some(pid_alive),
-                    };
-                }
+            // The later snapshot must describe the PID just attested.
+            Ok(Some(live)) if live.pid != owner.pid => {
+                return OwnerAttestation {
+                    process: ProcessObservation::Unknown(format!(
+                        "control snapshot returned process {} instead of {}",
+                        live.pid, owner.pid
+                    )),
+                    control: ControlAttestation::NotRecorded,
+                    pid_alive: Some(pid_alive),
+                };
+            }
+            Ok(Some(live)) if Some(live.birth) == recorded_birth => {
                 let changed = [
                     (
                         owner
@@ -403,7 +388,20 @@ pub(in crate::native) fn attest_owner_with(
                     ControlAttestation::Changed(format!("owner {} changed", changed.join(", ")))
                 }
             }
-            Ok(None) => ControlAttestation::Exited,
+            // A later read that does not show the attested incarnation (no process at the PID,
+            // or another birth) is positive evidence of its exit or of its PID's reuse.
+            Ok(later) => {
+                return OwnerAttestation {
+                    process: classify(
+                        owner.pid,
+                        recorded_birth.as_ref(),
+                        || pid_alive,
+                        || Ok(later.map(|live| live.birth)),
+                    ),
+                    control: ControlAttestation::NotRecorded,
+                    pid_alive: Some(pid_alive),
+                };
+            }
             Err(e) => ControlAttestation::Unknown(format!(
                 "failed to verify the birth identity of live native-session process {}: {e:#}",
                 owner.pid
@@ -460,10 +458,6 @@ impl From<&OwnerAttestation> for OwnerObservation {
                 }
                 #[cfg(any(target_os = "macos", target_os = "linux", test))]
                 ControlAttestation::Unknown(reason) => (a.pid_alive, None, Some(reason.clone())),
-                #[cfg(any(target_os = "macos", target_os = "linux", test))]
-                ControlAttestation::Exited => {
-                    (a.pid_alive, None, Some("exited during attestation".into()))
-                }
                 ControlAttestation::NotRecorded => (Some(true), None, None),
             },
             ProcessObservation::Live(Attested::PidOnly) => (Some(true), None, None),

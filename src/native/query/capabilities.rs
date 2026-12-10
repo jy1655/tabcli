@@ -604,6 +604,21 @@ mod tests {
                 )
             }),
         ];
+        // The attestation itself, of a complete record whose control read finds no process
+        // right after its birth read matched (macOS and Linux only).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let answers: Vec<(&str, Answer)> = answers
+            .into_iter()
+            .chain([(
+                "exited between reads",
+                (|| {
+                    use crate::native::session::owner::tests::{
+                        complete_owner, exited_between_reads,
+                    };
+                    exited_between_reads(&complete_owner())
+                }) as Answer,
+            )])
+            .collect();
         for shape in ["bound", "unbound", "foreign", "absent", "unreadable"]
             .into_iter()
             .chain(
@@ -612,12 +627,12 @@ mod tests {
                     .filter(|_| cfg!(any(target_os = "linux", target_os = "macos", windows))),
             )
         {
-            for (name, answer) in answers {
+            for &(name, answer) in &answers {
                 let expected = match (shape, name) {
                     ("absent" | "copy-active" | "copy-marker", _) => Decision::Continues,
                     ("unreadable", _) => Decision::Fails,
                     (_, "live") => Decision::Continues,
-                    (_, "exited" | "reused") => Decision::Ended,
+                    (_, "exited" | "reused" | "exited between reads") => Decision::Ended,
                     _ => Decision::Fails,
                 };
                 let decisions = parity_row(shape, answer);

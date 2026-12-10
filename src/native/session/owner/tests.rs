@@ -710,7 +710,6 @@ fn full_incarnation_control_match_and_failed_control_preserve_process_evidence()
     let (owner, live) = fixture();
     for (control, expected) in [
         (Ok(Some(live)), "verified"),
-        (Ok(None), "exited"),
         (Err(anyhow::anyhow!("no TTY")), "unknown"),
     ] {
         let a = attest_owner_with(
@@ -735,6 +734,90 @@ fn full_incarnation_control_match_and_failed_control_preserve_process_evidence()
             assert_eq!(observation.identity_matches, None);
         }
     }
+}
+
+/// A record with this platform's birth and all three control fields, bound to `session-test`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(in crate::native) fn complete_owner() -> NativeSessionOwner {
+    NativeSessionOwner {
+        pid: 4242,
+        managed_session_id: Some("session-test".into()),
+        terminal_tty: Some("/dev/ttys042".into()),
+        terminal_tty_device: Some(42),
+        process_group: Some(4242),
+        terminal_process_group: Some(4242),
+        #[cfg(target_os = "macos")]
+        process_start_seconds: Some(1_790_000_000),
+        #[cfg(target_os = "macos")]
+        process_start_microseconds: Some(42),
+        #[cfg(target_os = "linux")]
+        linux_birth: Some(crate::native::terminal::LinuxBirth {
+            boot_id: "00112233-4455-6677-8899-aabbccddeeff".parse().unwrap(),
+            starttime_ticks: 42,
+        }),
+        ..NativeSessionOwner::default()
+    }
+}
+
+/// The real attestation of `owner` when its birth read finds the recorded incarnation and its
+/// control read, right after it, finds no process at the PID. Each read is appended to `reads`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn attest_exiting_between_reads(
+    owner: &NativeSessionOwner,
+    reads: &std::cell::RefCell<Vec<&'static str>>,
+) -> OwnerAttestation {
+    attest_owner_with(
+        owner,
+        OwnerObservers {
+            pid_alive: &|_| true,
+            #[cfg(target_os = "macos")]
+            birth: &|_| {
+                reads.borrow_mut().push("birth");
+                Ok(owner
+                    .process_start_seconds
+                    .zip(owner.process_start_microseconds))
+            },
+            #[cfg(target_os = "linux")]
+            birth: &|_| {
+                reads.borrow_mut().push("birth");
+                Ok(owner.linux_birth.map(ProcessBirth::Linux))
+            },
+            control: &|_| {
+                reads.borrow_mut().push("control");
+                Ok(None)
+            },
+        },
+    )
+}
+
+/// The same attestation, for the tests of its consumers.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(in crate::native) fn exited_between_reads(owner: &NativeSessionOwner) -> OwnerAttestation {
+    attest_exiting_between_reads(owner, &std::cell::RefCell::default())
+}
+
+// The control read finds no process at the PID whose birth the read before it matched: the
+// attested incarnation exited, as when the birth read finds no process.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_owner_that_exits_between_its_two_reads_is_gone() {
+    let reads = std::cell::RefCell::new(Vec::new());
+    let a = attest_exiting_between_reads(&complete_owner(), &reads);
+    assert_eq!(a.process, ProcessObservation::Gone(Gone::Exited));
+    assert!(
+        matches!(a.control, ControlAttestation::NotRecorded),
+        "{:?}",
+        a.control
+    );
+    assert_eq!(a.pid_alive, Some(true));
+    assert_eq!(*reads.borrow(), ["birth", "control"]);
+    let o = OwnerObservation::from(&a);
+    assert_eq!(
+        serde_json::json!([o.process_alive, o.identity_matches, o.error]),
+        serde_json::json!([false, null, null])
+    );
+    assert!(!repair_owner_is_live(&a).unwrap());
+    assert!(!prune_blocked_by(&a));
 }
 
 #[cfg(target_os = "macos")]
