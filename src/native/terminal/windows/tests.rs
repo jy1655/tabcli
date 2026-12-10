@@ -2823,12 +2823,7 @@ fn round_three_windows_send_preserves_the_helper_budget_through_console_open() {
         let budget = Duration::from_secs(5);
         let error = super::dispatch_attached_send(
             dir.path(),
-            console_control::ResolvedSend::claimed_fixture(
-                path,
-                count,
-                super::ConsoleNewline::LineFeed,
-                budget,
-            ),
+            console_control::ResolvedSend::claimed_fixture(path, count, budget),
             || {
                 now.set(Instant::now() + budget);
                 Ok(())

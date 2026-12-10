@@ -68,7 +68,7 @@ pub(in crate::native) fn with_in_process_helper(
         run,
     );
     assert_eq!(helper.calls, phase);
-    assert!(helper.refused);
+    assert_eq!(helper.refused, phase != 0);
 }
 
 #[cfg(windows)]
@@ -540,7 +540,7 @@ fn process_start_evidence_and_prewrite_refusals_classify_delivery() {
 }
 
 #[cfg(windows)]
-fn isolated_root(test: &str, child: &str) -> Option<PathBuf> {
+pub(in crate::native) fn isolated_root(test: &str, child: &str) -> Option<PathBuf> {
     if std::env::var_os(child).is_some() {
         return Some(
             std::env::var_os(crate::native::session::primitives::STATE_DIR_ENV)

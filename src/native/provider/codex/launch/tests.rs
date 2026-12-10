@@ -793,20 +793,7 @@ fn round_two_codex_injected_send_preserves_the_delivery_claim_through_the_helper
         "native::provider::codex::launch::tests::round_two_codex_injected_send_preserves_the_delivery_claim_through_the_helper",
         FirstPartyCli::Codex,
         crate::native::console_control::ConsoleClaimRace::AtHelper,
-        |turn, path| {
-            super::super::test_support::LaunchDecisionFixture::LIFECYCLE_INJECTED
-                .write(turn.directory);
-            std::fs::write(
-                path,
-                format!(
-                    "body
-<!-- agent-bridge-codex-turn:{} -->",
-                    turn.claim_token
-                ),
-            )
-            .unwrap();
-            send_initial_prompt(turn, path)
-        },
+        send_injected_with_framed_prompt,
     );
 }
 
@@ -891,19 +878,113 @@ fn round_three_codex_injected_writer_uses_original_claim_after_readiness() {
         "native::provider::codex::launch::tests::round_three_codex_injected_writer_uses_original_claim_after_readiness",
         FirstPartyCli::Codex,
         crate::native::console_control::ConsoleClaimRace::AfterCodexReadiness { injected: true },
-        |turn, path| {
-            super::super::test_support::LaunchDecisionFixture::LIFECYCLE_INJECTED
-                .write(turn.directory);
-            std::fs::write(
-                path,
-                format!(
-                    "body
-<!-- agent-bridge-codex-turn:{} -->",
-                    turn.claim_token
-                ),
-            )
-            .unwrap();
-            send_initial_prompt(turn, path)
+        send_injected_with_framed_prompt,
+    );
+}
+
+#[cfg(windows)]
+fn send_injected_with_framed_prompt(
+    turn: &TurnContext<'_>,
+    path: &Path,
+) -> terminal::TerminalSendResult {
+    super::super::test_support::LaunchDecisionFixture::LIFECYCLE_INJECTED.write(turn.directory);
+    std::fs::write(
+        path,
+        format!(
+            "body\n<!-- agent-bridge-codex-turn:{} -->",
+            turn.claim_token
+        ),
+    )
+    .unwrap();
+    send_initial_prompt(turn, path)
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_codex_composer_wait_uses_original_deadline() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::update_status;
+    let root = tempfile::tempdir().unwrap();
+    let directory = launch_session(root.path(), Some("0.163.0"));
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    LaunchDecisionFixture::LIFECYCLE_INJECTED.write(&directory);
+    let token = turn::current_claim_token(&Reader::open_unchecked(&directory))
+        .unwrap()
+        .unwrap();
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console","session_id":"surface"}),
+    )
+    .unwrap();
+    let mut delivery = super::super::super::transport_test_context(
+        &directory,
+        &surface,
+        crate::native::delivery::TurnKind::Initial,
+    );
+    let start = Instant::now();
+    delivery.claim_token = &token;
+    delivery.deadline = start + Duration::from_secs(1);
+    let mut clock = FakeClock::new(start);
+    let now = clock.shared();
+    let result = send_initial_console_with(
+        &delivery,
+        &directory.join("unused"),
+        &mut clock,
+        |_| {
+            assert!(
+                now.get() < delivery.deadline,
+                "composer read after the original deadline"
+            );
+            Ok(String::new())
         },
+        |_| panic!("injected route must use the composer"),
+        |_, _, _| panic!("empty composer evidence never arrived"),
+    );
+    let error = result.unwrap_err();
+    assert!(!error.delivery_may_have_occurred());
+    assert!(
+        error
+            .error()
+            .to_string()
+            .contains("readiness was not observed")
+    );
+    assert_eq!(now.get(), delivery.deadline);
+}
+
+#[test]
+fn round_three_codex_legacy_trust_does_not_extend_the_deadline() {
+    use crate::native::session::update_status;
+    let root = tempfile::tempdir().unwrap();
+    let directory = super::super::test_support::launch_session(root.path(), None);
+    crate::native::session::test_support::write_test_manifest(&directory, "codex");
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    let token = turn::current_claim_token(&Reader::open_unchecked(&directory))
+        .unwrap()
+        .unwrap();
+    let env = crate::native::consent::Environment {
+        home: Some(root.path().into()),
+        userprofile: Some(root.path().into()),
+        codex_home: Some(root.path().into()),
+        ..Default::default()
+    };
+    let mut calls = 0;
+    let error = wait_for_legacy_trust(
+        InputClaim {
+            directory: &directory,
+            token: &token,
+        },
+        Instant::now(),
+        &env,
+        &mut || {
+            calls += 1;
+            assert_eq!(calls, 1, "trust polled again after the caller's deadline");
+            false
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(
+        error
+            .to_string()
+            .starts_with("workspace trust is not verified")
     );
 }

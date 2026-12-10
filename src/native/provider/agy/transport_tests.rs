@@ -321,6 +321,7 @@ fn windows_initial_withholds_paste_without_redraw() {
     assert!(!runtime.io.sent);
     assert_eq!(&runtime.io.order[..1], &["environment"]);
     assert!(runtime.io.order[1..].iter().all(|&event| event == "offset"));
+    assert_eq!(runtime.clock.shared().get(), runtime.io.expected_deadline);
 }
 
 #[test]
@@ -386,6 +387,7 @@ fn trust_failure_precedes_pending_and_readiness() {
             .contains("this session's agy.log does not show")
     );
     assert_eq!(runtime.io.order, ["environment"]);
+    assert_eq!(runtime.clock.shared().get(), runtime.io.expected_deadline);
 }
 
 #[test]

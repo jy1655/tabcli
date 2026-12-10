@@ -1741,3 +1741,45 @@ fn round_two_codex_console_observes_the_original_claim_and_its_binding() {
         "console observation accepted a retired Claim"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn round_three_codex_paste_protocol_uses_the_original_deadline() {
+    let Some(root) = crate::native::console_control::isolated_root(
+        "native::provider::codex::launch::paste::tests::round_three_codex_paste_protocol_uses_the_original_deadline",
+        "AB_CODEX_PASTE_BUDGET",
+    ) else {
+        return;
+    };
+    let directory = root.join("session-paste-budget");
+    std::fs::create_dir_all(directory.join("events")).unwrap();
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    let claim = turn::claim(&Store::open_unchecked(&directory), &[]).unwrap();
+    let path = directory.join("prompt.txt");
+    std::fs::write(
+        &path,
+        format!("body\n<!-- agent-bridge-codex-turn:{} -->", claim.token()),
+    )
+    .unwrap();
+    let session = serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1", "managed_session_id":"session-paste-budget"})).unwrap();
+    let original = crate::native::delivery::InputClaim {
+        directory: &directory,
+        token: claim.token(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    crate::native::console_control::with_in_process_helper(
+        original,
+        &session,
+        agent_bridge::FirstPartyCli::Codex,
+        deadline,
+        (0, ""),
+        "",
+        |client| {
+            let error = send(&session, original, &path, deadline, client).unwrap_err();
+            assert_eq!(
+                error.error().to_string(),
+                "not enough time left to observe the paste"
+            );
+        },
+    );
+}

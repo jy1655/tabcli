@@ -513,6 +513,6 @@ pub(super) fn run(_request: ConsoleControlRequest, _id: &str) -> Result<()> {
 mod tests;
 #[cfg(all(test, windows))]
 pub(in crate::native) use tests::{
-    ConsoleClaimRace, run_before_initial_console_send, verify_provider_console_send,
+    ConsoleClaimRace, isolated_root, run_before_initial_console_send, verify_provider_console_send,
     with_in_process_helper,
 };
