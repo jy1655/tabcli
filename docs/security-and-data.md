@@ -197,6 +197,11 @@ contains no copied prompt, transcript, transcript path, timestamps, or tool outp
 validate it against the selected Receipt without opening provider history or writing records.
 A missing record is unknown, and an unreadable record changes no result or delivery authority.
 
+For Claude, `claude-questions-<claim>.json` retains question step and tool positions, titles,
+option labels and whether TAB deflected the call, Request identity, the Claim's binding
+(correlation id, Claude conversation id and turn id), and incompleteness and `full` flags. It
+keeps the same 64 KiB limit, private writer, retention and query rules as the Codex record.
+
 TAB reads its own JSON records (`manifest.json`, `status.json`, `closed.json`,
 `turn.completion.json`, `launch.json` and the receipts under `requests/`) through one decoder
 per record, in every command. The decoder takes the bytes as strict UTF-8, so a record with
