@@ -22,7 +22,7 @@ pub(in crate::native) fn verified_windows_native_owner(
         .windows_process_identity
         .as_ref()
         .context("Windows native-session owner is missing its process identity")?;
-    super::verify_process_identity(owner.pid, identity.creation_time, &identity.executable_path)
+    super::verify_process_identity(owner.pid, identity)
         .context("Windows native-session owner identity changed")?;
     Ok(owner)
 }
@@ -90,10 +90,9 @@ fn owner_at_close_with(
             Err(error) => unverified(format!("{error:#}")),
         };
     };
-    // A recorded Windows identity is judged on the process held open: attestation reads an
-    // identity without its creation time or image as another creation, and the owner can
-    // end, and its PID be reused, after the attestation.
-    match super::open_recorded_incarnation(pid, &identity) {
+    // Attachment requires a match on the held handle. The attested owner can exit
+    // and its PID can be reused between the preflight and this open.
+    match super::open_recorded_incarnation(pid, &identity, 0) {
         Ok(Some(process)) => OwnerAtClose::Live { pid, process },
         Ok(None) => OwnerAtClose::Ended,
         Err(error) => unverified(format!("{error:#}")),
@@ -271,13 +270,17 @@ mod tests {
                 },
                 "owner record contains fields for another platform".to_owned(),
             ),
-            // Attestation reads it as another creation; it proves nothing about the process.
+            // A live PID with an incomplete record remains unverified in the preflight.
             (
                 NativeSessionOwner {
-                    windows_process_identity: Some(incomplete),
+                    windows_process_identity: Some(incomplete.clone()),
                     ..bound.clone()
                 },
-                format!("the recorded process identity of PID {pid} is incomplete"),
+                format!(
+                    "process {pid} cannot be judged: the recorded Windows process identity is incomplete: recorded {:?}, live {:?}",
+                    crate::native::terminal::WindowsIncarnation(incomplete),
+                    crate::native::terminal::WindowsIncarnation(identity)
+                ),
             ),
         ] {
             store.write_owner(&record).unwrap();

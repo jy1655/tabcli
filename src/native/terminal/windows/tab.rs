@@ -413,15 +413,7 @@ pub(super) fn offer(
                 let identity = offer
                     .identity
                     .context("the tab host offered no process identity")?;
-                let live = super::query_process_identity(offer.pid)
-                    .context("the offered managed console root could not be inspected")?;
-                if let Err(reason) = super::process::check_identity_values(
-                    &live,
-                    identity.creation_time,
-                    &identity.executable_path,
-                ) {
-                    bail!("the offered managed console root is gone: {reason}");
-                }
+                verify_offered_root(offer.pid, &identity)?;
                 return Ok((offer.pid, identity, window));
             }
             if Instant::now() >= offer_deadline {
@@ -965,6 +957,13 @@ fn read_request(directory: &Path) -> Result<Option<HostRequest>> {
 }
 
 // An offer of another attempt is a leftover and is not this launch's.
+fn verify_offered_root(pid: u32, recorded: &WindowsProcessIdentity) -> Result<()> {
+    let live = super::query_process_identity(pid)
+        .context("the offered managed console root could not be inspected")?;
+    super::process::check_identity_values(recorded, &live)
+        .map_err(|reason| anyhow::anyhow!("the offered managed console root is gone: {reason}"))
+}
+
 fn read_offer(directory: &Path, attempt: &str) -> Result<Option<HostOffer>> {
     Ok(
         read_record::<HostOffer>(Reader::open_unchecked(directory).private(OFFER_FILE).path())?
@@ -1078,12 +1077,7 @@ mod tests {
 
         let offer = wait_for(|| read_offer(directory.path(), "attempt-1").unwrap());
         let identity = offer.identity.clone().unwrap();
-        super::super::verify_process_identity(
-            offer.pid,
-            identity.creation_time,
-            &identity.executable_path,
-        )
-        .unwrap();
+        super::super::verify_process_identity(offer.pid, &identity).unwrap();
         assert_eq!(offer.window, 0x1234);
         assert!(!offer.started);
         // Suspended: the root has not run its command, and nothing is decided.
@@ -1537,6 +1531,57 @@ mod tests {
         assert!(!directory.path().join(OFFER_FILE).exists());
         assert!(!marker.exists());
         assert!(console.calls().is_empty());
+    }
+
+    #[test]
+    fn an_offer_with_an_incomplete_identity_is_refused_for_a_live_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_hold, root) = held_root();
+        let mut identity =
+            query_process_identity_from_handle(root.process.as_raw_handle()).unwrap();
+        identity.creation_time = 0;
+        write_record(
+            &directory.path().join(OFFER_FILE),
+            &HostOffer {
+                schema: 1,
+                attempt: "attempt-incomplete".into(),
+                pid: root.pid,
+                identity: Some(identity),
+                window: 0x1234,
+                started: false,
+                error: None,
+            },
+        )
+        .unwrap();
+        let offer = read_offer(directory.path(), "attempt-incomplete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            verify_offered_root(offer.pid, &offer.identity.unwrap())
+                .unwrap_err()
+                .to_string(),
+            "the offered managed console root is gone: incomplete recorded Windows process identity",
+        );
+        assert!(agent_bridge::process_is_alive(root.pid));
+    }
+
+    #[test]
+    fn a_live_root_with_an_incomplete_identity_is_not_terminated() {
+        let (_hold, root) = held_root();
+        let mut identity =
+            query_process_identity_from_handle(root.process.as_raw_handle()).unwrap();
+        identity.creation_time = 0;
+        let error =
+            terminate_by_identity(root.pid, &identity, Instant::now() + Duration::from_secs(2))
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the recorded process identity of PID {} is incomplete",
+                root.pid
+            )
+        );
+        assert!(agent_bridge::process_is_alive(root.pid));
     }
 
     #[test]

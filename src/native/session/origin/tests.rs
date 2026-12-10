@@ -455,7 +455,7 @@ fn recorded_lifecycle_ends_and_the_attested_owner_decide_ended() {
         Option<bool>,
         &'static str,
     );
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         (
             "exited",
             || {
@@ -523,6 +523,12 @@ fn recorded_lifecycle_ends_and_the_attested_owner_decide_ended() {
             "owner_live",
         ),
         (
+            "incomplete Windows identity, live PID",
+            crate::native::session::owner::tests::incomplete_windows_attestation,
+            None,
+            "owner_unverified",
+        ),
+        (
             "process unknown with a dead-looking pid",
             || OwnerAttestation {
                 process: ProcessObservation::Unknown("access denied".into()),
@@ -550,6 +556,17 @@ fn recorded_lifecycle_ends_and_the_attested_owner_decide_ended() {
             assert_eq!(observation.ended, ended, "{state} {name}");
             assert_eq!(observation.reason, reason, "{state} {name}");
             assert_eq!(observation.stored_state.as_deref(), Some(state));
+            if name == "incomplete Windows identity, live PID" {
+                let value = observation.value();
+                assert!(value["ended"].is_null());
+                assert_eq!(value["reason"], "owner_unverified");
+                assert!(
+                    value["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("the recorded Windows process identity is incomplete")
+                );
+            }
         }
     }
     // An owner that is not bound to the Origin is never attested.

@@ -194,6 +194,13 @@ fn the_tab_host_is_the_console_process_that_recorded_itself() {
         super::tab_host_among(&in_tab, Some(&recorded)),
         Some(host.id())
     );
+    let mut different_case = recorded.clone();
+    different_case.1.executable_path.make_ascii_uppercase();
+    assert_ne!(different_case, recorded);
+    assert_eq!(
+        super::tab_host_among(&in_tab, Some(&different_case)),
+        Some(host.id())
+    );
     // A console window has no host, and neither has a session whose host did not
     // record itself.
     assert_eq!(super::tab_host_among(&in_tab, None), None);
@@ -223,15 +230,12 @@ fn console_close_uses_the_window_close_message_instead_of_ctrl_break() {
 fn process_identity_rejects_reused_pid_creation_time() {
     let pid = std::process::id();
     let identity = query_process_identity(pid).unwrap();
-    verify_process_identity(pid, identity.creation_time, &identity.executable_path).unwrap();
-    assert!(
-        verify_process_identity(
-            pid,
-            identity.creation_time.wrapping_add(1),
-            &identity.executable_path,
-        )
-        .is_err()
-    );
+    verify_process_identity(pid, &identity).unwrap();
+    let reused = super::WindowsProcessIdentity {
+        creation_time: identity.creation_time.wrapping_add(1),
+        ..identity
+    };
+    assert!(verify_process_identity(pid, &reused).is_err());
 }
 
 #[test]
@@ -247,7 +251,7 @@ fn verified_control_handle_retains_the_exact_process_object_after_exit() {
         .spawn()
         .unwrap();
     let identity = query_process_identity(child.id()).unwrap();
-    let retained = open_recorded_incarnation(child.id(), &identity)
+    let retained = open_recorded_incarnation(child.id(), &identity, 0)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -268,7 +272,7 @@ fn verified_control_handle_retains_the_exact_process_object_after_exit() {
 fn invalid_console_pid_is_an_error_for_retain_and_terminate() {
     let identity = query_process_identity(std::process::id()).unwrap();
     for error in [
-        open_recorded_incarnation(0, &identity).unwrap_err(),
+        open_recorded_incarnation(0, &identity, 0).unwrap_err(),
         super::terminate_by_identity(0, &identity, Instant::now()).unwrap_err(),
     ] {
         assert_eq!(
@@ -284,7 +288,7 @@ fn conflicting_console_image_fails_retain_and_terminate() {
     let mut identity = query_process_identity(root.id()).unwrap();
     identity.executable_path.push_str(".different");
     for error in [
-        open_recorded_incarnation(root.id(), &identity).unwrap_err(),
+        open_recorded_incarnation(root.id(), &identity, 0).unwrap_err(),
         super::terminate_by_identity(root.id(), &identity, Instant::now()).unwrap_err(),
     ] {
         assert_eq!(
@@ -307,7 +311,11 @@ fn missing_console_process_converges_to_the_standard_missing_result() {
         creation_time: 0,
         executable_path: String::new(),
     };
-    assert!(open_recorded_incarnation(pid, &identity).unwrap().is_none());
+    assert!(
+        open_recorded_incarnation(pid, &identity, 0)
+            .unwrap()
+            .is_none()
+    );
     super::terminate_by_identity(pid, &identity, Instant::now()).unwrap();
 }
 
@@ -418,9 +426,17 @@ fn the_exit_wait_times_out_on_a_held_process_that_does_not_exit() {
 fn a_reused_pid_is_an_ended_incarnation() {
     let pid = std::process::id();
     let mut identity = query_process_identity(pid).unwrap();
-    assert!(open_recorded_incarnation(pid, &identity).unwrap().is_some());
+    assert!(
+        open_recorded_incarnation(pid, &identity, 0)
+            .unwrap()
+            .is_some()
+    );
     identity.creation_time += 1;
-    assert!(open_recorded_incarnation(pid, &identity).unwrap().is_none());
+    assert!(
+        open_recorded_incarnation(pid, &identity, 0)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1003,10 +1019,20 @@ fn a_pinned_process_that_exits_after_a_refused_termination_stopped_on_its_own() 
 #[test]
 fn a_stalled_tab_host_that_exits_after_a_refused_termination_is_no_failure() {
     let (mut host, _pin) = console_process();
-    let recorded = (host.id(), query_process_identity(host.id()).unwrap());
+    let mut recorded = (host.id(), query_process_identity(host.id()).unwrap());
+    let original = recorded.clone();
+    recorded.1.executable_path.make_ascii_uppercase();
+    assert_ne!(recorded, original);
     let ending = host.handle(PROCESS_TERMINATE | SYNCHRONIZE);
     let _refused = TerminationsRefused::new();
     let waits = RefusedWaits::new(move || end_now(&ending));
+    let mut reused = recorded.clone();
+    reused.1.creation_time += 1;
+    super::end_tab_host(Some(&reused)).unwrap();
+    let mut conflicting = recorded.clone();
+    conflicting.1.executable_path.push_str(".different");
+    super::end_tab_host(Some(&conflicting)).unwrap();
+    assert!(waits.bounds().is_empty());
     super::end_tab_host(Some(&recorded)).unwrap();
     assert_eq!(waits.bounds(), [REQUIRED_REFUSED_WAIT_MS]);
     assert_eq!(host.wait().unwrap().code(), Some(7));
@@ -1536,7 +1562,12 @@ fn installed_console_owner_classifies_live_reused_ended_and_uninspectable_proces
 
     let (restricted, _pin) = console_process();
     let pid = restricted.id();
+    let identity = query_process_identity(pid).unwrap();
     let _original = deny_process_synchronize(&restricted);
+    assert_eq!(
+        observation.console_owner(&owner(pid, Some(identity))),
+        ProcessObservation::Live(Attested::Incarnation)
+    );
     // The Child handle was opened before the restriction and still reaps the private child.
     let error = super::process::observe_process_identity(pid).unwrap_err();
     assert_eq!(

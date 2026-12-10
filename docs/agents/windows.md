@@ -117,10 +117,11 @@
   leaves the tab's console once the root has attached to it, and confirms the start only
   then, so that closing a session, which ends its console processes with a failure code,
   still closes the tab. A close that finds the host still in the console ends it last
-  and without a failure code; it recognises the host by the pid and identity that the
-  host records about itself in the session directory (`console-host-process.json`). The
-  host offers no root before it has written that record, and a close that finds the
-  record but cannot read it ends nothing. A host still running a second after its root exits is stalled.
+  and without a failure code. Close recognizes the recorded tab host by its PID and the
+  [Windows process identity comparison](attestation.md), using the host record in
+  `console-host-process.json`. The host offers no root before it has written that record.
+  A close that finds an unreadable host record ends nothing. A host still running a second
+  after its root exits is stalled.
   An authorized close ends the recorded host with a successful exit code, including when
   explicit close settles a retained console on proven root absence.
 - A separate console window can stay open while clients remain attached after the root exits.

@@ -60,22 +60,21 @@ impl Fixture {
             &self.owner,
             present,
             |pid, recorded| {
-                self.calls.borrow_mut().push((pid, "pin"));
-                if recorded.creation_time != identity(pid).creation_time {
-                    return Ok(ProcessPin::Reused);
-                }
-                ensure!(
-                    recorded.executable_path == identity(pid).executable_path,
-                    "recorded Windows process {pid} has a different executable at the same creation time"
-                );
-                match (pid, self.failure.get()) {
-                    (WRAPPER, "wrapper denied") | (PROVIDER, "provider denied") => {
-                        bail!("access denied")
+                pin_observed_process(pid, recorded, || {
+                    self.calls.borrow_mut().push((pid, "pin"));
+                    match (pid, self.failure.get()) {
+                        (WRAPPER, "wrapper denied") | (PROVIDER, "provider denied") => {
+                            bail!("access denied")
+                        }
+                        (WRAPPER, "exited at pin") => Ok(None),
+                        (PROVIDER, _) if self.provider_exited.get() => Ok(None),
+                        _ => {
+                            let mut live = identity(pid);
+                            live.executable_path.make_ascii_uppercase();
+                            Ok(Some((Process { pid, fixture: self }, live)))
+                        }
                     }
-                    (WRAPPER, "exited at pin") => Ok(ProcessPin::Exited),
-                    (PROVIDER, _) if self.provider_exited.get() => Ok(ProcessPin::Exited),
-                    _ => Ok(ProcessPin::Live(Process { pid, fixture: self })),
-                }
+                })
             },
             self.deadline,
         )
@@ -520,4 +519,25 @@ fn partial_windows_close_keeps_the_handle_and_retry_skips_the_exited_provider() 
         assert_eq!(*fixture.calls.borrow(), expected);
         assert!(store.terminal_closed().unwrap().consumed);
     }
+}
+
+#[test]
+fn an_incomplete_wrapper_is_refused_before_observing_absence() {
+    let mut fixture = Fixture::new();
+    fixture
+        .owner
+        .windows_process_identity
+        .as_mut()
+        .unwrap()
+        .creation_time = 0;
+    fixture.store.write_owner(&fixture.owner).unwrap();
+    fixture.failure.set("exited at pin");
+    let error = fixture
+        .close(|| panic!("wrapper admission precedes core presence"))
+        .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "could not verify recorded wrapper PID 41; the handle is retained: incomplete recorded Windows process identity"
+    );
+    assert!(fixture.calls.borrow().is_empty());
 }

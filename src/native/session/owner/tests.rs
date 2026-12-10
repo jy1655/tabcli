@@ -557,11 +557,85 @@ fn legacy_and_birth_only_observations_skip_control_and_read_pid_once() {
     }
 }
 
+pub(in crate::native) fn incomplete_windows_attestation() -> OwnerAttestation {
+    use crate::native::{
+        process_identity::classify,
+        terminal::{WindowsIncarnation, WindowsProcessIdentity},
+    };
+    let live = WindowsProcessIdentity {
+        creation_time: 2,
+        executable_path: "owner.exe".into(),
+    };
+    let recorded = WindowsIncarnation(WindowsProcessIdentity {
+        creation_time: 0,
+        ..live.clone()
+    });
+    OwnerAttestation {
+        process: classify(
+            4242,
+            Some(&recorded),
+            || panic!("recorded identity"),
+            || Ok(Some(WindowsIncarnation(live))),
+        ),
+        control: ControlAttestation::NotRecorded,
+        pid_alive: Some(true),
+    }
+}
+
 pub(in crate::native) fn reused_attestation() -> OwnerAttestation {
     OwnerAttestation {
         process: ProcessObservation::Gone(Gone::Reused("different birth".into())),
         control: ControlAttestation::NotRecorded,
         pid_alive: Some(true),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn incomplete_windows_owner_identity_needs_positive_absence() {
+    use crate::native::terminal::WindowsProcessIdentity;
+
+    let live = WindowsProcessIdentity {
+        creation_time: 2,
+        executable_path: "provider.exe".into(),
+    };
+    for recorded in [
+        WindowsProcessIdentity {
+            creation_time: 0,
+            ..live.clone()
+        },
+        WindowsProcessIdentity {
+            creation_time: 1,
+            executable_path: String::new(),
+        },
+    ] {
+        let owner = NativeSessionOwner {
+            pid: 4242,
+            windows_process_identity: Some(recorded),
+            ..Default::default()
+        };
+        let observe = |identity: &dyn Fn(u32) -> anyhow::Result<Option<WindowsProcessIdentity>>| {
+            attest_owner_with(
+                &owner,
+                OwnerObservers {
+                    pid_alive: &|_| true,
+                    identity,
+                },
+            )
+            .process
+        };
+        let process = observe(&|_| Ok(Some(live.clone())));
+        assert!(
+            matches!(process, ProcessObservation::Unknown(reason) if reason.contains("the recorded Windows process identity is incomplete")),
+            "{owner:?}"
+        );
+        assert!(
+            matches!(observe(&|_| anyhow::bail!("inspection denied")), ProcessObservation::Unknown(reason) if reason.contains("inspection denied"))
+        );
+        assert_eq!(
+            observe(&|_| Ok(None)),
+            ProcessObservation::Gone(Gone::Exited)
+        );
     }
 }
 

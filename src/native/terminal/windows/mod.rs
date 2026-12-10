@@ -725,7 +725,7 @@ pub(in crate::native) fn console_control(
             }),
         }
     };
-    let mut anchor = match open_recorded_incarnation(pid, identity)? {
+    let mut anchor = match open_recorded_incarnation(pid, identity, 0)? {
         Some(process) => ConsoleAnchor {
             pid,
             process,
@@ -903,9 +903,8 @@ fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> 
     let Some((pid, identity)) = recorded else {
         return Ok(());
     };
-    // Looked at before any right to end it is asked for. A process behind the pid that
-    // cannot even be looked at is not the host, which this user started: the host has
-    // ended, and the pid belongs to something else now.
+    // Verify the host before asking for termination access. An inspection error supplies
+    // no identity match.
     let watched = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, *pid) };
     if watched.is_null() {
         return Ok(());
@@ -918,8 +917,10 @@ fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> 
     };
     // Only a process that is positively the recorded host is ever ended here.
     let is_host = || {
-        query_process_identity_from_handle(watched.as_raw_handle())
-            .is_ok_and(|live| live == *identity)
+        query_process_identity_from_handle(watched.as_raw_handle()).is_ok_and(|live| {
+            super::WindowsIncarnation::compare_observed(identity, &live)
+                == super::WindowsIdentityMatch::Same
+        })
     };
     let host_wait = || -> Result<Duration> {
         use crate::native::session::close::budget;
@@ -1298,7 +1299,7 @@ fn attached_console_processes_from(
 // Terminal keeps the tab open when it ends with a failure code.
 //
 // The host records its own pid and identity in the session directory. A process of the
-// console is the host when it is exactly that process.
+// console is the host when its PID and held incarnation match the record.
 fn tab_host_among(
     processes: &[ConsoleProcess],
     recorded: Option<&(u32, WindowsProcessIdentity)>,
@@ -1308,8 +1309,10 @@ fn tab_host_among(
         .iter()
         .find(|process| process.pid == *pid)
         .filter(|process| {
-            query_process_identity_from_handle(process.handle.as_raw_handle())
-                .is_ok_and(|live| live == *identity)
+            query_process_identity_from_handle(process.handle.as_raw_handle()).is_ok_and(|live| {
+                super::WindowsIncarnation::compare_observed(identity, &live)
+                    == super::WindowsIdentityMatch::Same
+            })
         })
         .map(|process| process.pid)
 }
@@ -1321,15 +1324,9 @@ fn terminate_by_identity(
     identity: &WindowsProcessIdentity,
     deadline: Instant,
 ) -> Result<()> {
-    anyhow::ensure!(pid != 0, "invalid Windows console pid");
-    let Some((handle, live)) = process::open_observed_process(pid, PROCESS_TERMINATE)? else {
+    let Some(handle) = open_recorded_incarnation(pid, identity, PROCESS_TERMINATE)? else {
         return Ok(());
     };
-    if live.creation_time != identity.creation_time {
-        return Ok(());
-    }
-    process::check_identity_values(&live, identity.creation_time, &identity.executable_path)
-        .map_err(anyhow::Error::msg)?;
     terminate_process_until(handle.as_raw_handle(), deadline)
 }
 

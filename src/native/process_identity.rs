@@ -27,8 +27,7 @@ pub(in crate::native) enum Comparison {
     Same,
     /// Another incarnation holds the PID: the recorded one is gone.
     Another,
-    /// The identities contradict each other, so they prove neither life nor death.
-    /// Only a Windows identity (creation time and image) can.
+    /// Incomplete or conflicting Windows identity evidence proves neither life nor death.
     #[cfg_attr(not(windows), allow(dead_code))]
     Contradictory(&'static str),
 }

@@ -3698,6 +3698,85 @@ fn image_conflict_at_the_recorded_creation_time_retains_reopen_marker() {
 }
 
 #[test]
+fn incomplete_provider_identity_retains_reopen_marker_until_confirmed_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let source_id = "session-reopensrcb2";
+    let source = write_closed_reopen_source(
+        root.path(),
+        source_id,
+        "claude",
+        Some(REOPEN_TEST_CONVERSATION),
+        true,
+    );
+    let new_id = "session-reopennewb2";
+    let new = write_reopen_launch_session(root.path(), new_id, Path::new("/opt/claude"));
+    Reservation::claim(&source, source_id, REOPEN_TEST_CONVERSATION)
+        .unwrap()
+        .finalize(new_id)
+        .unwrap();
+    let before = snapshot_directory(&source);
+    update_status(&new, SessionState::Failed, None, Some("refused".into())).unwrap();
+    let identity = terminal::WindowsProcessIdentity {
+        creation_time: 0,
+        executable_path: "C:\\claude.exe".into(),
+    };
+    let record = ProviderProcessRecord {
+        schema: 1,
+        managed_session_id: new_id.into(),
+        pid: std::process::id(),
+        windows_process_identity: Some(identity.clone()),
+        spawned_unix_ms: 1,
+    };
+    write_json_atomic(&new.join(PROVIDER_PROCESS_FILE), &record).unwrap();
+    let provider_bytes = std::fs::read(new.join(PROVIDER_PROCESS_FILE)).unwrap();
+    let live = terminal::WindowsProcessIdentity {
+        creation_time: 2,
+        ..identity.clone()
+    };
+    let observe = |record: &ProviderProcessRecord| {
+        observe_provider_process_with(record, |_| Ok(Some(live.clone())))
+    };
+    let cleanup = refused_launch_cleanup_with::<()>(
+        &new,
+        &test_launch_refusal(ReopenGate::ReopenVerificationFailed),
+        || panic!("specific refusal did not need a lifecycle lock"),
+        observe,
+    )
+    .unwrap();
+    assert!(!cleanup.releases_marker(), "{cleanup:?}");
+    let expected_cleanup = format!(
+        "the refused launch may still hold the conversation: provider process {pid} of refused session {new_id} could not be verified: process {pid} cannot be judged: the recorded Windows process identity is incomplete: recorded {:?}, live {:?}",
+        terminal::WindowsIncarnation(identity.clone()),
+        terminal::WindowsIncarnation(live.clone()),
+        pid = record.pid,
+    );
+    assert_eq!(cleanup.to_string(), expected_cleanup);
+    let error = release_reopen_marker_after_refusal_with(&source, &new, Ok(()), || Ok(cleanup))
+        .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        format!(
+            "the reopen marker of source session {source_id} was not released: {expected_cleanup}"
+        )
+    );
+    assert_eq!(snapshot_directory(&source), before);
+    let cleanup = refused_launch_cleanup_with::<()>(
+        &new,
+        &test_launch_refusal(ReopenGate::ReopenVerificationFailed),
+        || panic!("specific refusal did not need a lifecycle lock"),
+        |record| observe_provider_process_with(record, |_| Ok(None)),
+    )
+    .unwrap();
+    assert!(cleanup.releases_marker(), "{cleanup:?}");
+    release_reopen_marker_after_refusal_with(&source, &new, Ok(()), || Ok(cleanup)).unwrap();
+    assert!(!source.join(REOPEN_MARKER_FILE).exists());
+    assert_eq!(
+        std::fs::read(new.join(PROVIDER_PROCESS_FILE)).unwrap(),
+        provider_bytes
+    );
+}
+
+#[test]
 fn unsupported_reopen_getter_preserves_holder_gates_and_none_bypass() {
     for provider in [FirstPartyCli::Codex, FirstPartyCli::Pi, FirstPartyCli::Agy] {
         for check in [

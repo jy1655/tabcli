@@ -43,10 +43,8 @@
   reused before the close holds it) or no bound record settles with the root, and a record that
   has become unreadable since the decision, or an owner that may be live but cannot be
   verified, prevents both tab-host cleanup and settlement
-  ([#460](https://github.com/jy1655/tabcli/issues/460)). For this close, a recorded Windows
-  identity without its creation time or image proves no reuse: absence of the PID still proves
-  the end. A record with just a PID names an ended owner only when the process observer confirms
-  its absence.
+  ([#460](https://github.com/jy1655/tabcli/issues/460)). A record with just a PID names an
+  ended owner only when the process observer confirms its absence.
   While the root runs, the owner only orders the close's termination requests.
 - While a launch is pending, the registered owner is visible to startup repair before the provider version check.
   The spawn fence binds the owner record to the spawning wrapper under the lifecycle lock.
@@ -64,9 +62,11 @@
   and keep their messages and authority.
 - Windows: the creation time names the incarnation, and the executable path, compared with
   ASCII case ignored, must agree with it; record and surface handle equality stay exact.
-  Attestation and the console root presence probe share the observer and the comparison
-  (`WindowsIncarnation`): another creation time is reuse (absence for the probe), and the
-  recorded creation time with another image is Unknown (unverified presence), never Gone.
+  Windows Attestation and identity-bound Close use `WindowsIncarnation` to compare the
+  recorded and observed identities. An incomplete recorded Windows identity leaves an
+  observed live process unverified. A Windows observer that confirms absence can establish
+  exit for an incomplete identity. For a complete record, another creation time proves reuse,
+  and the recorded creation time with another image leaves the process unverified.
   The observer opens with `PROCESS_QUERY_LIMITED_INFORMATION |
   SYNCHRONIZE`, so a process that grants only query access is Unknown, never absent. The
   image-path query of an exited process fails (os error 31, GitHub runner, 2026-10-15), so an
