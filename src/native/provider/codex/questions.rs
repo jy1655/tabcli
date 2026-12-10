@@ -1,10 +1,9 @@
 use super::turn::{
-    Binding, QuestionRecordRef as RecordRef, binding as read_binding, current_claim,
-    question_fits as fits, question_name as name, questions as record,
+    Binding, QuestionRecord, QuestionRecordRef as RecordRef, binding as read_binding,
+    current_claim, question_name as name,
 };
-use crate::native::provider::{
-    EmittedQuestion, QuestionEmission, QuestionEmissions, QuestionObservation,
-};
+use crate::native::provider::question_retention::{self, Retained, Retaining};
+use crate::native::provider::{EmittedQuestion, QuestionEmission, QuestionEmissions};
 use crate::native::session::{Reader, RecordStore, Store, requests};
 use anyhow::Result;
 use serde::{Serialize, ser::SerializeSeq};
@@ -15,21 +14,7 @@ pub(in crate::native::provider) fn read(
     reader: &Reader,
     receipt: &requests::Receipt,
 ) -> Option<QuestionEmissions> {
-    match record(reader, receipt) {
-        Ok(None) => None,
-        Ok(Some(record)) => Some(QuestionEmissions {
-            items: record.items,
-            observation: if record.incomplete {
-                QuestionObservation::Incomplete
-            } else {
-                QuestionObservation::Complete
-            },
-        }),
-        Err(_) => Some(QuestionEmissions {
-            items: Vec::new(),
-            observation: QuestionObservation::Unreadable,
-        }),
-    }
+    question_retention::emissions::<QuestionRecord>(reader, receipt)
 }
 
 #[derive(Serialize)]
@@ -56,6 +41,29 @@ impl Serialize for QuestionsRef<'_> {
             })?;
         }
         sequence.end()
+    }
+}
+
+// Memory measured as the record it will be written as. The Receipt supplies the real request id
+// under the publication lock; the empty id bounds memory here, and flush charges the complete
+// record before writing.
+struct Measured<'a> {
+    questions: &'a mut Questions,
+    claim_token: &'a str,
+}
+impl Serialize for Measured<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.questions
+            .view("", self.claim_token)
+            .serialize(serializer)
+    }
+}
+impl Retaining for Measured<'_> {
+    fn retained(&mut self) -> Retained<'_> {
+        self.questions.retained()
     }
 }
 
@@ -119,12 +127,12 @@ impl Questions {
             }
         }
         // Measure borrowed content before allocating strings from an up-to-8-MiB source line.
-        if !fits(&ItemRef {
+        // This runs before `retain`: an oversized repeat of a retained id fills the record.
+        if !question_retention::fits(&ItemRef {
             id,
             questions: QuestionsRef(questions),
         }) {
-            self.incomplete = true;
-            self.full = true;
+            self.retained().fill();
             return;
         }
         let candidate = QuestionEmission {
@@ -143,17 +151,22 @@ impl Questions {
                 .collect(),
             deflected: false,
         };
-        if let Some(first) = self.items.iter().find(|first| first.id == id) {
-            self.incomplete |= first != &candidate;
-            return;
-        }
-        self.items.push(candidate);
-        // The Receipt supplies the real request id under the publication lock. The
-        // empty id bounds memory here; flush charges the complete record before writing.
-        if !fits(&self.view("", &binding.claim_token)) {
-            self.items.pop();
-            self.incomplete = true;
-            self.full = true;
+        // Codex item ids are opaque: any new id may follow.
+        question_retention::retain(
+            &mut Measured {
+                questions: self,
+                claim_token: &binding.claim_token,
+            },
+            candidate,
+            |_, _| true,
+        );
+    }
+
+    fn retained(&mut self) -> Retained<'_> {
+        Retained {
+            items: &mut self.items,
+            incomplete: &mut self.incomplete,
+            full: &mut self.full,
         }
     }
 
@@ -183,17 +196,16 @@ impl Questions {
         let Some(receipt) = requests::for_claim(&store, &binding.claim_token)? else {
             return Ok(());
         };
-        let saved = record(&store, &receipt)?;
+        let saved = question_retention::read::<QuestionRecord>(&store, &receipt)?;
         if let Some(saved) = &saved {
             self.incomplete |= saved.incomplete;
         }
-        while !fits(&self.view(&receipt.request_id, &receipt.claim_token)) {
+        while !question_retention::fits(&self.view(&receipt.request_id, &receipt.claim_token)) {
             if self.items.pop().is_none() {
                 self.retired = true;
                 return Ok(());
             }
-            self.incomplete = true;
-            self.full = true;
+            self.retained().fill();
         }
         if let Some(saved) = &saved {
             if saved.items.starts_with(&self.items) {

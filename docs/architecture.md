@@ -192,6 +192,10 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   order, the adapter's own arguments, the Initial prompt's place), the environment removals, the
   initial-prompt disposition the wrapper applies after the spawn, and an unstarted completion
   watcher the wrapper starts and stops; `provider/mod.rs` holds only provider-neutral contracts.
+  `provider/question_retention.rs` implements the retention rules that every adapter's record of
+  Question emissions keeps ([Codex boundary](agents/codex.md)); each adapter keeps its record's
+  name, schema and floor, its detection and id order, how reports merge into the record, and the
+  lock it checks before a write.
   Claude's cross-session messenger (the initial and follow-up Transport on all supported platforms, and
   the `message-guard` and `message-receipt` controls) is its own module under `claude/`, built
   per send from a clock and a retry policy so that its timeout and retry tests inject both; the

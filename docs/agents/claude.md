@@ -134,8 +134,10 @@
   chunks and the response unchanged. Capture the conversation before awaiting the step,
   then require the exact original immutable binding and current Claim under the lifecycle
   lock. A continuation not yet attributed at completion supplies no question authority.
-  One Claude-owned 64 KiB record preserves a prefix and monotone incompleteness; a duplicate
-  step/tool position is idempotent and conflicting content marks it incomplete. A repeated
+  The Claude-owned record keeps the retention rules in the [Codex boundary](codex.md). Its ids
+  are step/tool positions retained in strictly increasing order (a position not yet retained that
+  does not follow the last retained one marks the record incomplete), and it stores `full`, so a
+  later report retains nothing once the bound has left an item out. A repeated
   model step, a non-tool-use response carrying a question, or a lower hook's rewrite also
   marks incompleteness. Hooks above TAB can change the output after observation. Historical
   reads use the selected Receipt under the query's lock. Emitted means neither shown,

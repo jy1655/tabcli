@@ -5,6 +5,7 @@ mod capped_output;
 pub(super) mod claude;
 mod codex;
 mod pi;
+mod question_retention;
 // Shared tests write a Claude session's completion records and a Codex session's launch
 // decision without spelling their records.
 #[cfg(test)]

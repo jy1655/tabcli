@@ -29,14 +29,16 @@
 //!   the whole `claude --version` output, which has no limit of its own.
 //! - [`Binding::require`]: inspection requires the binding of a retained candidate and reads
 //!   the whole file as strict UTF-8.
-//! - [`QuestionRecord::read`]: at most [`QUESTION_RECORD_BYTES`] of strict UTF-8, held to the
-//!   record's floor for the Receipt it is read for.
+//! - [`QuestionRecord::read`]: at most the shared 64 KiB bound of retained Question emissions
+//!   (`provider/question_retention.rs`) of strict UTF-8, held to the record's floor for the
+//!   Receipt it is read for.
 //! - [`read_doctor`]: doctor reads at most [`DOCTOR_READ_LIMIT`] bytes of strict UTF-8 and
 //!   classifies what does not decode. A record past that bound tells doctor nothing; admission
 //!   reads it again with the live policy.
 use super::claude_turn::FrameFormat;
 use super::{valid_claude_conversation_id, valid_identity};
 use crate::native::provider::QuestionEmission;
+use crate::native::provider::question_retention::{self, Retained, Retaining};
 use crate::native::session::{Reader, Store, primitives::unix_ms, requests::Receipt};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -387,8 +389,6 @@ impl Continuation {
     }
 }
 
-/// The whole pretty-encoded question record's bound, Request identity included.
-pub(super) const QUESTION_RECORD_BYTES: u64 = 64 * 1024;
 /// The largest step or tool index of a retained item's position.
 pub(super) const MAX_INDEX: u64 = 9_007_199_254_740_991;
 
@@ -435,7 +435,7 @@ impl QuestionRecord {
             || !self.binding.valid_for(&receipt.claim_token)
             || !valid_identity(&self.binding.correlation_id)
             || (self.full && !self.incomplete)
-            || !self.fits()
+            || !question_retention::fits(self)
         {
             bail!("invalid Claude question record");
         }
@@ -459,41 +459,37 @@ impl QuestionRecord {
         Ok(())
     }
 
-    /// Whether the pretty encoding stays within [`QUESTION_RECORD_BYTES`].
-    pub(super) fn fits(&self) -> bool {
-        struct Limit(u64);
-        impl std::io::Write for Limit {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_sub(bytes.len() as u64)
-                    .ok_or_else(|| std::io::Error::other("Claude question record limit"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        serde_json::to_writer_pretty(Limit(QUESTION_RECORD_BYTES), self).is_ok()
-    }
-
     /// The record of the Receipt's Claim, read within its bound and held to its floor.
     pub(super) fn read(reader: &Reader, receipt: &Receipt) -> Result<Option<Self>> {
-        let Some(bytes) = reader
-            .private(&questions_name(&receipt.claim_token))
-            .timeline(QUESTION_RECORD_BYTES)?
-        else {
-            return Ok(None);
-        };
-        let record: Self = serde_json::from_slice(&bytes)?;
-        record.check(receipt)?;
-        Ok(Some(record))
+        question_retention::read::<Self>(reader, receipt)
     }
 
     pub(super) fn write(&self, store: &Store) -> Result<()> {
         store
             .private(&questions_name(&self.binding.claim))
             .write_json(self)
+    }
+}
+
+impl question_retention::RetainedRecord for QuestionRecord {
+    fn name(token: &str) -> String {
+        questions_name(token)
+    }
+    fn check(&self, receipt: &Receipt) -> Result<()> {
+        QuestionRecord::check(self, receipt)
+    }
+    fn into_retained(self) -> (Vec<QuestionEmission>, bool) {
+        (self.items, self.incomplete)
+    }
+}
+
+impl Retaining for QuestionRecord {
+    fn retained(&mut self) -> Retained<'_> {
+        Retained {
+            items: &mut self.items,
+            incomplete: &mut self.incomplete,
+            full: &mut self.full,
+        }
     }
 }
 
