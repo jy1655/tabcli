@@ -1857,7 +1857,7 @@ fn text_only_writes_scalars_and_soft_returns_then_reports_after_drain() {
             input,
             super::ConsoleNewline::ShiftReturn,
             start + Duration::from_secs(5),
-            |chunk| {
+            |chunk, _| {
                 records.extend_from_slice(chunk);
                 Ok(chunk.len() as u32)
             },
@@ -1916,7 +1916,7 @@ fn text_only_timeout_partial_write_and_pending_failure_emit_no_count() {
             &input,
             super::ConsoleNewline::ShiftReturn,
             start + Duration::from_secs(1),
-            |chunk| {
+            |chunk, _| {
                 calls.set(calls.get() + 1);
                 assert!(chunk.len() <= 1024);
                 if mode == 5 {
@@ -1970,7 +1970,7 @@ fn text_only_checks_the_deadline_before_write_and_after_drain() {
                 "😀",
                 super::ConsoleNewline::ShiftReturn,
                 deadline,
-                |chunk| {
+                |chunk, _| {
                     writes += 1;
                     Ok(chunk.len() as u32)
                 },
@@ -2053,7 +2053,7 @@ fn text_only_multichunk_unicode_count_and_second_chunk_failure() {
             &input,
             super::ConsoleNewline::ShiftReturn,
             start + Duration::from_secs(5),
-            |chunk| {
+            |chunk, _| {
                 calls += 1;
                 if fail && calls == 2 {
                     anyhow::bail!("second chunk failed");
@@ -2137,8 +2137,14 @@ fn stale_guard_after_first_chunk_is_never_not_sent() {
     // An omitted guard never reads session records (the directory does not exist).
     let absent = tempfile::tempdir().unwrap();
     assert_eq!(
-        super::dispatch_with_claim(&absent.path().join("missing"), None, Some(0), || Ok(7))
-            .unwrap(),
+        super::dispatch_with_claim(
+            &absent.path().join("missing"),
+            None,
+            Some(0),
+            || true,
+            || Ok(7)
+        )
+        .unwrap(),
         Some(7)
     );
     let mut attempted = false;
@@ -2148,7 +2154,7 @@ fn stale_guard_after_first_chunk_is_never_not_sent() {
         &"x".repeat(1200),
         super::ConsoleNewline::ShiftReturn,
         Instant::now() + Duration::from_secs(5),
-        |chunk| {
+        |chunk, _| {
             calls += 1;
             super::guarded_text_write_with(
                 &mut attempted,
@@ -2201,7 +2207,9 @@ fn attached_dispatch_holds_claim_until_write_returns() {
         let now = Instant::now();
         let action = || {
             if dialog {
-                super::AttachedInput::Dialog
+                super::AttachedInput::Dialog {
+                    deadline: now + Duration::from_secs(1),
+                }
             } else {
                 super::AttachedInput::Text {
                     newline: super::ConsoleNewline::ShiftReturn,
@@ -2334,7 +2342,16 @@ fn another_kinds_handle_is_refused_by_the_installed_lookup() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let prompt = directory.join("prompt.txt");
     fs::write(&prompt, "hello").unwrap();
-    let failure = terminal::send_file(&handle, &prompt, deadline).unwrap_err();
+    let failure = terminal::send_file(
+        &handle,
+        &prompt,
+        deadline,
+        crate::native::delivery::InputClaim {
+            directory: root.path(),
+            token: "fixture",
+        },
+    )
+    .unwrap_err();
     assert!(!failure.delivery_may_have_occurred());
     let errors = [
         terminal::ownership::verified_terminal_surface_owner(
@@ -2390,42 +2407,71 @@ fn claim_dispatch_refuses_replaced_claim_and_keeps_not_ended_policy() {
         .write_private(b"successor")
         .unwrap();
     assert_eq!(
-        super::dispatch_with_claim(directory.path(), Some("expected"), None, || panic!(
-            "replaced claim wrote"
-        ))
+        super::dispatch_with_claim(
+            directory.path(),
+            Some("expected"),
+            None,
+            || true,
+            || panic!("replaced claim wrote")
+        )
         .unwrap(),
         None::<()>
     );
     update_status(directory.path(), SessionState::Launching, None, None).unwrap();
-    // Launching is allowed, and an ignored tombstone must not be decoded.
-    store
-        .record(CoreRecord::Closed)
-        .write_private(b"unreadable")
-        .unwrap();
+    // Launching is allowed while no Close is committed.
     assert_eq!(
-        super::dispatch_with_claim(directory.path(), Some("successor"), None, || {
-            assert!(store.try_lock()?.is_none());
-            Ok(7)
-        })
+        super::dispatch_with_claim(
+            directory.path(),
+            Some("successor"),
+            None,
+            || true,
+            || {
+                assert!(store.try_lock()?.is_none());
+                Ok(7)
+            }
+        )
         .unwrap(),
         Some(7)
     );
     assert_eq!(
-        super::dispatch_with_claim(directory.path(), Some("successor"), Some(0), || panic!(
-            "expired claim wrote"
-        ))
+        super::dispatch_with_claim(
+            directory.path(),
+            Some("successor"),
+            Some(0),
+            || true,
+            || panic!("expired claim wrote")
+        )
         .unwrap(),
         None::<()>
     );
-    store.record(CoreRecord::Closed).remove().unwrap();
     update_status(directory.path(), SessionState::Failed, None, None).unwrap();
     assert_eq!(
-        super::dispatch_with_claim(directory.path(), Some("successor"), None, || panic!(
-            "ended session wrote"
-        ))
+        super::dispatch_with_claim(
+            directory.path(),
+            Some("successor"),
+            None,
+            || true,
+            || panic!("ended session wrote")
+        )
         .unwrap(),
         None::<()>
     );
+    let status = store.record(CoreRecord::Status);
+    status.remove().unwrap();
+    status.write_private(b"{").unwrap();
+    let error = super::dispatch_with_claim(
+        directory.path(),
+        Some("successor"),
+        None,
+        || true,
+        || -> anyhow::Result<()> { panic!("unreadable status reached writer") },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "could not verify claim currency before input"
+    );
+    assert!(error.chain().nth(1).is_some());
 }
 
 // Windows's own choice is the managed console, or an explicit kind it runs; inside a Herdr
@@ -2521,4 +2567,315 @@ fn a_listed_pid_that_names_a_process_outside_the_console_is_closed_without_being
         member.try_wait().unwrap().is_none(),
         "the console process was ended before the close"
     );
+}
+
+#[test]
+fn input_claim_windows_default_refuses_before_and_between_writes() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    for (case, prompt, submit_count, expected_writes) in [
+        ("tombstone", "short".into(), 1, 0),
+        ("chunk", "x".repeat(1200), 1, 1),
+        ("return", "short".into(), 2, 2),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_unchecked(directory.path());
+        update_status(directory.path(), SessionState::Working, None, None).unwrap();
+        let claim = store.record(CoreRecord::TurnClaim);
+        claim.write_private(b"original").unwrap();
+        if case == "tombstone" {
+            let mut status = store.status().unwrap();
+            status.state = SessionState::Closed;
+            store.write_closed(&status).unwrap();
+        }
+        let replace = || {
+            claim.remove().unwrap();
+            claim.write_private(b"successor").unwrap();
+        };
+        let now = Instant::now();
+        let writes = std::cell::Cell::new(0);
+        let payload = serde_json::to_vec(&console_control::GuardedTextInput {
+            text: prompt,
+            expected_claim: Some("original".into()),
+            expires_unix_ms: Some(u128::MAX),
+        })
+        .unwrap();
+        let path = directory.path().join("pending-prompt-fixture.txt");
+        fs::write(&path, payload).unwrap();
+        let outcome = super::dispatch_attached_send(
+            directory.path(),
+            console_control::ResolvedSend::claimed_fixture(
+                path,
+                submit_count,
+                Duration::from_secs(30),
+            ),
+            || Ok(()),
+            |(), chunk| {
+                writes.set(writes.get() + 1);
+                if case == "chunk" && writes.get() == 1 {
+                    replace();
+                }
+                Ok(chunk.len() as u32)
+            },
+            |()| {
+                if case == "return" && writes.get() == 2 {
+                    replace();
+                }
+                Ok(0)
+            },
+            &mut Vec::new(),
+            &mut FakeClock::new(now),
+        );
+        assert_eq!(
+            writes.get(),
+            expected_writes,
+            "{case}: unexpected input writes"
+        );
+        let error = outcome.unwrap_err().to_string();
+        assert_eq!(
+            console_control::helper_proves_no_input(&error),
+            case == "tombstone"
+        );
+        assert_eq!(
+            claim
+                .path()
+                .exists()
+                .then(|| fs::read(claim.path()).unwrap()),
+            Some(if case == "tombstone" {
+                b"original".to_vec()
+            } else {
+                b"successor".to_vec()
+            }),
+        );
+    }
+}
+
+#[test]
+fn input_claim_windows_guarded_input_withholds_keys_and_text_after_close() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_unchecked(directory.path());
+    update_status(directory.path(), SessionState::Working, None, None).unwrap();
+    store
+        .record(CoreRecord::TurnClaim)
+        .write_private(b"original")
+        .unwrap();
+    let mut closed = store.status().unwrap();
+    closed.state = SessionState::Closed;
+    store.write_closed(&closed).unwrap();
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+    for (action, payload) in [
+        (
+            super::AttachedInput::Dialog { deadline },
+            serde_json::to_vec(&terminal::GuardedDialogInput {
+                screen: "draft".into(),
+                key: terminal::DialogKey::Enter,
+                expected_claim: Some("original".into()),
+                expires_unix_ms: Some(u128::MAX),
+            })
+            .unwrap(),
+        ),
+        (
+            super::AttachedInput::Text {
+                newline: super::ConsoleNewline::LineFeed,
+                deadline,
+            },
+            serde_json::to_vec(&console_control::GuardedTextInput {
+                text: "prompt".into(),
+                expected_claim: Some("original".into()),
+                expires_unix_ms: Some(u128::MAX),
+            })
+            .unwrap(),
+        ),
+    ] {
+        let dialog = matches!(action, super::AttachedInput::Dialog { .. });
+        let mut output = Vec::new();
+        let result = super::dispatch_attached_input(
+            directory.path(),
+            &payload,
+            action,
+            || Ok("draft".into()),
+            |_| panic!("a committed Close reached the writer"),
+            || panic!("no input to drain"),
+            &mut output,
+            &mut FakeClock::new(now),
+        );
+        if dialog {
+            result.unwrap();
+            assert_eq!(output, b"stale\n");
+        } else {
+            assert!(console_control::helper_proves_no_input(
+                &result.unwrap_err().to_string()
+            ));
+        }
+    }
+}
+
+#[test]
+fn input_claim_windows_claimed_payload_and_final_expiry_gate() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_unchecked(directory.path());
+    update_status(directory.path(), SessionState::Working, None, None).unwrap();
+    store
+        .record(CoreRecord::TurnClaim)
+        .write_private(b"original")
+        .unwrap();
+    let now = Instant::now();
+    for (claim, expires, deadline, stale) in [
+        (None, Some(u128::MAX), now + Duration::from_secs(5), false),
+        (
+            Some(""),
+            Some(u128::MAX),
+            now + Duration::from_secs(5),
+            false,
+        ),
+        (Some("original"), None, now + Duration::from_secs(5), false),
+        (
+            Some("original"),
+            Some(0),
+            now + Duration::from_secs(5),
+            true,
+        ),
+        (Some("original"), Some(u128::MAX), now, true),
+    ] {
+        let payload = serde_json::to_vec(&console_control::GuardedTextInput {
+            text: "prompt".into(),
+            expected_claim: claim.map(str::to_owned),
+            expires_unix_ms: expires,
+        })
+        .unwrap();
+        let error = super::dispatch_attached_input(
+            directory.path(),
+            &payload,
+            super::AttachedInput::ClaimedSend {
+                newline: super::ConsoleNewline::LineFeed,
+                deadline,
+                submit_count: 1,
+            },
+            || panic!("default send reads no screen"),
+            |_| panic!("invalid or expired input reached the writer"),
+            || panic!("no input to drain"),
+            &mut Vec::new(),
+            &mut FakeClock::new(now),
+        )
+        .unwrap_err()
+        .to_string();
+        if stale {
+            assert!(console_control::helper_proves_no_input(&error), "{error}");
+        } else {
+            assert_eq!(
+                error,
+                "claimed Windows console send requires a Claim and expiry"
+            );
+        }
+    }
+}
+
+#[test]
+fn round_one_windows_dialog_checks_monotonic_deadline_under_the_lock() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_unchecked(directory.path());
+    update_status(directory.path(), SessionState::Working, None, None).unwrap();
+    store
+        .record(CoreRecord::TurnClaim)
+        .write_private(b"original")
+        .unwrap();
+    let input = terminal::GuardedDialogInput {
+        screen: "draft".into(),
+        key: terminal::DialogKey::Enter,
+        expected_claim: Some("original".into()),
+        expires_unix_ms: Some(u128::MAX),
+    };
+    let now = Instant::now();
+    let mut output = Vec::new();
+    super::dispatch_attached_input(
+        directory.path(),
+        &serde_json::to_vec(&input).unwrap(),
+        super::AttachedInput::Dialog { deadline: now },
+        || Ok("draft".into()),
+        |_| panic!("expired dialog reached writer"),
+        || unreachable!("dialog does not drain"),
+        &mut output,
+        &mut FakeClock::new(now),
+    )
+    .unwrap();
+    assert_eq!(output, b"stale\n");
+}
+
+#[test]
+fn round_two_windows_dialog_checks_payload_expiry_under_the_lock() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_unchecked(directory.path());
+    update_status(directory.path(), SessionState::Working, None, None).unwrap();
+    store
+        .record(CoreRecord::TurnClaim)
+        .write_private(b"original")
+        .unwrap();
+    let now = Instant::now();
+    let payload = serde_json::to_vec(&crate::native::terminal::GuardedDialogInput {
+        expected_claim: Some("original".into()),
+        expires_unix_ms: Some(0),
+        screen: "trust this directory?".into(),
+        key: crate::native::terminal::DialogKey::Enter,
+    })
+    .unwrap();
+    let mut output = Vec::new();
+    super::dispatch_attached_input(
+        directory.path(),
+        &payload,
+        super::AttachedInput::Dialog {
+            deadline: now + Duration::from_secs(5),
+        },
+        || Ok("trust this directory?".into()),
+        |_| panic!("expired dialog payload reached the writer"),
+        || panic!("dialog does not drain console input"),
+        &mut output,
+        &mut FakeClock::new(now),
+    )
+    .unwrap();
+    assert_eq!(output, b"stale\n");
+}
+
+#[test]
+fn round_three_windows_send_preserves_the_helper_budget_through_console_open() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    for count in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_unchecked(dir.path());
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(b"original")
+            .unwrap();
+        update_status(dir.path(), SessionState::Working, None, None).unwrap();
+        let payload = console_control::GuardedTextInput {
+            text: "prompt".into(),
+            expected_claim: Some("original".into()),
+            expires_unix_ms: Some(u128::MAX),
+        };
+        let path = dir.path().join("pending-prompt-budget.txt");
+        fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let mut clock = FakeClock::new(Instant::now());
+        let now = clock.shared();
+        let budget = Duration::from_secs(5);
+        let error = super::dispatch_attached_send(
+            dir.path(),
+            console_control::ResolvedSend::claimed_fixture(path, count, budget),
+            || {
+                now.set(Instant::now() + budget);
+                Ok(())
+            },
+            |(), _| panic!("expired helper timeout reached the writer"),
+            |()| panic!("expired helper timeout reached the drain"),
+            &mut Vec::new(),
+            &mut clock,
+        )
+        .unwrap_err();
+        assert!(
+            console_control::helper_proves_no_input(&error.to_string()),
+            "{error:#}"
+        );
+    }
 }

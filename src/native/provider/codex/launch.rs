@@ -5,76 +5,131 @@ mod paste;
 use super::PendingCodexTurn;
 use super::correlation::correlated_prompt;
 use crate::native::clock::{Clock, SystemClock};
-use crate::native::session::Reader;
+use crate::native::delivery::TurnContext;
 use crate::native::terminal;
-use agent_bridge::FirstPartyCli;
-use anyhow::{Context, Result};
-use std::{
-    ffi::OsString,
-    path::Path,
-    time::{Duration, Instant},
+use crate::native::{
+    delivery::InputClaim,
+    session::{Reader, SessionState, turn::StaleClaim},
 };
+use agent_bridge::FirstPartyCli;
+use anyhow::Result;
+use std::{ffi::OsString, path::Path, time::Instant};
+
+use std::time::Duration;
 
 pub(super) fn send_initial_prompt(
-    session: &terminal::TerminalSession,
+    turn: &TurnContext<'_>,
     prompt_path: &Path,
-    deadline: Instant,
 ) -> terminal::TerminalSendResult {
+    let session = turn.surface;
+    let deadline = turn.deadline;
     if cfg!(windows) {
-        let directory = session
-            .managed_session_id
-            .as_deref()
-            .context("Codex terminal has no managed session binding")
-            .and_then(Reader::session_directory)
-            .map_err(terminal::TerminalSendFailure::not_sent)?;
-        // A screen read costs a helper process and the wait polls ten times a second,
-        // so the screen is read once per `COMPOSER_POLL`.
-        let mut last_read: Option<Instant> = None;
-        // The caller's environment is read once per paste gate.
+        let mut last_read = None;
         let env = crate::native::consent::Environment::current();
-        initial_readiness_with(
-            &directory,
-            deadline,
-            &mut crate::native::clock::SystemClock,
-            &mut || terminal::read_screen(session, deadline),
-            || {
-                crate::native::consent::wait_for_native_trust(
-                    &directory,
-                    FirstPartyCli::Codex,
-                    deadline,
-                    &env,
-                    &mut || {
-                        if last_read.is_some_and(|read| read.elapsed() < COMPOSER_POLL) {
-                            return false;
-                        }
-                        last_read = Some(Instant::now());
-                        terminal::read_screen(session, deadline)
-                            .is_ok_and(|screen| legacy_composer_is_ready(&screen))
-                    },
-                )
-            },
-        )
-        .map_err(terminal::TerminalSendFailure::not_sent)?;
-        if super::launch_decision::lifecycle(&directory)
-            .lifecycle_hooks_injected()
-            .map_err(terminal::TerminalSendFailure::not_sent)?
-        {
-            #[cfg(windows)]
-            return paste::send(session, &directory, prompt_path, deadline);
-        }
-    }
-    terminal::send_file(session, prompt_path, deadline)?;
-    if cfg!(windows) {
-        // legacy console route for not-injected launches (#124)
-        let submission_deadline = deadline.min(Instant::now() + Duration::from_secs(10));
-        wait_for_submission_with(
-            || terminal::read_screen(session, submission_deadline),
-            submission_deadline,
-            COMPOSER_POLL,
+        return send_initial_console_with(
+            turn,
+            prompt_path,
             &mut SystemClock,
-        )?;
+            |end| terminal::read_screen(session, end),
+            |claim| {
+                wait_for_legacy_trust(claim, deadline, &env, &mut || {
+                    // Screen reads start a helper, so keep them at COMPOSER_POLL.
+                    if last_read.is_some_and(|read: Instant| read.elapsed() < COMPOSER_POLL) {
+                        return false;
+                    }
+                    last_read = Some(Instant::now());
+                    terminal::read_screen(session, deadline)
+                        .is_ok_and(|screen| legacy_composer_is_ready(&screen))
+                })
+            },
+            |injected, claim, path| {
+                if injected {
+                    #[cfg(windows)]
+                    return paste::send(
+                        session,
+                        claim,
+                        path,
+                        deadline,
+                        &mut crate::native::console_control::installed(),
+                    );
+                    #[cfg(not(windows))]
+                    unreachable!("injected input is Windows-only");
+                }
+                terminal::send_file(session, path, deadline, claim)
+            },
+        );
     }
-    Ok(())
+    let claim = turn.input_claim();
+    check_input_claim(claim).map_err(terminal::TerminalSendFailure::not_sent)?;
+    if Instant::now() >= deadline {
+        return Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
+            "delivery refused: the input deadline expired"
+        )));
+    }
+    terminal::send_file(session, prompt_path, deadline, claim)
+}
+
+fn wait_for_legacy_trust(
+    claim: InputClaim<'_>,
+    deadline: Instant,
+    env: &crate::native::consent::Environment,
+    ready: &mut dyn FnMut() -> bool,
+) -> Result<()> {
+    crate::native::consent::wait_for_native_trust(
+        claim.directory,
+        FirstPartyCli::Codex,
+        deadline,
+        env,
+        || check_readiness_claim(claim, false),
+        ready,
+    )
+}
+
+fn send_initial_console_with(
+    turn: &TurnContext<'_>,
+    prompt_path: &Path,
+    clock: &mut impl Clock,
+    mut read_screen: impl FnMut(Instant) -> Result<String>,
+    legacy_trust: impl FnOnce(InputClaim<'_>) -> Result<()>,
+    send: impl FnOnce(bool, InputClaim<'_>, &Path) -> terminal::TerminalSendResult,
+) -> terminal::TerminalSendResult {
+    let claim = turn.input_claim();
+    let deadline = turn.deadline;
+    let readiness = || -> Result<bool> {
+        let ended = readiness_end(claim)?;
+        let injected =
+            super::launch_decision::lifecycle(claim.directory).lifecycle_hooks_injected()?;
+        if let Some(state) = ended {
+            return Err(ended_readiness(state, injected));
+        }
+        initial_readiness_with(
+            claim,
+            injected,
+            deadline,
+            clock,
+            &mut || read_screen(deadline),
+            || legacy_trust(claim),
+        )?;
+        check_readiness_claim(claim, injected)?;
+        if clock.now() >= deadline {
+            anyhow::bail!("delivery refused: the input deadline expired");
+        }
+        Ok(injected)
+    };
+    let injected = readiness().map_err(terminal::TerminalSendFailure::not_sent)?;
+    #[cfg(all(test, windows))]
+    crate::native::console_control::run_before_initial_console_send();
+    send(injected, claim, prompt_path)?;
+    if injected {
+        return Ok(());
+    }
+    let submission_deadline = deadline.min(clock.now() + Duration::from_secs(10));
+    wait_for_submission_with(
+        || read_screen(submission_deadline),
+        submission_deadline,
+        COMPOSER_POLL,
+        clock,
+    )
 }
 
 const COMPOSER_POLL: Duration = Duration::from_secs(1);
@@ -83,25 +138,19 @@ const COMPOSER_POLL: Duration = Duration::from_secs(1);
 // Positive composer evidence already supplies the legacy OR's readiness branch;
 // requiring exact trust as well would break repository-root trust.
 fn initial_readiness_with(
-    directory: &Path,
+    claim: InputClaim<'_>,
+    injected: bool,
     deadline: Instant,
     clock: &mut impl crate::native::clock::Clock,
     read_screen: &mut impl FnMut() -> Result<String>,
     legacy: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    if !super::launch_decision::lifecycle(directory).lifecycle_hooks_injected()? {
+    if !injected {
         return legacy();
     }
     let mut last_screen = String::new();
     loop {
-        if let Ok(status) = Reader::open_unchecked(directory).status()
-            && status.state.ended()
-        {
-            anyhow::bail!(
-                "the session is {} and no longer waits for the Codex composer; no initial console input was sent",
-                status.state
-            );
-        }
+        check_readiness_claim(claim, true)?;
         if clock.now() >= deadline {
             let picker = if contains_hook_review_label(&last_screen) {
                 " The last screen contained Review hooks or Trust all and continue (hook-review picker); TAB never answers this picker."
@@ -112,24 +161,71 @@ fn initial_readiness_with(
                 "Codex empty composer readiness was not observed; no initial console input was sent.{picker}"
             );
         }
-        if let Ok(screen) = read_screen() {
+        let screen = read_screen();
+        check_readiness_claim(claim, true)?;
+        if let Ok(screen) = screen {
             last_screen = screen;
-            // Reading the surface can take time: recheck the session and deadline
-            // before accepting its evidence, not only before starting the read.
-            if let Ok(status) = Reader::open_unchecked(directory).status()
-                && status.state.ended()
-            {
-                anyhow::bail!(
-                    "the session is {} and no longer waits for the Codex composer; no initial console input was sent",
-                    status.state
-                );
-            }
             if composer_is_ready(&last_screen) && clock.now() < deadline {
                 return Ok(());
             }
         }
         let remaining = deadline.saturating_duration_since(clock.now());
         clock.sleep(COMPOSER_POLL.min(remaining));
+    }
+}
+
+fn readiness_end(claim: InputClaim<'_>) -> Result<Option<SessionState>> {
+    match claim.check() {
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(StaleClaim::State(state))) => Ok(Some(state)),
+        Ok(Err(StaleClaim::Tombstone)) => Ok(Some(SessionState::Closed)),
+        verdict => {
+            // Close publishes its end before retiring the Claim. Preserve that
+            // diagnosis even when the currency read could not establish a match.
+            let reader = Reader::open_unchecked(claim.directory);
+            if reader
+                .closed_if_present()
+                .is_ok_and(|closed| closed.is_some())
+            {
+                return Ok(Some(SessionState::Closed));
+            }
+            if let Ok(status) = reader.status()
+                && status.state.ended()
+            {
+                return Ok(Some(status.state));
+            }
+            require_codex_claim(verdict?).map(|()| None)
+        }
+    }
+}
+
+fn ended_readiness(state: SessionState, injected: bool) -> anyhow::Error {
+    let gate = if injected {
+        "the Codex composer"
+    } else {
+        "workspace trust"
+    };
+    anyhow::anyhow!(
+        "the session is {state} and no longer waits for {gate}; no initial console input was sent"
+    )
+}
+
+fn check_readiness_claim(claim: InputClaim<'_>, injected: bool) -> Result<()> {
+    if let Some(state) = readiness_end(claim)? {
+        return Err(ended_readiness(state, injected));
+    }
+    Ok(())
+}
+
+fn check_input_claim(claim: InputClaim<'_>) -> Result<()> {
+    require_codex_claim(claim.check()?)
+}
+
+fn require_codex_claim(verdict: std::result::Result<(), StaleClaim>) -> Result<()> {
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(StaleClaim::Changed) => anyhow::bail!("Codex claim changed"),
+        Err(_) => anyhow::bail!("Codex session ended"),
     }
 }
 

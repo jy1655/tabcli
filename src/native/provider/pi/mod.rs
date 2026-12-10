@@ -59,10 +59,14 @@ fn launch_environment_removals() -> &'static [&'static str] {
 const PI_REOPEN_UNSUPPORTED: &str = "reopen unsupported: Pi exposes no verifiable ownership evidence for a session (no lock, pid, or registry under ~/.pi identifies a live writer)";
 
 #[cfg(any(not(windows), test))]
-fn terminal_initial_prompt(directory: &Path, prompt: &str) -> Result<String> {
-    let pending =
-        read_pending_turn(directory)?.context("Pi initial turn correlation state is missing")?;
-    terminal_correlated_prompt(prompt, &pending, cfg!(windows))
+fn terminal_initial_prompt(turn: &TurnContext<'_>) -> Result<String> {
+    let pending = read_pending_turn(turn.directory)?
+        .context("Pi initial turn correlation state is missing")?;
+    anyhow::ensure!(
+        pending.claim_token == turn.claim_token,
+        "Pi input does not identify this turn claim"
+    );
+    terminal_correlated_prompt(turn.prompt, &pending, cfg!(windows))
 }
 
 #[cfg(not(windows))]
@@ -101,7 +105,7 @@ impl<R: input::Runtime> Transport for PiInitialPaste<R> {
             #[cfg(windows)]
             prompt: input::prepare_windows(turn, true)?,
             #[cfg(not(windows))]
-            prompt: terminal_initial_prompt(turn.directory, turn.prompt)?,
+            prompt: terminal_initial_prompt(turn)?,
             correlation_id: None,
         })
     }
@@ -164,10 +168,12 @@ impl<R: input::Runtime> Transport for PiPaste<R> {
         #[cfg(not(windows))]
         {
             let _ = prepared;
-            self.input
-                .borrow_mut()
-                .send(turn, file.expect("surface transport has a prompt file"))
-                .into()
+            input::send_posix(
+                turn,
+                file.expect("surface transport has a prompt file"),
+                &mut *self.input.borrow_mut(),
+            )
+            .into()
         }
     }
     fn discard_prepared(&self, turn: &TurnContext<'_>, _: Option<&Prepared>) {

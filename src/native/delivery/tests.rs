@@ -752,3 +752,99 @@ fn copied_tell_admission_never_calls_the_ownership_proof() {
         Some(crate::native::failure_kind::FailureKind::Unsupported)
     );
 }
+
+#[test]
+fn input_claim_observation_uses_the_exact_record_without_acquiring_the_lifecycle_lock() {
+    let f = Fixture::new();
+    let claim = f.claim(false);
+    let input = InputClaim {
+        directory: f.store.directory(),
+        token: claim.token(),
+    };
+    update_status(input.directory, SessionState::Working, None, None).unwrap();
+    let lock = f.store.lock().unwrap();
+    assert_eq!(input.check().unwrap(), Ok(()));
+    assert_eq!(
+        InputClaim {
+            token: "other",
+            ..input
+        }
+        .check()
+        .unwrap(),
+        Err(turn::StaleClaim::Changed)
+    );
+
+    let mut closed = f.store.status().unwrap();
+    closed.state = SessionState::Closed;
+    f.store.write_closed(&closed).unwrap();
+    assert_eq!(input.check().unwrap(), Err(turn::StaleClaim::Tombstone));
+    f.store.record(CoreRecord::Closed).remove().unwrap();
+    update_status(input.directory, SessionState::Failed, None, None).unwrap();
+    assert_eq!(
+        input.check().unwrap(),
+        Err(turn::StaleClaim::State(SessionState::Failed))
+    );
+
+    let record = f.store.record(CoreRecord::TurnClaim);
+    record.remove().unwrap();
+    assert_eq!(input.check().unwrap(), Err(turn::StaleClaim::Changed));
+    fs::create_dir(record.path()).unwrap();
+    assert_eq!(
+        input.check().unwrap_err().to_string(),
+        "could not verify claim currency before input"
+    );
+    fs::remove_dir(record.path()).unwrap();
+    drop(lock);
+    assert!(f.store.try_lock().unwrap().is_some());
+}
+
+#[test]
+fn round_two_delivery_refuses_at_begin_when_only_close_tombstone_is_visible() {
+    let f = Fixture::new();
+    let claim = f.claim(false);
+    let dir = f.store.directory().to_owned();
+    *f.checks.before_begin.borrow_mut() = Some(Box::new(move || {
+        let store = Store::open_unchecked(&dir);
+        let mut closed = store.status().unwrap();
+        assert!(!closed.state.ended());
+        closed.state = SessionState::Closed;
+        store.write_closed(&closed).unwrap();
+    }));
+    let error = f.follow(claim).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "delivery refused: this turn no longer holds the session claim"
+    );
+    assert_eq!(f.store.status().unwrap().state, SessionState::Closed);
+    assert!(!f.calls().contains(&"send"));
+}
+
+#[test]
+fn round_two_delivery_forwards_the_original_claim_to_every_transport_step() {
+    let mut f = Fixture::new();
+    f.fake.result = "not sent";
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let directory = f.store.directory().to_owned();
+    let context = f.context();
+    let deadline = context.deadline;
+    deliver_with(
+        claim,
+        Turn::FollowUp {
+            prompt: "synthetic request",
+        },
+        context,
+        &f.fake,
+        &f.checks,
+    )
+    .unwrap_err();
+    let observed = f.fake.observed_claims.borrow();
+    assert_eq!(
+        observed.as_slice(),
+        &[
+            (directory.clone(), token.clone(), deadline),
+            (directory.clone(), token.clone(), deadline),
+            (directory, token, deadline)
+        ]
+    );
+}

@@ -1,5 +1,29 @@
 use super::*;
 use crate::native::clock::FakeClock;
+use crate::native::session::{Reader, turn};
+
+fn initial_readiness_with(
+    directory: &Path,
+    deadline: Instant,
+    clock: &mut impl Clock,
+    read_screen: &mut impl FnMut() -> Result<String>,
+    legacy: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let injected =
+        super::super::launch_decision::lifecycle(directory).lifecycle_hooks_injected()?;
+    let token = turn::current_claim_token(&Reader::open_unchecked(directory))?.unwrap();
+    super::initial_readiness_with(
+        InputClaim {
+            directory,
+            token: &token,
+        },
+        injected,
+        deadline,
+        clock,
+        read_screen,
+        legacy,
+    )
+}
 
 #[cfg(windows)]
 mod positive_gate {
@@ -11,6 +35,7 @@ mod positive_gate {
         let root = tempfile::tempdir().unwrap();
         let dir = super::super::super::test_support::launch_session(root.path(), Some("0.163.0"));
         super::super::super::hooks::prepare(&dir, Path::new(r"C:\tabcli.exe")).unwrap();
+        update_status(&dir, SessionState::Working, None, None).unwrap();
         (root, dir)
     }
 
@@ -465,5 +490,501 @@ fn windows_codex_inherits_the_exact_workspace_without_a_c_override() {
     assert_eq!(
         non_windows.last(),
         Some(&OsString::from(correlated_prompt("prompt", &pending)))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn input_claim_codex_refuses_replacement_before_both_readiness_routes() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::{CoreRecord, SessionState, Store, turn, update_status};
+    use std::cell::Cell;
+
+    for decision in [
+        LaunchDecisionFixture::LIFECYCLE_INJECTED,
+        LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = launch_session(root.path(), Some("0.163.0"));
+        let store = Store::open_unchecked(&directory);
+        update_status(&directory, SessionState::Working, None, None).unwrap();
+        decision.write(&directory);
+        let original = turn::current_claim_token(&store).unwrap().unwrap();
+        let surface = serde_json::from_value(
+            serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+        )
+        .unwrap();
+        let mut delivery = super::super::super::transport_test_context(
+            &directory,
+            &surface,
+            crate::native::delivery::TurnKind::Initial,
+        );
+        delivery.claim_token = &original;
+        use crate::native::delivery::Transport;
+        super::super::install_pending_turn(&directory, &original).unwrap();
+        let frame = super::super::CodexInitialPaste
+            .prepare(&delivery)
+            .unwrap()
+            .prompt;
+        assert!(frame.contains(&original));
+        let path = directory.join("prompt.txt");
+        std::fs::write(&path, &frame).unwrap();
+        let claim = store.record(CoreRecord::TurnClaim);
+        claim.remove().unwrap();
+        claim.write_private(b"successor").unwrap();
+        let start = Instant::now();
+        let calls = Cell::new(0);
+        let submitted = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let outcome = send_initial_console_with(
+            &delivery,
+            &path,
+            &mut FakeClock::new(start),
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(COMPOSER_ROW.into())
+            },
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+            |_, _, _| submitted(),
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "{decision:?}: a replaced Claim reached readiness or dispatch"
+        );
+        let error = outcome.unwrap_err();
+        assert!(!error.delivery_may_have_occurred());
+        assert_eq!(error.error().to_string(), "Codex claim changed");
+        assert_ne!(
+            turn::current_claim_token(&store).unwrap().as_deref(),
+            Some(original.as_str())
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn input_claim_codex_keeps_the_launch_decision_across_the_readiness_wait() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::{SessionState, update_status};
+    let root = tempfile::tempdir().unwrap();
+    let directory = launch_session(root.path(), Some("0.163.0"));
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    LaunchDecisionFixture::LIFECYCLE_INJECTED.write(&directory);
+    let token = turn::current_claim_token(&Reader::open_unchecked(&directory))
+        .unwrap()
+        .unwrap();
+    let start = Instant::now();
+    let injected = std::cell::Cell::new(0);
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+    )
+    .unwrap();
+    let mut delivery = super::super::super::transport_test_context(
+        &directory,
+        &surface,
+        crate::native::delivery::TurnKind::Initial,
+    );
+    delivery.claim_token = &token;
+    let path = directory.join("prompt.txt");
+    send_initial_console_with(
+        &delivery,
+        &path,
+        &mut FakeClock::new(start),
+        |_| {
+            LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED.write(&directory);
+            Ok(COMPOSER_ROW.into())
+        },
+        |_| panic!("the recorded decision selected injected readiness"),
+        |use_hooks, claim, prompt| {
+            assert!(
+                use_hooks,
+                "changing the launch record during readiness cannot switch the input route"
+            );
+            assert_eq!(claim.token, token);
+            assert_eq!(claim.directory, directory);
+            assert_eq!(prompt, path);
+            injected.set(injected.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(injected.get(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn round_one_codex_close_outranks_replacement_at_entry_and_in_readiness() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    use std::cell::Cell;
+
+    for injected in [true, false] {
+        for completed in [false, true] {
+            for close_during_wait in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let directory = launch_session(root.path(), Some("0.163.0"));
+                update_status(&directory, SessionState::Working, None, None).unwrap();
+                if injected {
+                    LaunchDecisionFixture::LIFECYCLE_INJECTED
+                } else {
+                    LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED
+                }
+                .write(&directory);
+                let store = Store::open_unchecked(&directory);
+                let token = turn::current_claim_token(&store).unwrap().unwrap();
+                let close = || {
+                    update_status(&directory, SessionState::Closed, None, None).unwrap();
+                    if completed {
+                        store.record(CoreRecord::TurnClaim).remove().unwrap();
+                    }
+                };
+                if !close_during_wait {
+                    close();
+                }
+                let reads = Cell::new(0);
+                let trusts = Cell::new(0);
+                let start = Instant::now();
+                let surface = serde_json::from_value(
+                    serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+                )
+                .unwrap();
+                let mut delivery = super::super::super::transport_test_context(
+                    &directory,
+                    &surface,
+                    crate::native::delivery::TurnKind::Initial,
+                );
+                delivery.claim_token = &token;
+                let error = send_initial_console_with(
+                    &delivery,
+                    &directory.join("prompt.txt"),
+                    &mut FakeClock::new(start),
+                    |_| {
+                        reads.set(reads.get() + 1);
+                        close();
+                        Ok(COMPOSER_ROW.into())
+                    },
+                    |_| {
+                        trusts.set(trusts.get() + 1);
+                        close();
+                        Ok(())
+                    },
+                    |_, _, _| panic!("Close reached input"),
+                )
+                .unwrap_err();
+                assert_eq!(reads.get(), usize::from(close_during_wait && injected));
+                assert_eq!(trusts.get(), usize::from(close_during_wait && !injected));
+                let gate = if injected {
+                    "the Codex composer"
+                } else {
+                    "workspace trust"
+                };
+                assert!(!error.delivery_may_have_occurred());
+                assert_eq!(
+                    error.error().to_string(),
+                    format!(
+                        "the session is closed and no longer waits for {gate}; no initial console input was sent"
+                    )
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn round_two_codex_legacy_send_preserves_the_delivery_claim_through_the_helper() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::codex::launch::tests::round_two_codex_legacy_send_preserves_the_delivery_claim_through_the_helper",
+        FirstPartyCli::Codex,
+        crate::native::console_control::ConsoleClaimRace::AfterCodexReadiness { injected: false },
+        send_initial_prompt,
+    );
+}
+
+#[test]
+fn round_two_codex_close_facts_are_independently_diagnostic() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    for tombstone in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = super::super::test_support::launch_session(root.path(), Some("0.163.0"));
+        let store = Store::open_unchecked(&directory);
+        update_status(&directory, SessionState::Working, None, None).unwrap();
+        let token = turn::current_claim_token(&store).unwrap().unwrap();
+        let mut closed = store.status().unwrap();
+        closed.state = SessionState::Closed;
+        if tombstone {
+            store.write_closed(&closed).unwrap();
+        } else {
+            store
+                .record(CoreRecord::Status)
+                .write_json(&closed)
+                .unwrap();
+        }
+        store.record(CoreRecord::TurnClaim).remove().unwrap();
+        for injected in [false, true] {
+            let error = check_readiness_claim(
+                InputClaim {
+                    directory: &directory,
+                    token: &token,
+                },
+                injected,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("the session is closed and no longer waits")
+            );
+        }
+    }
+}
+
+#[test]
+fn round_two_codex_composer_checks_claim_on_both_sides_of_screen_read() {
+    use crate::native::session::{CoreRecord, Store, update_status};
+    for retire_in_read in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_unchecked(directory.path());
+        update_status(directory.path(), SessionState::Working, None, None).unwrap();
+        let record = store.record(CoreRecord::TurnClaim);
+        record.write_private(b"1-2-3").unwrap();
+        if !retire_in_read {
+            record.remove().unwrap();
+        }
+        let start = Instant::now();
+        let mut clock = FakeClock::new(start);
+        let mut reads = 0;
+        let result = super::initial_readiness_with(
+            InputClaim {
+                directory: directory.path(),
+                token: "1-2-3",
+            },
+            true,
+            start + Duration::from_secs(2),
+            &mut clock,
+            &mut || {
+                reads += 1;
+                assert!(retire_in_read, "read the composer after Claim retirement");
+                record.remove().unwrap();
+                Ok(String::new())
+            },
+            || panic!("injected route must use the composer"),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "Codex claim changed");
+        assert_eq!(reads, usize::from(retire_in_read));
+        assert_eq!(
+            clock.slept,
+            Duration::ZERO,
+            "kept waiting after Claim retirement"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn round_two_codex_injected_send_preserves_the_delivery_claim_through_the_helper() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::codex::launch::tests::round_two_codex_injected_send_preserves_the_delivery_claim_through_the_helper",
+        FirstPartyCli::Codex,
+        crate::native::console_control::ConsoleClaimRace::AtHelper,
+        send_injected_with_framed_prompt,
+    );
+}
+
+#[test]
+fn round_two_codex_legacy_trust_checks_the_claim_before_evidence() {
+    use crate::native::session::{CoreRecord, Store, update_status};
+    let root = tempfile::tempdir().unwrap();
+    let directory = super::super::test_support::launch_session(root.path(), None);
+    crate::native::session::test_support::write_test_manifest(&directory, "codex");
+    let store = Store::open_unchecked(&directory);
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    let record = store.record(CoreRecord::TurnClaim);
+    record.remove().unwrap();
+    record.write_private(b"9-8-7").unwrap();
+    let env = crate::native::consent::Environment {
+        home: Some(root.path().into()),
+        userprofile: Some(root.path().into()),
+        codex_home: Some(root.path().into()),
+        ..Default::default()
+    };
+    let error = wait_for_legacy_trust(
+        InputClaim {
+            directory: &directory,
+            token: "1-2-3",
+        },
+        Instant::now() + Duration::from_secs(2),
+        &env,
+        &mut || panic!("readiness evidence was consulted after replacement"),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Codex claim changed");
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_codex_withholds_current_claim_at_legacy_readiness_deadline() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::update_status;
+    let root = tempfile::tempdir().unwrap();
+    let directory = launch_session(root.path(), None);
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED.write(&directory);
+    let token = turn::current_claim_token(&Reader::open_unchecked(&directory))
+        .unwrap()
+        .unwrap();
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console","session_id":"surface"}),
+    )
+    .unwrap();
+    let mut delivery = super::super::super::transport_test_context(
+        &directory,
+        &surface,
+        crate::native::delivery::TurnKind::Initial,
+    );
+    delivery.claim_token = &token;
+    let mut clock = FakeClock::new(Instant::now());
+    let now = clock.shared();
+    let result = send_initial_console_with(
+        &delivery,
+        &directory.join("unused"),
+        &mut clock,
+        |_| panic!("the legacy trust effect supplies readiness"),
+        |claim| {
+            assert_eq!(claim.token, token);
+            now.set(delivery.deadline);
+            Ok(())
+        },
+        |_, _, _| panic!("expired Codex input reached the sender"),
+    );
+    let failure = result.unwrap_err();
+    assert!(!failure.delivery_may_have_occurred());
+    assert_eq!(
+        failure.error().to_string(),
+        "delivery refused: the input deadline expired"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_codex_injected_writer_uses_original_claim_after_readiness() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::codex::launch::tests::round_three_codex_injected_writer_uses_original_claim_after_readiness",
+        FirstPartyCli::Codex,
+        crate::native::console_control::ConsoleClaimRace::AfterCodexReadiness { injected: true },
+        send_injected_with_framed_prompt,
+    );
+}
+
+#[cfg(windows)]
+fn send_injected_with_framed_prompt(
+    turn: &TurnContext<'_>,
+    path: &Path,
+) -> terminal::TerminalSendResult {
+    super::super::test_support::LaunchDecisionFixture::LIFECYCLE_INJECTED.write(turn.directory);
+    std::fs::write(
+        path,
+        format!(
+            "body\n<!-- agent-bridge-codex-turn:{} -->",
+            turn.claim_token
+        ),
+    )
+    .unwrap();
+    send_initial_prompt(turn, path)
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_codex_composer_wait_uses_original_deadline() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::update_status;
+    let root = tempfile::tempdir().unwrap();
+    let directory = launch_session(root.path(), Some("0.163.0"));
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    LaunchDecisionFixture::LIFECYCLE_INJECTED.write(&directory);
+    let token = turn::current_claim_token(&Reader::open_unchecked(&directory))
+        .unwrap()
+        .unwrap();
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console","session_id":"surface"}),
+    )
+    .unwrap();
+    let mut delivery = super::super::super::transport_test_context(
+        &directory,
+        &surface,
+        crate::native::delivery::TurnKind::Initial,
+    );
+    let start = Instant::now();
+    delivery.claim_token = &token;
+    delivery.deadline = start + Duration::from_secs(1);
+    let mut clock = FakeClock::new(start);
+    let now = clock.shared();
+    let result = send_initial_console_with(
+        &delivery,
+        &directory.join("unused"),
+        &mut clock,
+        |_| {
+            assert!(
+                now.get() < delivery.deadline,
+                "composer read after the original deadline"
+            );
+            Ok(String::new())
+        },
+        |_| panic!("injected route must use the composer"),
+        |_, _, _| panic!("empty composer evidence never arrived"),
+    );
+    let error = result.unwrap_err();
+    assert!(!error.delivery_may_have_occurred());
+    assert!(
+        error
+            .error()
+            .to_string()
+            .contains("readiness was not observed")
+    );
+    assert_eq!(now.get(), delivery.deadline);
+}
+
+#[test]
+fn round_three_codex_legacy_trust_does_not_extend_the_deadline() {
+    use crate::native::session::update_status;
+    let root = tempfile::tempdir().unwrap();
+    let directory = super::super::test_support::launch_session(root.path(), None);
+    crate::native::session::test_support::write_test_manifest(&directory, "codex");
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    let token = turn::current_claim_token(&Reader::open_unchecked(&directory))
+        .unwrap()
+        .unwrap();
+    let env = crate::native::consent::Environment {
+        home: Some(root.path().into()),
+        userprofile: Some(root.path().into()),
+        codex_home: Some(root.path().into()),
+        ..Default::default()
+    };
+    let mut calls = 0;
+    let error = wait_for_legacy_trust(
+        InputClaim {
+            directory: &directory,
+            token: &token,
+        },
+        Instant::now(),
+        &env,
+        &mut || {
+            calls += 1;
+            assert_eq!(calls, 1, "trust polled again after the caller's deadline");
+            false
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(
+        error
+            .to_string()
+            .starts_with("workspace trust is not verified")
     );
 }

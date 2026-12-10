@@ -8,9 +8,11 @@ use super::lexical::{
 use crate::native::clock::{Clock, SystemClock};
 #[cfg(windows)]
 use crate::native::console_control;
+use crate::native::session::Reader;
 #[cfg(windows)]
 use crate::native::session::RecordStore;
-use crate::native::session::{Reader, turn};
+#[cfg(test)]
+use crate::native::session::turn;
 use crate::native::terminal::{self, TerminalSendFailure as Failure, TerminalSendResult};
 use anyhow::{Context, Result, bail};
 #[cfg(windows)]
@@ -488,8 +490,7 @@ fn run(
 struct Console<'a, H> {
     client: &'a mut console_control::Client<H>,
     session: &'a terminal::TerminalSession,
-    directory: &'a Path,
-    claim: &'a str,
+    claim: crate::native::delivery::InputClaim<'a>,
     deadline: Instant,
 }
 #[cfg(windows)]
@@ -501,21 +502,9 @@ impl<H: console_control::HelperProcess> Input for Console<'_, H> {
         SystemClock.sleep(duration);
     }
     fn current(&mut self) -> Result<()> {
-        let reader = Reader::open_unchecked(self.directory);
-        match (turn::ClaimCurrency {
-            expected: Some(self.claim),
-            state: turn::ClaimState::NotEnded,
-            tombstone: turn::ClaimTombstone::Ignored,
-            expires: None,
-        })
-        .check(&reader)?
-        {
-            Ok(()) => {}
-            Err(turn::StaleClaim::Changed) => bail!("Codex claim changed"),
-            Err(_) => bail!("Codex session ended"),
-        }
-        Ok(())
+        super::check_input_claim(self.claim)
     }
+
     fn screen(&mut self) -> Result<String> {
         self.client.read_screen(self.session, self.deadline)
     }
@@ -524,7 +513,7 @@ impl<H: console_control::HelperProcess> Input for Console<'_, H> {
             let mut file = tempfile::Builder::new()
                 .prefix("pending-prompt-")
                 .suffix(".txt")
-                .tempfile_in(self.directory)?;
+                .tempfile_in(self.claim.directory)?;
             RecordStore::set_file_private(file.as_file())?;
             file.write_all(text.as_bytes())?;
             file.flush()?;
@@ -533,48 +522,44 @@ impl<H: console_control::HelperProcess> Input for Console<'_, H> {
         })()
         .map_err(Failure::not_sent)?;
         self.client
-            .send_file_text_only(self.session, file.path(), self.claim, self.deadline)
+            .send_file_text_only(self.session, file.path(), self.claim.token, self.deadline)
     }
     fn submit(&mut self, screen: &str) -> Result<bool> {
         self.client.submit_if_unchanged(
-            self.directory,
+            self.claim.directory,
             self.session,
             screen,
-            Some(self.claim),
+            Some(self.claim.token),
             self.deadline,
         )
     }
     fn bound(&mut self) -> Result<bool> {
-        Ok(super::super::turn::read_binding(self.directory, self.claim)?.is_some())
+        Ok(super::super::turn::read_binding(self.claim.directory, self.claim.token)?.is_some())
     }
 }
 
 #[cfg(windows)]
-pub(super) fn send(
+pub(super) fn send<H: console_control::HelperProcess>(
     session: &terminal::TerminalSession,
-    directory: &Path,
+    claim: crate::native::delivery::InputClaim<'_>,
     prompt_path: &Path,
     deadline: Instant,
+    client: &mut console_control::Client<H>,
 ) -> TerminalSendResult {
-    let workspace = Reader::open_unchecked(directory)
+    let workspace = Reader::open_unchecked(claim.directory)
         .manifest()
         .map_err(Failure::not_sent)?
         .workspace;
     let prompt = std::fs::read_to_string(prompt_path).map_err(|e| Failure::not_sent(e.into()))?;
-    let claim = turn::current_claim_token(&Reader::open_unchecked(directory))
-        .and_then(|c| c.context("no current Codex claim"))
-        .map_err(Failure::not_sent)?;
-    let mut client = console_control::installed();
     run(
         &mut Console {
-            client: &mut client,
+            client,
             session,
-            directory,
-            claim: &claim,
+            claim,
             deadline,
         },
         &prompt,
-        &claim,
+        claim.token,
         deadline,
         &workspace,
     )

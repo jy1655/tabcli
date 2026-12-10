@@ -22,10 +22,7 @@ fn declared_transports_preserve_framing_and_pending_cleanup() {
     install_pending_turn(directory.path(), initial.claim_token).unwrap();
     let before = std::fs::read(directory.path().join(PENDING_TURN_FILE)).unwrap();
     let prepared = AgyInitialPaste::new().prepare(&initial).unwrap();
-    assert_eq!(
-        prepared.prompt,
-        terminal_initial_prompt(directory.path(), initial.prompt).unwrap()
-    );
+    assert_eq!(prepared.prompt, terminal_initial_prompt(&initial).unwrap());
     assert!(prepared.correlation_id.is_none());
     AgyInitialPaste::new().discard_prepared(&initial, Some(&prepared));
     assert_eq!(
@@ -34,6 +31,10 @@ fn declared_transports_preserve_framing_and_pending_cleanup() {
     );
     let follow =
         super::super::transport_test_context(directory.path(), &surface, TurnKind::FollowUp);
+    Store::open_unchecked(directory.path())
+        .record(crate::native::session::CoreRecord::TurnClaim)
+        .write_private(follow.claim_token.as_bytes())
+        .unwrap();
     let prepared = AgyPaste::new().prepare(&follow).unwrap();
     let pending = read_pending_turn(directory.path()).unwrap().unwrap();
     assert_eq!(

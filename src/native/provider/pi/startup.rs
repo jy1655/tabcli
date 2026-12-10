@@ -2,9 +2,12 @@
 use super::startup_ready::{self, StartupReadiness};
 #[cfg(any(windows, test))]
 use super::turn::read_pending_turn;
-#[cfg(any(windows, test))]
-use crate::native::session::{Reader, turn};
 use crate::native::terminal;
+#[cfg(any(windows, test))]
+use crate::native::{
+    delivery::InputClaim,
+    session::{Reader, turn::StaleClaim},
+};
 #[cfg(any(windows, test))]
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -21,21 +24,31 @@ pub(super) fn send_initial_prompt(
 ) -> terminal::TerminalSendResult {
     #[cfg(windows)]
     {
-        send_initial_prompt_after_startup(turn.directory, turn.deadline, || {
+        send_initial_prompt_after_startup(turn.input_claim(), turn.deadline, || {
             super::input::send_windows(turn, prepared, prompt_path, runtime)
         })
     }
     #[cfg(not(windows))]
     {
         let _ = prepared;
-        runtime.send(turn, prompt_path)
+        super::input::send_posix(turn, prompt_path, runtime)
     }
 }
 
 #[cfg(any(windows, test))]
 fn send_initial_prompt_after_startup(
-    directory: &Path,
+    claim: InputClaim<'_>,
     deadline: Instant,
+    send: impl FnOnce() -> terminal::TerminalSendResult,
+) -> terminal::TerminalSendResult {
+    send_initial_prompt_after_startup_with(claim, deadline, startup_ready::read, send)
+}
+
+#[cfg(any(windows, test))]
+fn send_initial_prompt_after_startup_with(
+    claim: InputClaim<'_>,
+    deadline: Instant,
+    read: impl Fn(&Reader) -> StartupReadiness,
     send: impl FnOnce() -> terminal::TerminalSendResult,
 ) -> terminal::TerminalSendResult {
     // Pi's session_start(startup) follows resolution of project_trust. A fixed delay
@@ -44,29 +57,19 @@ fn send_initial_prompt_after_startup(
     let wait = || -> Result<()> {
         // The pending turn is retired with its Claim, so its absence here is a released
         // Claim as much as a turn that was never installed.
-        let pending = read_pending_turn(directory)?
+        let pending = read_pending_turn(claim.directory)?
             .context("Pi initial turn is missing; no initial console input was sent")?;
+        if pending.claim_token != claim.token {
+            bail!("Pi initial turn is no longer claimed; no initial console input was sent");
+        }
         loop {
             if Instant::now() >= deadline {
                 bail!(
                     "Pi startup has not confirmed that project trust was resolved; no initial console input was sent. Resolve the prompt in the managed terminal, then close and start a new TAB session if this request timed out"
                 );
             }
-            match (turn::ClaimCurrency {
-                expected: Some(&pending.claim_token),
-                state: turn::ClaimState::NotEnded,
-                tombstone: turn::ClaimTombstone::Refused,
-                expires: None,
-            })
-            .check(&Reader::open_unchecked(directory))?
-            {
-                Ok(()) => {}
-                Err(turn::StaleClaim::Changed) => {
-                    bail!("Pi initial turn is no longer claimed; no initial console input was sent")
-                }
-                Err(_) => bail!("Pi session ended; no initial console input was sent"),
-            }
-            match startup_ready::read(&Reader::open_unchecked(directory)) {
+            check_startup_claim(claim)?;
+            match read(&Reader::open_unchecked(claim.directory)) {
                 StartupReadiness::Absent => {}
                 StartupReadiness::Unreadable(error) => {
                     return Err(error.context(
@@ -74,9 +77,10 @@ fn send_initial_prompt_after_startup(
                     ));
                 }
                 StartupReadiness::Present(ready) => {
-                    if !ready.resolves_startup_for(&pending.claim_token) {
+                    if !ready.resolves_startup_for(claim.token) {
                         bail!("Pi startup receipt does not identify this initial turn");
                     }
+                    check_startup_claim(claim)?;
                     return Ok(());
                 }
             }
@@ -89,6 +93,17 @@ fn send_initial_prompt_after_startup(
     };
     wait().map_err(terminal::TerminalSendFailure::not_sent)?;
     send()
+}
+
+#[cfg(any(windows, test))]
+fn check_startup_claim(claim: InputClaim<'_>) -> Result<()> {
+    match claim.check()? {
+        Ok(()) => Ok(()),
+        Err(StaleClaim::Changed) => {
+            bail!("Pi initial turn is no longer claimed; no initial console input was sent")
+        }
+        Err(_) => bail!("Pi session ended; no initial console input was sent"),
+    }
 }
 
 #[cfg(test)]

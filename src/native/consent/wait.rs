@@ -79,12 +79,17 @@ pub(in crate::native) fn wait_for_native_trust(
     target: FirstPartyCli,
     deadline: Instant,
     env: &Environment,
+    before_evidence: impl Fn() -> Result<()>,
     ready: &mut dyn FnMut() -> bool,
 ) -> Result<()> {
     user_home(env)?;
-    wait_for_native_trust_with(directory, target, deadline, env, ready)
+    wait_for_native_trust_checked_with(directory, target, deadline, env, ready, &mut || {
+        before_evidence()?;
+        check_recorded_launch_option(directory, target, env, LaunchOptionRead::Observed)
+    })
 }
 
+#[cfg(test)]
 fn wait_for_native_trust_with(
     directory: &Path,
     target: FirstPartyCli,

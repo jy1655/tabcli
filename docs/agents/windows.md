@@ -188,3 +188,8 @@
 - A full-width character fills two console cells and is returned once, so a screen row
   can hold fewer characters than cells. Do not treat a short row as a failed read.
 
+## Claim-bound console input
+
+The console helper checks the expected Claim, close tombstone, status and expiry under the
+lifecycle lock for each Claim-bound write, including a launch-dialog key. Screen reads, drains
+and delays are outside that lock.

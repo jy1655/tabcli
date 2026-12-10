@@ -185,9 +185,8 @@
   TAB trims source prompts before framing: the live 25596/1094 estimates become
   25595/1093 there. Cursor-dependent blockquote fallback stays ambiguous; exact inline
   marker evidence remains usable. Unknown custom status lines require that marker.
-- Recheck the current claim, session and deadline after blocking work and at input dispatch.
-  The injected Windows helpers hold the lifecycle lock across the final claim/session/expiry
-  check and each write; screen reads and drain waits remain outside that lock.
+- Both Windows initial paste routes recheck Delivery's original Claim and the deadline
+  after blocking work and at input dispatch. See the [Windows helper write rule](windows.md#claim-bound-console-input).
   Submit one guarded Return against the exact accepted full screen; a changed screen gets
   none and ends the delivery uncertain. After the first complete read returned, wait one
   second (`SUBMIT_SETTLE`), then observe the screen again as before, until a complete draft

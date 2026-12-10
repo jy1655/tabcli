@@ -407,6 +407,10 @@ fn unsupported_platform_send_is_not_sent() {
         &close_test_terminal(),
         &root.path().join("absent-prompt"),
         close_deadline(),
+        crate::native::delivery::InputClaim {
+            directory: root.path(),
+            token: "fixture",
+        },
     )
     .unwrap_err();
     assert!(!failure.delivery_may_have_occurred());

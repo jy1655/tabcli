@@ -925,3 +925,307 @@ fn input_ack_receipt_observed_after_the_original_deadline_cannot_report_sent() {
     );
     assert!(error.contains("deadline"), "{error}");
 }
+
+#[test]
+fn input_claim_pi_withholds_surface_handoff_after_replacement() {
+    struct RecordingInput<'a> {
+        writes: &'a std::cell::Cell<usize>,
+        #[cfg(windows)]
+        clock: crate::native::clock::FakeClock,
+    }
+    impl input::Runtime for RecordingInput<'_> {
+        #[cfg(windows)]
+        fn clock(&mut self) -> &mut dyn crate::native::clock::Clock {
+            &mut self.clock
+        }
+        #[cfg(windows)]
+        fn accepted(&mut self, _: &TurnContext<'_>, _: &input::Fingerprint) -> Result<bool> {
+            panic!("a refused input has no receipt to check")
+        }
+        #[cfg(windows)]
+        fn current(&mut self, turn: &TurnContext<'_>) -> Result<()> {
+            input::Runtime::current(&mut input::Console::default(), turn)
+        }
+        fn send(&mut self, _: &TurnContext<'_>, _: &Path) -> terminal::TerminalSendResult {
+            self.writes.set(self.writes.get() + 1);
+            Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
+                "the preflight let the frame reach the Surface"
+            )))
+        }
+    }
+
+    let native = if cfg!(windows) {
+        ("windows-console", "surface")
+    } else {
+        ("tmux", "pane")
+    };
+    for (kind, surface_id) in [("herdr", "t7"), native] {
+        for initial in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let pending = super::test_support::claim_pending_turn(directory.path());
+            let store = Store::open_unchecked(directory.path());
+            super::test_support::stored_state(directory.path(), &SessionState::Working);
+            let surface = serde_json::from_value(serde_json::json!({
+                "terminal": kind, "session_id": surface_id,
+            }))
+            .unwrap();
+            let mut turn = super::super::transport_test_context(
+                directory.path(),
+                &surface,
+                if initial {
+                    delivery::TurnKind::Initial
+                } else {
+                    delivery::TurnKind::FollowUp
+                },
+            );
+            turn.claim_token = &pending.claim_token;
+            #[cfg(windows)]
+            write_ready(&store, turn.claim_token, 3, Some(1));
+            let writes = std::cell::Cell::new(0);
+            let input = RefCell::new(RecordingInput {
+                writes: &writes,
+                #[cfg(windows)]
+                clock: crate::native::clock::FakeClock::new(std::time::Instant::now()),
+            });
+            let transport: Box<dyn Transport + '_> = if initial {
+                Box::new(PiInitialPaste { input })
+            } else {
+                Box::new(PiPaste { input })
+            };
+            let prepared = transport.prepare(&turn).unwrap();
+            let path = directory.path().join("prompt.txt");
+            fs::write(&path, &prepared.prompt).unwrap();
+            let record = store.record(CoreRecord::TurnClaim);
+            record.remove().unwrap();
+            record.write_private(b"successor").unwrap();
+            let outcome = transport.send(&turn, &prepared, Some(&path));
+            assert_eq!(
+                writes.get(),
+                0,
+                "{kind}, initial={initial}: stale Claim reached the Surface"
+            );
+            let Outcome::NotSent(error) = outcome else {
+                panic!("{outcome:?}")
+            };
+            let expected = if initial && cfg!(windows) {
+                "Pi initial turn is no longer claimed; no initial console input was sent"
+            } else {
+                "Pi turn claim retired or changed"
+            };
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(fs::read(record.path()).unwrap(), b"successor");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn round_two_pi_console_send_preserves_the_delivery_claim_through_the_helper() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::pi::input_tests::round_two_pi_console_send_preserves_the_delivery_claim_through_the_helper",
+        FirstPartyCli::Pi,
+        crate::native::console_control::ConsoleClaimRace::BeforeWriter,
+        |turn, path| input::Runtime::send(&mut input::Console::default(), turn, path),
+    );
+}
+
+#[test]
+fn round_two_pi_preparation_rejects_a_foreign_pending_frame() {
+    let directory = tempfile::tempdir().unwrap();
+    let pending = super::test_support::claim_pending_turn(directory.path());
+    let store = Store::open_unchecked(directory.path());
+    store
+        .private(PENDING_TURN_FILE)
+        .write_json(&PendingPiTurn::new("9-8-7").unwrap())
+        .unwrap();
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+    )
+    .unwrap();
+    let mut turn = super::super::transport_test_context(
+        directory.path(),
+        &surface,
+        delivery::TurnKind::Initial,
+    );
+    turn.claim_token = &pending.claim_token;
+    assert!(
+        super::terminal_initial_prompt(&turn)
+            .unwrap_err()
+            .to_string()
+            .contains("does not identify")
+    );
+    assert!(
+        input::prepare_windows(&turn, true)
+            .unwrap_err()
+            .to_string()
+            .contains("does not identify")
+    );
+}
+
+#[test]
+fn round_two_pi_posix_handoff_rechecks_close_and_original_claim() {
+    struct RefuseSend;
+    impl input::Runtime for RefuseSend {
+        #[cfg(windows)]
+        fn clock(&mut self) -> &mut dyn crate::native::clock::Clock {
+            unreachable!()
+        }
+        #[cfg(windows)]
+        fn accepted(&mut self, _: &TurnContext<'_>, _: &input::Fingerprint) -> Result<bool> {
+            unreachable!()
+        }
+        #[cfg(windows)]
+        fn current(&mut self, _: &TurnContext<'_>) -> Result<()> {
+            unreachable!()
+        }
+        fn send(&mut self, _: &TurnContext<'_>, _: &Path) -> terminal::TerminalSendResult {
+            panic!("stale Pi handoff reached the POSIX Surface")
+        }
+    }
+    for case in ["replaced", "closed", "expired"] {
+        let directory = tempfile::tempdir().unwrap();
+        let pending = super::test_support::claim_pending_turn(directory.path());
+        let store = Store::open_unchecked(directory.path());
+        let surface =
+            serde_json::from_value(serde_json::json!({"terminal":"herdr", "session_id":"t7"}))
+                .unwrap();
+        let mut turn = super::super::transport_test_context(
+            directory.path(),
+            &surface,
+            delivery::TurnKind::FollowUp,
+        );
+        turn.claim_token = &pending.claim_token;
+        if case == "closed" {
+            let mut status = store.status().unwrap();
+            status.state = SessionState::Closed;
+            store.write_closed(&status).unwrap();
+        } else if case == "replaced" {
+            store.record(CoreRecord::TurnClaim).remove().unwrap();
+        } else {
+            turn.deadline = std::time::Instant::now();
+        }
+        let failure = input::send_posix(&turn, Path::new("prompt"), &mut RefuseSend).unwrap_err();
+        assert!(!failure.delivery_may_have_occurred());
+        let reason = match case {
+            "closed" => "Pi session ended",
+            "expired" => "delivery refused: the input deadline expired",
+            _ => "Pi turn claim retired or changed",
+        };
+        assert_eq!(failure.error().to_string(), reason);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn round_two_pi_rejects_foreign_capability_even_with_the_current_claim() {
+    let fixture = delivery::test_support::Fixture::new();
+    let claim = fixture.claim(false);
+    install_pending_turn(fixture.store.directory(), claim.token()).unwrap();
+    write_ready(&fixture.store, "9-8-7", 3, Some(1));
+    let mut scenario = InputScenario::new(|_| panic!("foreign capability authorized input"));
+    let mut turn = super::super::transport_test_context(
+        fixture.store.directory(),
+        &fixture.surface,
+        delivery::TurnKind::FollowUp,
+    );
+    turn.claim_token = claim.token();
+    let prepared = Prepared {
+        prompt: "prompt".into(),
+        correlation_id: None,
+    };
+    let error =
+        input::send_windows(&turn, &prepared, Path::new("unused"), &mut &mut scenario).unwrap_err();
+    assert!(format!("{:#}", error.error()).contains("start a new TAB session"));
+    assert_eq!(scenario.sends, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn round_two_pi_initial_transport_forwards_the_claim_to_startup() {
+    let fixture = delivery::test_support::Fixture::new();
+    let claim = fixture.claim(true);
+    install_pending_turn(fixture.store.directory(), claim.token()).unwrap();
+    write_ready(&fixture.store, claim.token(), 3, Some(1));
+    let mut scenario = InputScenario::new(|_| {
+        Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
+            "reached the expected writer"
+        )))
+    });
+    let error = deliver_pi(&fixture, claim, true, &mut scenario).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("reached the expected writer"),
+        "{error:#}"
+    );
+    assert_eq!(scenario.sends, 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_pi_windows_herdr_withholds_current_claim_at_deadline() {
+    let fixture = delivery::test_support::Fixture::new();
+    let claim = fixture.claim(false);
+    write_ready(&fixture.store, claim.token(), 3, Some(1));
+    let surface =
+        serde_json::from_value(serde_json::json!({"terminal":"herdr","session_id":"t7"})).unwrap();
+    let mut turn = super::super::transport_test_context(
+        fixture.store.directory(),
+        &surface,
+        delivery::TurnKind::FollowUp,
+    );
+    turn.claim_token = claim.token();
+    let mut scenario = InputScenario::new(|_| panic!("expired Pi input reached Herdr"));
+    scenario.current = Some(Box::new(|turn| {
+        input::Runtime::current(&mut input::Console::default(), turn)
+    }));
+    turn.deadline = scenario.deadline;
+    scenario.clock.shared().set(turn.deadline);
+    let prepared = Prepared {
+        prompt: "prompt".into(),
+        correlation_id: None,
+    };
+    let failure =
+        input::send_windows(&turn, &prepared, Path::new("unused"), &mut &mut scenario).unwrap_err();
+    assert!(!failure.delivery_may_have_occurred());
+    assert_eq!(
+        failure.error().to_string(),
+        "Pi input deadline expired before console input; nothing was sent"
+    );
+    assert_eq!(scenario.sends, 0);
+    assert_eq!(scenario.reads, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_pi_startup_uses_the_unextended_delivery_deadline() {
+    let fixture = delivery::test_support::Fixture::new();
+    let claim = fixture.claim(true);
+    install_pending_turn(fixture.store.directory(), claim.token()).unwrap();
+    write_ready(&fixture.store, claim.token(), 3, Some(1));
+    let mut turn = super::super::transport_test_context(
+        fixture.store.directory(),
+        &fixture.surface,
+        delivery::TurnKind::Initial,
+    );
+    turn.claim_token = claim.token();
+    turn.deadline = std::time::Instant::now();
+    let prepared = Prepared {
+        prompt: "prompt".into(),
+        correlation_id: None,
+    };
+    let mut runtime = InputScenario::new(|_| panic!("expired startup reached the writer"));
+    let failure = super::startup::send_initial_prompt(
+        &turn,
+        &prepared,
+        Path::new("unused"),
+        &mut &mut runtime,
+    )
+    .unwrap_err();
+    assert!(!failure.delivery_may_have_occurred());
+    assert!(
+        failure
+            .error()
+            .to_string()
+            .starts_with("Pi startup has not confirmed"),
+        "{failure:?}"
+    );
+}

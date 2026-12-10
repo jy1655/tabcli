@@ -1,7 +1,9 @@
 use super::HOOKS_LOADED_SOURCE;
 use super::delivery::Clock;
 use super::log::{complete_log_lines, glog_timestamp};
-use anyhow::{Context, Result, bail};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use std::time::{Duration, Instant};
 
 pub(super) const STARTUP_COMPLETED_MARKER: &str = "CLI startup completed";
@@ -393,7 +395,14 @@ where
     L: FnMut() -> Result<Option<Vec<u8>>>,
     C: Clock,
 {
-    Ok(wait_for_startup_readiness_observed(read_log, deadline, timing, poll_interval, clock)?.0)
+    Ok(wait_for_startup_readiness_observed(
+        &mut || read_log().context("Agy startup readiness could not be observed"),
+        deadline,
+        timing,
+        poll_interval,
+        clock,
+    )?
+    .0)
 }
 
 // The receipt offset and the qualifying read it was measured on, which the paste gate checks
@@ -411,7 +420,7 @@ where
 {
     let mut gate = ReadinessGate::new(clock.now(), timing);
     loop {
-        let log = read_log().context("Agy startup readiness could not be observed")?;
+        let log = read_log()?;
         let now = clock.now();
         let state = gate.observe(log.as_deref(), now);
         if state == ReadinessState::Ready

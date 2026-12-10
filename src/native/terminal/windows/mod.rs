@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNOACTIVATE, WM_CLOSE};
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
@@ -96,8 +96,9 @@ impl WindowsTerminalAdapter for ManagedConsole {
         session: &TerminalSession,
         prompt_path: &Path,
         deadline: Instant,
+        claim: crate::native::delivery::InputClaim<'_>,
     ) -> TerminalSendResult {
-        console_control::installed().send_file(session, prompt_path, deadline)
+        console_control::installed().send_file(session, prompt_path, deadline, claim)
     }
 
     fn read_screen(&self, session: &TerminalSession, deadline: Instant) -> Result<String> {
@@ -688,6 +689,7 @@ pub(in crate::native) fn console_control(
         .windows_identity()
         .context("Windows console handle is missing its process identity")?;
     let close_requested = matches!(action, ResolvedAction::Close);
+    let started = Instant::now();
     // Read before anything is ended: a close that cannot tell the host of a tab from the
     // session's processes ends nothing and says why.
     let recorded_host = match close_requested {
@@ -788,12 +790,18 @@ pub(in crate::native) fn console_control(
             print!("{}", console_control::screen_output(&screen)?);
             Ok(())
         }
-        ResolvedAction::Dialog { input: path } => {
+        ResolvedAction::Dialog {
+            input: path,
+            timeout,
+        } => {
+            let deadline = started
+                .checked_add(timeout)
+                .context("Windows console dialog timeout is too large")?;
             let payload = crate::native::session::RecordReader::at(&path).raw_bytes()?;
             dispatch_attached_input(
                 records.directory,
                 &payload,
-                AttachedInput::Dialog,
+                AttachedInput::Dialog { deadline },
                 attached_screen,
                 |chunk| {
                     let handle = open_console_input(GENERIC_WRITE)?;
@@ -804,29 +812,18 @@ pub(in crate::native) fn console_control(
                 &mut SystemClock,
             )
         }
-        ResolvedAction::Send {
-            input: path,
-            submit_count,
-            newline,
-            timeout,
-        } => {
-            let (input, deadline) = read_send_payload(&path, submit_count, timeout)?;
-            if submit_count == 0 {
-                let handle = open_console_input(GENERIC_READ | GENERIC_WRITE)?;
-                dispatch_attached_input(
-                    records.directory,
-                    input.as_bytes(),
-                    AttachedInput::Text { newline, deadline },
-                    attached_screen,
-                    |chunk| write_console_chunk(handle.as_raw_handle(), chunk),
-                    || console_pending_count(handle.as_raw_handle()),
-                    &mut std::io::stdout().lock(),
-                    &mut SystemClock,
-                )
-            } else {
-                write_console_input(&input, submit_count, newline, deadline)
-            }
-        }
+        ResolvedAction::Send(send) => dispatch_attached_send(
+            records.directory,
+            send,
+            || {
+                open_console_input(GENERIC_READ | GENERIC_WRITE)
+                    .context("failed to open managed Windows console input")
+            },
+            |handle, chunk| write_console_chunk(handle.as_raw_handle(), chunk),
+            |handle| console_pending_count(handle.as_raw_handle()),
+            &mut std::io::stdout().lock(),
+            &mut SystemClock,
+        ),
         ResolvedAction::Window { .. } => loop {
             if let Some(window) = focus::attached_console_host_window() {
                 print!("{}", console_control::window_output(window));
@@ -1039,7 +1036,7 @@ fn screen_row(cells: &[u16], read: u32) -> Result<String> {
     Ok(String::from_utf16(characters)?)
 }
 
-pub(in crate::native) fn read_send_payload(
+fn read_send_payload(
     path: &Path,
     submit_count: usize,
     timeout: Duration,
@@ -1062,21 +1059,21 @@ fn dispatch_with_claim<T>(
     directory: &Path,
     expected: Option<&str>,
     expires: Option<u128>,
+    within_budget: impl FnOnce() -> bool,
     write: impl FnOnce() -> Result<T>,
 ) -> Result<Option<T>> {
     let Some(expected) = expected else {
         return write().map(Some);
     };
     let store = Store::open_unchecked(directory);
-    use crate::native::session::turn;
-    Ok((turn::ClaimCurrency {
-        expected: Some(expected),
-        state: turn::ClaimState::NotEnded,
-        tombstone: turn::ClaimTombstone::Ignored,
-        expires,
-    })
-    .run(&store, write)?
-    .ok())
+    use crate::native::session::turn::ClaimCurrency;
+    let verdict = ClaimCurrency::input(expected, expires)
+        .run(&store, || Ok(within_budget().then(write).transpose()))
+        .context("could not verify claim currency before input")?;
+    match verdict {
+        Ok(result) => result,
+        Err(_) => Ok(None),
+    }
 }
 
 fn guarded_text_write_with(
@@ -1088,11 +1085,15 @@ fn guarded_text_write_with(
     let result = guard(&mut || {
         *attempted = true;
         write()
-    })?;
+    });
     match result {
-        Some(count) => Ok(count),
-        None if !previously_attempted => bail!("{}", console_control::STALE_BEFORE_INPUT),
-        None => bail!("{}", console_control::STALE_AFTER_INPUT),
+        Ok(Some(count)) => Ok(count),
+        Ok(None) if !previously_attempted => bail!("{}", console_control::STALE_BEFORE_INPUT),
+        Ok(None) => bail!("{}", console_control::STALE_AFTER_INPUT),
+        Err(error) if !*attempted => {
+            bail!("{}\n{error:#}", console_control::CLAIM_GUARD_BEFORE_INPUT)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1113,16 +1114,23 @@ fn guarded_key_with(
 }
 
 pub(in crate::native) enum AttachedInput {
-    Dialog,
+    Dialog {
+        deadline: Instant,
+    },
     Text {
         newline: ConsoleNewline,
         deadline: Instant,
+    },
+    ClaimedSend {
+        newline: ConsoleNewline,
+        deadline: Instant,
+        submit_count: usize,
     },
 }
 
 // Shared post-attachment dispatch. Tests replace only screen and console operations.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::native) fn dispatch_attached_input(
+pub(in crate::native) fn dispatch_attached_input<C: Clock>(
     directory: &Path,
     payload: &[u8],
     action: AttachedInput,
@@ -1130,16 +1138,17 @@ pub(in crate::native) fn dispatch_attached_input(
     mut write: impl FnMut(&[INPUT_RECORD]) -> Result<u32>,
     pending: impl FnMut() -> Result<u32>,
     output: &mut impl std::io::Write,
-    clock: &mut impl Clock,
+    clock: &mut C,
 ) -> Result<()> {
-    match action {
-        AttachedInput::Dialog => {
+    let (newline, deadline, default_count) = match action {
+        AttachedInput::Dialog { deadline } => {
             let input = console_control::decode_dialog_payload(payload)?;
             let outcome = guarded_key_with(&input, &screen()?, |key| {
                 dispatch_with_claim(
                     directory,
                     input.expected_claim.as_deref(),
                     input.expires_unix_ms,
+                    || clock.now() < deadline,
                     || {
                         let records = build_dialog_records(key);
                         check_written_count(write(&records)?, records.len())
@@ -1147,35 +1156,59 @@ pub(in crate::native) fn dispatch_attached_input(
                 )
                 .map(|v| v.is_some())
             })?;
-            console_control::write_dialog_reply(output, outcome)?;
-            Ok(())
+            return console_control::write_dialog_reply(output, outcome);
         }
-        AttachedInput::Text { newline, deadline } => {
-            let input = console_control::decode_text_payload(payload)?;
-            let mut attempted = false;
-            write_text_only_with(
-                &input.text,
-                newline,
-                deadline,
-                |chunk| {
-                    guarded_text_write_with(
-                        &mut attempted,
-                        |write| {
-                            dispatch_with_claim(
-                                directory,
-                                input.expected_claim.as_deref(),
-                                input.expires_unix_ms,
-                                write,
-                            )
-                        },
-                        || write(chunk),
-                    )
-                },
-                pending,
-                output,
-                clock,
-            )
-        }
+        AttachedInput::Text { newline, deadline } => (newline, deadline, None),
+        AttachedInput::ClaimedSend {
+            newline,
+            deadline,
+            submit_count,
+        } => (newline, deadline, Some(submit_count)),
+    };
+    let input = console_control::decode_text_payload(payload)?;
+    if default_count.is_some()
+        && (input.expected_claim.as_deref().is_none_or(str::is_empty)
+            || input.expires_unix_ms.is_none())
+    {
+        bail!("claimed Windows console send requires a Claim and expiry");
+    }
+
+    let mut attempted = false;
+    let guarded_write = |chunk: &[INPUT_RECORD], clock: &mut C| {
+        guarded_text_write_with(
+            &mut attempted,
+            |write| {
+                dispatch_with_claim(
+                    directory,
+                    input.expected_claim.as_deref(),
+                    input.expires_unix_ms,
+                    || clock.now() < deadline,
+                    write,
+                )
+            },
+            || write(chunk),
+        )
+    };
+    if let Some(count) = default_count {
+        write_console_input_with(
+            &input.text,
+            count,
+            newline,
+            deadline,
+            guarded_write,
+            pending,
+            clock,
+        )
+    } else {
+        write_text_only_with(
+            &input.text,
+            newline,
+            deadline,
+            guarded_write,
+            pending,
+            output,
+            clock,
+        )
     }
 }
 
@@ -1389,64 +1422,94 @@ fn wait_for_console_process_exit(process: &OwnedHandle) -> Result<()> {
     }
 }
 
-fn write_console_input(
+pub(in crate::native) fn dispatch_attached_send<H>(
+    directory: &Path,
+    send: console_control::ResolvedSend,
+    open: impl FnOnce() -> Result<H>,
+    mut write: impl FnMut(&H, &[INPUT_RECORD]) -> Result<u32>,
+    mut pending: impl FnMut(&H) -> Result<u32>,
+    output: &mut impl std::io::Write,
+    clock: &mut impl Clock,
+) -> Result<()> {
+    let (input, deadline) = read_send_payload(&send.input, send.submit_count, send.timeout)?;
+    let handle = open()?;
+    let claimed = send.claimed();
+    let submit_count = send.submit_count;
+    let newline = send.newline;
+    let mut write = |chunk: &[INPUT_RECORD]| write(&handle, chunk);
+    let pending = || pending(&handle);
+    if submit_count == 0 || claimed {
+        let action = if claimed {
+            AttachedInput::ClaimedSend {
+                newline,
+                deadline,
+                submit_count,
+            }
+        } else {
+            AttachedInput::Text { newline, deadline }
+        };
+        return dispatch_attached_input(
+            directory,
+            input.as_bytes(),
+            action,
+            || unreachable!("text sends do not read the screen"),
+            write,
+            pending,
+            output,
+            clock,
+        );
+    }
+    if clock.now() >= deadline {
+        bail!("Windows console input timed out before delivery");
+    }
+    write_console_input_with(
+        &input,
+        submit_count,
+        newline,
+        deadline,
+        |chunk, _| write(chunk),
+        pending,
+        clock,
+    )
+}
+
+fn write_console_input_with<C: Clock>(
     input: &str,
     submit_count: usize,
     newline: ConsoleNewline,
     deadline: Instant,
+    mut write: impl FnMut(&[INPUT_RECORD], &mut C) -> Result<u32>,
+    mut pending: impl FnMut() -> Result<u32>,
+    clock: &mut C,
 ) -> Result<()> {
-    let console_name = "CONIN$\0".encode_utf16().collect::<Vec<_>>();
-    let handle = unsafe {
-        CreateFileW(
-            console_name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to open managed Windows console input");
-    }
-    let result = (|| {
-        let first_submit =
-            super::windows_budget::windows_console_immediate_submit_count(submit_count);
-        if Instant::now() >= deadline {
-            bail!("Windows console input timed out before delivery");
-        }
-        write_input_records(
-            handle,
-            &build_console_input_records(input, first_submit, newline),
+    let first_submit = super::windows_budget::windows_console_immediate_submit_count(submit_count);
+    write_input_records(
+        &build_console_input_records(input, first_submit, newline),
+        |chunk| write(chunk, clock),
+    )?;
+    for _ in first_submit..submit_count {
+        // Codex detects the fast synthetic text batch as a paste. Keep both
+        // its confirmation Return and later submission Return out of that
+        // batch so processing speed cannot decide which action they perform.
+        let delay = super::windows_budget::windows_console_extra_submit_delay();
+        // Temporary measure for issue #124
+        wait_for_console_input_drain_with(
+            &mut pending,
+            deadline - delay,
+            Duration::from_millis(50),
+            clock,
         )?;
-        for _ in first_submit..submit_count {
-            // Codex detects the fast synthetic text batch as a paste. Keep both
-            // its confirmation Return and later submission Return out of that
-            // batch so processing speed cannot decide which action they perform.
-            let delay = super::windows_budget::windows_console_extra_submit_delay();
-            // Temporary measure for issue #124
-            wait_for_console_input_drain_with(
-                || console_pending_count(handle),
-                deadline - delay,
-                Duration::from_millis(50),
-                &mut SystemClock,
-            )?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if delay >= remaining {
-                bail!("Windows console input timed out before the next submission Return");
-            }
-            std::thread::sleep(delay);
-            write_input_records(
-                handle,
-                &build_console_input_records("", 1, ConsoleNewline::LineFeed),
-            )?;
+        let remaining = deadline.saturating_duration_since(clock.now());
+        if delay >= remaining {
+            bail!("Windows console input timed out before the next submission Return");
         }
-        Ok(())
-    })();
-    unsafe { CloseHandle(handle) };
-    result
+        clock.sleep(delay);
+        write_input_records(
+            &build_console_input_records("", 1, ConsoleNewline::LineFeed),
+            |chunk| write(chunk, clock),
+        )?;
+    }
+    Ok(())
 }
 
 fn console_pending_count(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<u32> {
@@ -1458,21 +1521,21 @@ fn console_pending_count(handle: windows_sys::Win32::Foundation::HANDLE) -> Resu
     Ok(pending)
 }
 
-fn write_text_only_with(
+fn write_text_only_with<C: Clock>(
     input: &str,
     newline: ConsoleNewline,
     deadline: Instant,
-    mut write: impl FnMut(&[INPUT_RECORD]) -> Result<u32>,
+    mut write: impl FnMut(&[INPUT_RECORD], &mut C) -> Result<u32>,
     pending: impl FnMut() -> Result<u32>,
     output: &mut impl std::io::Write,
-    clock: &mut impl Clock,
+    clock: &mut C,
 ) -> Result<()> {
     let records = build_console_input_records(input, 0, newline);
     for chunk in records.chunks(1024) {
         if clock.now() >= deadline {
             bail!("Windows console input timed out during text delivery");
         }
-        check_written_count(write(chunk)?, chunk.len())?;
+        check_written_count(write(chunk, clock)?, chunk.len())?;
     }
     wait_for_console_input_drain_with(pending, deadline, Duration::from_millis(50), clock)?;
     if clock.now() >= deadline {
@@ -1499,11 +1562,11 @@ fn wait_for_console_input_drain_with(
 }
 
 fn write_input_records(
-    handle: windows_sys::Win32::Foundation::HANDLE,
     records: &[INPUT_RECORD],
+    mut write: impl FnMut(&[INPUT_RECORD]) -> Result<u32>,
 ) -> Result<()> {
     for chunk in records.chunks(1024) {
-        check_written_count(write_console_chunk(handle, chunk)?, chunk.len())?;
+        check_written_count(write(chunk)?, chunk.len())?;
     }
     Ok(())
 }

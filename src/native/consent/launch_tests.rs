@@ -515,6 +515,29 @@ fn launch_dialog_claim_and_original_expiry_reach_real_helper() {
         return;
     }
     let root = PathBuf::from(std::env::var_os("AGENT_BRIDGE_NATIVE_STATE_DIR").unwrap());
+    struct DeadlineSurface<S> {
+        surface: S,
+        original: Instant,
+    }
+    impl<S: DialogSurface> DialogSurface for DeadlineSurface<S> {
+        fn guarded_key(&self) -> GuardedKey {
+            self.surface.guarded_key()
+        }
+        fn screen(&mut self, id: &str, deadline: Instant) -> Result<String> {
+            self.surface.screen(id, deadline)
+        }
+        fn answer(
+            &mut self,
+            input: &terminal::GuardedDialogInput,
+            deadline: Instant,
+        ) -> Result<bool> {
+            assert_eq!(
+                deadline, self.original,
+                "launch dialog extended the original input deadline"
+            );
+            self.surface.answer(input, deadline)
+        }
+    }
     let mut failures = Vec::new();
     for change in ["retired", "replaced", "closed", "expired"] {
         let h = Harness::new();
@@ -539,11 +562,14 @@ fn launch_dialog_claim_and_original_expiry_reach_real_helper() {
         let expiry_floor = crate::native::session::primitives::unix_ms() + 3000;
         let screen = h.screen();
         crate::native::console_control::with_in_process_helper(
-            &directory,
+            crate::native::delivery::InputClaim {
+                directory: &directory,
+                token: claim.token(),
+            },
             &surface,
             FirstPartyCli::Claude,
-            1,
-            change,
+            start + Duration::from_secs(3),
+            (1, change),
             &screen,
             |client| {
                 let error = LaunchDialog {
@@ -556,24 +582,27 @@ fn launch_dialog_claim_and_original_expiry_reach_real_helper() {
                     provider::launch_dialog(FirstPartyCli::Claude),
                     &h.stores.env,
                     &mut clock,
-                    &mut ScriptedSurface {
-                        screen: || Ok(screen.clone()),
-                        dispatch: |input: &terminal::GuardedDialogInput| {
-                            assert_eq!(input.expected_claim.as_deref(), Some(claim.token()));
-                            assert_eq!(now.get() - start, Duration::from_secs(1));
-                            let expiry = input.expires_unix_ms.unwrap();
-                            assert!(
-                                (expiry_floor
-                                    ..=crate::native::session::primitives::unix_ms() + 3000)
-                                    .contains(&expiry),
-                                "original expiry {expiry} vs {expiry_floor}"
-                            );
-                            client.guarded_dialog_input(
-                                &directory,
-                                &surface,
-                                input,
-                                Instant::now() + Duration::from_secs(3),
-                            )
+                    &mut DeadlineSurface {
+                        original: start + Duration::from_secs(3),
+                        surface: ScriptedSurface {
+                            screen: || Ok(screen.clone()),
+                            dispatch: |input: &terminal::GuardedDialogInput| {
+                                assert_eq!(input.expected_claim.as_deref(), Some(claim.token()));
+                                assert_eq!(now.get() - start, Duration::from_secs(1));
+                                let expiry = input.expires_unix_ms.unwrap();
+                                assert!(
+                                    (expiry_floor
+                                        ..=crate::native::session::primitives::unix_ms() + 3000)
+                                        .contains(&expiry),
+                                    "original expiry {expiry} vs {expiry_floor}"
+                                );
+                                client.guarded_dialog_input(
+                                    &directory,
+                                    &surface,
+                                    input,
+                                    start + Duration::from_secs(3),
+                                )
+                            },
                         },
                     },
                 )

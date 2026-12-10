@@ -228,10 +228,13 @@ fn version_like(word: &str) -> bool {
 // See docs/verification/2026-10-12-reopen-source-notes.md.
 const CODEX_REOPEN_UNSUPPORTED: &str = "reopen unsupported: Codex reopen is not implemented in this slice; it requires the thread writer-lock and queued_items gates and a live check of resume-while-held behavior";
 
-fn terminal_initial_prompt(directory: &Path, prompt: &str) -> Result<String> {
-    let pending =
-        read_pending_turn(directory)?.context("Codex initial turn correlation state is missing")?;
-    Ok(correlated_prompt(prompt, &pending))
+fn terminal_initial_prompt(turn: &TurnContext<'_>) -> Result<String> {
+    let pending = read_pending_turn(turn.directory)?
+        .context("Codex initial turn correlation state is missing")?;
+    if pending.claim_token != turn.claim_token {
+        bail!("Codex pending turn does not identify this delivery claim");
+    }
+    Ok(correlated_prompt(turn.prompt, &pending))
 }
 
 struct CodexInitialPaste;
@@ -264,17 +267,12 @@ impl Transport for CodexInitialPaste {
             );
         }
         Ok(Prepared {
-            prompt: terminal_initial_prompt(turn.directory, turn.prompt)?,
+            prompt: terminal_initial_prompt(turn)?,
             correlation_id: None,
         })
     }
     fn send(&self, turn: &TurnContext<'_>, _: &Prepared, file: Option<&Path>) -> Outcome {
-        send_initial_prompt(
-            turn.surface,
-            file.expect("surface transport has a prompt file"),
-            turn.deadline,
-        )
-        .into()
+        send_initial_prompt(turn, file.expect("surface transport has a prompt file")).into()
     }
     fn discard_prepared(&self, _: &TurnContext<'_>, _: Option<&Prepared>) {}
 }

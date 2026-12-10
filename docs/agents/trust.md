@@ -99,6 +99,8 @@
   (`a_command_without_a_launch_option_starts_whatever_the_consent_record_holds`).
 - A grant must still match the provider, workspace, option and any settings file named by the
   plan (`the_spawn_fence_asks_about_the_commands_own_launch_option`).
+- On a Surface that permits a guarded launch-dialog key, a committed Close withholds the key
+  at its Claim check.
 - Inherited consent never authorizes a dialog key
   (`applied_or_inherited_consent_takes_no_key`).
 - A wait for workspace trust ends when its session has ended, and looks at the session

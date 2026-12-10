@@ -28,7 +28,10 @@ fn paste_preparation_requires_trust_correlation_and_readiness_in_order() {
     };
     assert!(
         PreparedTerminalTurn::prepare_with(
-            tmp.path(),
+            InputClaim {
+                directory: tmp.path(),
+                token: "1-2-3"
+            },
             &mut (),
             |_| bail!("session ended during trust wait"),
             readiness
@@ -37,7 +40,16 @@ fn paste_preparation_requires_trust_correlation_and_readiness_in_order() {
     );
     assert_eq!(readiness_reads.get(), 0);
     assert!(
-        PreparedTerminalTurn::prepare_with(tmp.path(), &mut (), |_| Ok(()), readiness).is_err()
+        PreparedTerminalTurn::prepare_with(
+            InputClaim {
+                directory: tmp.path(),
+                token: "1-2-3"
+            },
+            &mut (),
+            |_| Ok(()),
+            readiness
+        )
+        .is_err()
     );
     assert_eq!(
         readiness_reads.get(),
@@ -46,8 +58,16 @@ fn paste_preparation_requires_trust_correlation_and_readiness_in_order() {
     );
     install_pending_turn(tmp.path(), "1-2-3").unwrap();
     assert!(
-        PreparedTerminalTurn::prepare_with(tmp.path(), &mut (), |_| Ok(()), |_| bail!("not ready"))
-            .is_err()
+        PreparedTerminalTurn::prepare_with(
+            InputClaim {
+                directory: tmp.path(),
+                token: "1-2-3"
+            },
+            &mut (),
+            |_| Ok(()),
+            |_| bail!("not ready")
+        )
+        .is_err()
     );
     assert!(!tmp.path().join("agy-input-1-2-3.json").exists());
 }
@@ -59,7 +79,10 @@ fn prepared_paste_uses_the_ready_read_offset_once_and_never_retries() {
     for failure in ["none", "not-sent", "send-uncertain", "receipt-uncertain"] {
         let order = std::cell::RefCell::new(Vec::new());
         let prepared = PreparedTerminalTurn::prepare_with(
-            tmp.path(),
+            InputClaim {
+                directory: tmp.path(),
+                token: "1-2-3",
+            },
             &mut (),
             |_| {
                 order.borrow_mut().push("trust");
@@ -74,7 +97,7 @@ fn prepared_paste_uses_the_ready_read_offset_once_and_never_retries() {
         let result = prepared.deliver(
             "iterm2",
             &mut (),
-            || {
+            |_| {
                 order.borrow_mut().push("dispatch-check");
                 Ok(())
             },
@@ -128,7 +151,7 @@ fn missing_receipt_is_traced_once_and_trace_failure_does_not_cancel_delivery() {
         26060,
         "apple-terminal",
         &mut (),
-        || Ok(()),
+        |_| Ok(()),
         |_| {
             sends.set(sends.get() + 1);
             Ok(())
@@ -158,7 +181,7 @@ fn missing_receipt_is_traced_once_and_trace_failure_does_not_cancel_delivery() {
         10,
         "iterm2",
         &mut (),
-        || Ok(()),
+        |_| Ok(()),
         |_| {
             sends.set(sends.get() + 1);
             Ok(())
@@ -175,7 +198,7 @@ fn missing_receipt_is_traced_once_and_trace_failure_does_not_cancel_delivery() {
         10,
         "iterm2",
         &mut (),
-        || Ok(()),
+        |_| Ok(()),
         |_| {
             Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
                 "deadline"
@@ -366,14 +389,22 @@ fn a_refused_dispatch_check_leaves_the_paste_timestamps_empty() {
     let tmp = tempfile::tempdir().unwrap();
     install_pending_turn(tmp.path(), "1-2-3").unwrap();
     let trace_path = tmp.path().join("agy-input-1-2-3.json");
-    let prepared =
-        PreparedTerminalTurn::prepare_with(tmp.path(), &mut (), |_| Ok(()), |_| Ok(26060)).unwrap();
+    let prepared = PreparedTerminalTurn::prepare_with(
+        InputClaim {
+            directory: tmp.path(),
+            token: "1-2-3",
+        },
+        &mut (),
+        |_| Ok(()),
+        |_| Ok(26060),
+    )
+    .unwrap();
     let sends = std::cell::Cell::new(0);
     let error = prepared
         .deliver(
             "iterm2",
             &mut (),
-            || bail!("consent withdrawn"),
+            |_| bail!("consent withdrawn"),
             |_| {
                 sends.set(sends.get() + 1);
                 Ok(())
@@ -395,14 +426,22 @@ fn a_refused_dispatch_check_leaves_the_paste_timestamps_empty() {
             .contains("consent withdrawn")
     );
     // A paste that goes ahead: the started timestamp is taken after the check.
-    let prepared =
-        PreparedTerminalTurn::prepare_with(tmp.path(), &mut (), |_| Ok(()), |_| Ok(26060)).unwrap();
+    let prepared = PreparedTerminalTurn::prepare_with(
+        InputClaim {
+            directory: tmp.path(),
+            token: "1-2-3",
+        },
+        &mut (),
+        |_| Ok(()),
+        |_| Ok(26060),
+    )
+    .unwrap();
     let checked_at = std::cell::Cell::new(0);
     prepared
         .deliver(
             "iterm2",
             &mut (),
-            || {
+            |_| {
                 std::thread::sleep(Duration::from_millis(5));
                 checked_at.set(crate::native::session::primitives::unix_ms());
                 Ok(())

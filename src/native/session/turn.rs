@@ -77,7 +77,16 @@ pub(in crate::native) struct ClaimCurrency<'a> {
     pub(in crate::native) expires: Option<u128>,
 }
 
-impl ClaimCurrency<'_> {
+impl<'a> ClaimCurrency<'a> {
+    pub(in crate::native) fn input(expected: &'a str, expires: Option<u128>) -> Self {
+        Self {
+            expected: Some(expected),
+            state: ClaimState::NotEnded,
+            tombstone: ClaimTombstone::Refused,
+            expires,
+        }
+    }
+
     /// Caller holds the lifecycle lock, or explicitly accepts an advisory observation.
     pub(in crate::native) fn check(
         &self,
@@ -456,6 +465,12 @@ pub(in crate::native) struct Claim {
 
 impl Claim {
     pub(in crate::native) fn begin_delivery(&mut self) -> Result<()> {
+        self.begin_delivery_with(|store| {
+            update_status(store.directory(), SessionState::Working, None, None)
+        })
+    }
+
+    fn begin_delivery_with(&mut self, working: impl FnOnce(&Store) -> Result<()>) -> Result<()> {
         let directory = self
             .path
             .parent()
@@ -472,7 +487,7 @@ impl Claim {
         if let Some(id) = &self.follow_up_session {
             session::hold::permit(&store, id)?;
         }
-        update_status(directory, SessionState::Working, None, None)
+        working(&store)
     }
 
     pub(in crate::native) fn settle_delivery(&mut self, delivery: Delivery<'_>) -> Result<()> {
@@ -1505,4 +1520,40 @@ pub(in crate::native) fn wait(
         deadline,
         requested,
     )
+}
+
+#[cfg(test)]
+#[test]
+fn round_two_begin_delivery_keeps_the_lock_through_working_publication() {
+    let fixture = crate::native::delivery::test_support::Fixture::new();
+    let mut claim = fixture.claim(false);
+    claim
+        .begin_delivery_with(|store| {
+            assert!(
+                store.try_lock()?.is_none(),
+                "begin delivery released the lifecycle lock"
+            );
+            update_status(store.directory(), SessionState::Working, None, None)
+        })
+        .unwrap();
+    assert_eq!(fixture.store.status().unwrap().state, SessionState::Working);
+}
+
+#[cfg(test)]
+#[test]
+fn round_two_begin_delivery_rejects_closed_status_before_publication() {
+    let fixture = crate::native::delivery::test_support::Fixture::new();
+    let mut claim = fixture.claim(false);
+    let mut status = fixture.store.status().unwrap();
+    status.state = SessionState::Closed;
+    fixture
+        .store
+        .record(CoreRecord::Status)
+        .write_json(&status)
+        .unwrap();
+    assert!(fixture.store.closed_if_present().unwrap().is_none());
+    let error = claim
+        .begin_delivery_with(|_| panic!("closed status reached the publication effect"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "delivery refused: the session is closed");
 }

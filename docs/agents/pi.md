@@ -69,6 +69,7 @@
 - Native Windows Pi input has no verified addressed first-party endpoint with per-turn
   acceptance. TAB requires the installed extension's actual schema 2 or 3 startup record
   with `input_ack_schema: 1` before one console attempt, never a version inference.
+  Windows startup and the paste use Delivery's Claim.
   The extension matches the complete framed prompt's SHA-256 and UTF-8 byte length to
   Pi pending state at `before_agent_start`. Reading that Claim's pending turn again at the
   correlated `agent_start` (a schema 2 extension: core `turn.claim`) witnesses

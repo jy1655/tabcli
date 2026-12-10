@@ -516,7 +516,7 @@ fn protocol_reserve_and_proven_prewrite_refusal_release_claim() {
     }
 }
 #[test]
-fn unrelated_provider_routes_keep_send_file_and_single_return_facts() {
+fn unrelated_provider_routes_keep_single_return_facts() {
     // Pin the dispatch seam as well as the record-level Windows tests from R1.
     use agent_bridge::FirstPartyCli;
     for provider in [FirstPartyCli::Agy, FirstPartyCli::Pi] {
@@ -538,23 +538,6 @@ fn unrelated_provider_routes_keep_send_file_and_single_return_facts() {
             .submit_count,
             1
         );
-    }
-    for (source, console_source, dispatch) in [
-        (
-            include_str!("../../../agy/mod.rs"),
-            include_str!("../../../agy/delivery.rs"),
-            "terminal::send_file(session, prompt, deadline)",
-        ),
-        (
-            include_str!("../../../pi/mod.rs"),
-            include_str!("../../../pi/input.rs"),
-            "terminal::send_file(turn.surface, path, turn.deadline)",
-        ),
-    ] {
-        assert!(console_source.contains(dispatch));
-        assert!(source.contains("submit_count: 1"));
-        assert!(!source.contains("send_file_text_only"));
-        assert!(!console_source.contains("send_file_text_only"));
     }
 }
 
@@ -622,21 +605,6 @@ fn no_binding_diagnostic_distinguishes_all_final_screen_classes() {
         assert_eq!(io.calls.iter().filter(|c| **c == "submit").count(), 1);
         settle(claim, Err(error));
     }
-    let agy_delivery = include_str!("../../../agy/delivery.rs");
-    let console_io = agy_delivery
-        .split_once("impl Io for ConsoleIo {")
-        .unwrap()
-        .1
-        .split_once("// Only preparation")
-        .unwrap()
-        .0;
-    assert!(console_io.contains("terminal::send_file(session, prompt, deadline)"));
-    assert!(
-        agy_delivery.contains("|runtime| runtime.split().1.send(session, prompt_path, deadline)")
-    );
-    assert!(!agy_delivery.contains("send_file_text_only"));
-    let agy_transport = include_str!("../../../agy/mod.rs");
-    assert!(agy_transport.contains("&mut *self.runtime.borrow_mut()"));
 }
 
 #[test]
@@ -1284,23 +1252,32 @@ fn real_console_payload_to_helper_seam_fences_late_retirement() {
             let token = claim.token().to_owned();
             let prompt = format!("body\n<!-- agent-bridge-codex-turn:{token} -->");
             let session = serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1", "managed_session_id":directory.file_name().unwrap().to_str().unwrap()})).unwrap();
+            crate::native::session::test_support::write_test_manifest(&directory, "codex");
+            let path = directory.join("framed-prompt.txt");
+            std::fs::write(&path, &prompt).unwrap();
             let deadline = Instant::now() + Duration::from_secs(25);
             crate::native::console_control::with_in_process_helper(
-                &directory,
+                crate::native::delivery::InputClaim {
+                    directory: &directory,
+                    token: &token,
+                },
                 &session,
                 agent_bridge::FirstPartyCli::Codex,
-                phase,
-                change,
+                deadline,
+                (phase, change),
                 &frame(&prompt),
                 |client| {
-                    let mut io = Console {
-                        client,
-                        session: &session,
-                        directory: &directory,
-                        claim: &token,
+                    let error = send(
+                        &session,
+                        crate::native::delivery::InputClaim {
+                            directory: &directory,
+                            token: &token,
+                        },
+                        &path,
                         deadline,
-                    };
-                    let error = run(&mut io, &prompt, &token, deadline).unwrap_err();
+                        client,
+                    )
+                    .unwrap_err();
                     assert_eq!(error.delivery_may_have_occurred(), phase != 1);
                     assert!(error.error().to_string().contains("stale"), "{error:?}");
                 },
@@ -1728,4 +1705,81 @@ fn draft_observation_diagnostics_carry_no_draft_text() {
             assert!(!text.contains("agent-bridge-codex-turn"), "{case}: {text}");
         }
     }
+}
+
+#[test]
+#[cfg(windows)]
+fn round_two_codex_console_observes_the_original_claim_and_its_binding() {
+    let (fake, claim, _) = Fake::new();
+    let directory = fake.root.path();
+    let store = Store::open_unchecked(directory);
+    let token = claim.token();
+    let session =
+        serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1"}))
+            .unwrap();
+    let mut client = console_control::installed();
+    let mut io = Console {
+        client: &mut client,
+        session: &session,
+        claim: super::super::InputClaim { directory, token },
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    store
+        .private(&format!("codex-turn-{token}.json"))
+        .write_json(&serde_json::json!({
+            "schema":1, "claim_token":token, "thread_id":"018fa6ae-a440-7dc2-8a6d-69f50148324d",
+            "turn_id":"one", "transcript_path":"rollout.jsonl", "bound_unix_ms":1
+        }))
+        .unwrap();
+    assert!(io.bound().unwrap(), "ignored the original Claim's binding");
+    store
+        .record(crate::native::session::CoreRecord::TurnClaim)
+        .remove()
+        .unwrap();
+    assert!(
+        io.current().is_err(),
+        "console observation accepted a retired Claim"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_codex_paste_protocol_uses_the_original_deadline() {
+    let Some(root) = crate::native::console_control::isolated_root(
+        "native::provider::codex::launch::paste::tests::round_three_codex_paste_protocol_uses_the_original_deadline",
+        "AB_CODEX_PASTE_BUDGET",
+    ) else {
+        return;
+    };
+    let directory = root.join("session-paste-budget");
+    std::fs::create_dir_all(directory.join("events")).unwrap();
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    let claim = turn::claim(&Store::open_unchecked(&directory), &[]).unwrap();
+    let path = directory.join("prompt.txt");
+    std::fs::write(
+        &path,
+        format!("body\n<!-- agent-bridge-codex-turn:{} -->", claim.token()),
+    )
+    .unwrap();
+    let session = serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1", "managed_session_id":"session-paste-budget"})).unwrap();
+    let original = crate::native::delivery::InputClaim {
+        directory: &directory,
+        token: claim.token(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    crate::native::console_control::with_in_process_helper(
+        original,
+        &session,
+        agent_bridge::FirstPartyCli::Codex,
+        deadline,
+        (0, ""),
+        "",
+        |client| {
+            let error = send(&session, original, &path, deadline, client).unwrap_err();
+            assert_eq!(
+                error.error().to_string(),
+                "not enough time left to observe the paste"
+            );
+        },
+    );
 }

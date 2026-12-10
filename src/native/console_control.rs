@@ -43,6 +43,7 @@ enum Operation {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SendMode {
     ProviderDefault,
+    ClaimedDefault,
     Submit(NonZeroUsize),
     TextOnly,
 }
@@ -59,7 +60,7 @@ impl SendMode {
     #[cfg(windows)]
     fn override_count(self) -> Option<usize> {
         match self {
-            Self::ProviderDefault => None,
+            Self::ProviderDefault | Self::ClaimedDefault => None,
             Self::TextOnly => Some(0),
             Self::Submit(count) => Some(count.get()),
         }
@@ -90,7 +91,7 @@ fn decode_arguments(rest: &[String]) -> Result<(String, ConsoleControlRequest)> 
     require_valid_session_id(id)?;
     if !matches!(
         action.as_str(),
-        "send" | "close" | "screen" | "dialog" | "window"
+        "send" | "send-claimed" | "close" | "screen" | "dialog" | "window"
     ) {
         bail!("unsupported native console action: {action}");
     }
@@ -115,6 +116,13 @@ fn decode_arguments(rest: &[String]) -> Result<(String, ConsoleControlRequest)> 
                         .transpose()
                         .context("invalid native console control arguments")?,
                 ),
+                input_name: input.clone(),
+                timeout: timeout(timeout_ms)?,
+            }
+        }
+        ("send-claimed", [input, timeout_ms]) if valid_pending_prompt_name(input) => {
+            Operation::Send {
+                mode: SendMode::ClaimedDefault,
                 input_name: input.clone(),
                 timeout: timeout(timeout_ms)?,
             }
@@ -155,7 +163,11 @@ fn encode_arguments(id: &str, request: &ConsoleControlRequest) -> Vec<OsString> 
             timeout,
             mode,
         } => (
-            "send",
+            if *mode == SendMode::ClaimedDefault {
+                "send-claimed"
+            } else {
+                "send"
+            },
             Some(input_name),
             Some(*timeout),
             mode.override_count(),
@@ -177,19 +189,41 @@ fn encode_arguments(id: &str, request: &ConsoleControlRequest) -> Vec<OsString> 
 #[cfg(windows)]
 pub(in crate::native) enum ResolvedAction {
     Screen,
-    Send {
+    Send(ResolvedSend),
+    Dialog { input: PathBuf, timeout: Duration },
+    Window { timeout: Duration },
+    Close,
+}
+
+#[cfg(windows)]
+pub(in crate::native) struct ResolvedSend {
+    pub input: PathBuf,
+    claimed: bool,
+    pub submit_count: usize,
+    pub newline: terminal::ConsoleNewline,
+    pub timeout: Duration,
+}
+
+#[cfg(windows)]
+impl ResolvedSend {
+    pub(in crate::native) fn claimed(&self) -> bool {
+        self.claimed
+    }
+
+    #[cfg(test)]
+    pub(in crate::native) fn claimed_fixture(
         input: PathBuf,
         submit_count: usize,
-        newline: terminal::ConsoleNewline,
         timeout: Duration,
-    },
-    Dialog {
-        input: PathBuf,
-    },
-    Window {
-        timeout: Duration,
-    },
-    Close,
+    ) -> Self {
+        Self {
+            input,
+            claimed: true,
+            submit_count,
+            newline: terminal::ConsoleNewline::LineFeed,
+            timeout,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -267,15 +301,20 @@ fn resolve_action(
                     .map_or((1, terminal::ConsoleNewline::LineFeed), |surface| {
                         (surface.submit_count, surface.newline)
                     });
-            ResolvedAction::Send {
+            ResolvedAction::Send(ResolvedSend {
                 input: input_path(&input_name),
+                claimed: mode == SendMode::ClaimedDefault,
                 submit_count: mode.override_count().unwrap_or(submit_count),
                 newline,
                 timeout,
-            }
+            })
         }
-        Operation::Dialog { input_name, .. } => ResolvedAction::Dialog {
+        Operation::Dialog {
+            input_name,
+            timeout,
+        } => ResolvedAction::Dialog {
             input: input_path(&input_name),
+            timeout,
         },
         Operation::Window { timeout } => ResolvedAction::Window { timeout },
         Operation::Close => ResolvedAction::Close,
@@ -287,6 +326,9 @@ pub(in crate::native) const SUBMIT_DELAYS_EXHAUSTED: &str =
 #[cfg(windows)]
 pub(in crate::native) const STALE_BEFORE_INPUT: &str =
     "Windows console claim stale before any input";
+#[cfg(windows)]
+pub(in crate::native) const CLAIM_GUARD_BEFORE_INPUT: &str =
+    "Windows console claim verification failed before any input";
 #[cfg(windows)]
 pub(in crate::native) const STALE_AFTER_INPUT: &str =
     "Windows console claim stale after input dispatch";
@@ -302,6 +344,14 @@ pub(in crate::native) fn helper_reports_missing(message: &str) -> bool {
 pub(in crate::native) fn helper_proves_no_input(message: &str) -> bool {
     exact_helper_message(message, STALE_BEFORE_INPUT)
         || exact_helper_message(message, SUBMIT_DELAYS_EXHAUSTED)
+        || guard_failure_diagnostic(message).is_some()
+}
+
+#[cfg(windows)]
+fn guard_failure_diagnostic(message: &str) -> Option<&str> {
+    let (header, diagnostic) = message.trim().split_once('\n')?;
+    (exact_helper_message(header, CLAIM_GUARD_BEFORE_INPUT) && !diagnostic.trim().is_empty())
+        .then_some(diagnostic.trim())
 }
 
 #[cfg(windows)]
@@ -329,7 +379,11 @@ fn classify_send_output(
     }
     let message = helper_failure_message(&output);
     let not_sent = helper_proves_no_input(&message);
-    let error = anyhow::anyhow!(message);
+    let error = anyhow::anyhow!(
+        guard_failure_diagnostic(&message)
+            .unwrap_or(&message)
+            .to_owned()
+    );
     Err(if not_sent {
         terminal::TerminalSendFailure::not_sent(error)
     } else {
@@ -349,7 +403,7 @@ pub(in crate::native) struct GuardedTextInput {
 
 #[cfg(windows)]
 pub(in crate::native) fn decode_text_payload(payload: &[u8]) -> Result<GuardedTextInput> {
-    serde_json::from_slice(payload).context("invalid text-only console payload")
+    serde_json::from_slice(payload).context("invalid guarded console text payload")
 }
 
 #[cfg(windows)]
@@ -458,4 +512,7 @@ pub(super) fn run(_request: ConsoleControlRequest, _id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, windows))]
-pub(in crate::native) use tests::with_in_process_helper;
+pub(in crate::native) use tests::{
+    ConsoleClaimRace, isolated_root, run_before_initial_console_send, verify_provider_console_send,
+    with_in_process_helper,
+};
