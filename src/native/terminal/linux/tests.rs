@@ -140,7 +140,7 @@ fn creation_proven_host_close_is_independent_of_owner_and_intents() {
                     launch: None,
                 })
                 .with_teardown_intent(|| panic!("{intent}: independent host must not read intent"))
-                .with_owner_present(|| panic!("independent host must not read owner"))
+                .with_read_owner(|| panic!("independent host must not read owner"))
                 .with_created_host(|| {
                     Ok(Some(match outcome {
                         "live" => ProcessObservation::Live(Attested::Incarnation),
@@ -425,7 +425,10 @@ fn linux_owner_stop_publishes_intent_rechecks_and_resumes_without_resignalling()
                     record_incarnation: |_: &mut NativeSessionOwner| Ok(()),
                     stop: |groups: OwnerGroups<()>| {
                         assert_eq!(groups.owner, 42);
-                        assert!(close::terminal_teardown_intent(&store, &surface)?.is_some());
+                        assert!(
+                            close::terminal_teardown_intent(&store, &surface, &|| store.owner())?
+                                .is_some()
+                        );
                         signals.set(signals.get() + 1);
                         Ok(())
                     },
@@ -438,7 +441,7 @@ fn linux_owner_stop_publishes_intent_rechecks_and_resumes_without_resignalling()
             assert_eq!((proofs.get(), signals.get()), (1, 0));
             // Resume performs no stop. Both the exact intent and gone group are needed.
             let observation = TestObservation::on_records(&dir, "session-stop", &surface, deadline)
-                .with_posix_owner_live(|_| OwnerAttestation {
+                .with_owner_record(|_| OwnerAttestation {
                     process: ProcessObservation::Gone(Gone::Exited),
                     control: ControlAttestation::NotRecorded,
                     pid_alive: Some(false),
@@ -460,7 +463,7 @@ fn linux_owner_stop_publishes_intent_rechecks_and_resumes_without_resignalling()
             assert_eq!((proofs.get(), signals.get()), (2, 1));
         }
         assert!(
-            close::terminal_teardown_intent(&store, &surface)
+            close::terminal_teardown_intent(&store, &surface, &|| store.owner())
                 .unwrap()
                 .is_some()
         );

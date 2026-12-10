@@ -374,7 +374,9 @@ pub(super) fn close_session_surface(
         cause,
         deadline,
         session::owner::attest_owner,
-        |session| terminal::ownership::close_owned_surface(directory, id, session, cause, deadline),
+        |session, owner| {
+            terminal::ownership::close_owned_surface(directory, id, session, cause, deadline, owner)
+        },
     )
     .map(|_| ())
 }

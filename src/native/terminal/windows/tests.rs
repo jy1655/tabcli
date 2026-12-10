@@ -1666,13 +1666,13 @@ fn explicit_close_of_a_retained_console_preserves_the_gone_owner_diagnosis() {
             CloseCause::Explicit,
             budget,
             attest_owner,
-            |handle| {
+            |handle, owner| {
                 calls += 1;
                 assert!(
                     host.try_wait().unwrap().is_none(),
                     "pre-close Repair ended the host"
                 );
-                close_owned_surface(&path, id, handle, CloseCause::Explicit, budget)
+                close_owned_surface(&path, id, handle, CloseCause::Explicit, budget, owner)
             },
         )
         .unwrap();

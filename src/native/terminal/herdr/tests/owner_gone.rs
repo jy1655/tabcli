@@ -2326,7 +2326,7 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
             let observation =
                 TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
                     .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
-                    .with_posix_owner_live(|_| live_other())
+                    .with_owner_record(|_| live_other())
                     .with_proof(|| {
                         crate::native::terminal::posix::verify_surface(
                             &adapters,
@@ -2475,7 +2475,7 @@ fn posix_cleanup_of_an_absent_live_herdr_terminal_ends_the_owner() {
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
         .with_cause(CloseCause::Cleanup)
         .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
-        .with_posix_owner_live(|_| live_other())
+        .with_owner_record(|_| live_other())
         .with_proof(|| {
             posix::verify_surface(&adapters, &fixture.directory, &surface, None).map(|_| ())
         })
@@ -2543,7 +2543,7 @@ fn an_owner_that_exits_between_its_two_reads_takes_the_creation_record() {
     reads.borrow_mut().clear();
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
         .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
-        .with_posix_owner_live(attest)
+        .with_owner_record(attest)
         .with_proof(|| panic!("the creation record asks no ownership proof"))
         .with_presence(|| panic!("the creation record asks no presence"));
     let answer = decide(&observation, SESSION, &surface, deadline);
@@ -2646,7 +2646,7 @@ fn absent_live_owner_replay_signals(owner: &NativeSessionOwner) -> usize {
     let adapters = Adapter::with_core(fixture.core.clone());
     let signals = Cell::new(0);
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
-        .with_posix_owner_live(observe)
+        .with_owner_record(observe)
         .with_proof(|| Err(anyhow!("surface absent")))
         .with_presence(|| {
             posix::surface_present(
@@ -2730,7 +2730,7 @@ fn saved_teardown_with_the_wrong_handle_and_no_owner_keeps_the_handle() {
 #[test]
 fn saved_teardown_reads_the_owner_once_when_the_first_read_fails() {
     use crate::native::terminal::close_authority::{
-        OwnerRead, TerminalCloseAuthority, decide, test_support::TestObservation,
+        OwnerReading, TerminalCloseAuthority, decide, test_support::TestObservation,
     };
     use std::cell::Cell;
     let owner = complete_owner();
@@ -2744,11 +2744,11 @@ fn saved_teardown_reads_the_owner_once_when_the_first_read_fails() {
         .with_read_owner(|| {
             reads.set(reads.get() + 1);
             if reads.get() == 1 {
-                anyhow::bail!("first owner read failed");
+                return OwnerReading::Unreadable(anyhow!("first owner read failed"));
             }
-            Ok(OwnerRead::Recorded(Box::new(owner.clone())))
+            OwnerReading::Recorded(Box::new(owner.clone()))
         })
-        .with_posix_owner_live(|_| live_other());
+        .with_owner_record(|_| live_other());
     let result = decide(&observation, SESSION, &surface, deadline);
     assert_eq!(reads.get(), 1);
     assert!(
@@ -2769,7 +2769,7 @@ fn saved_teardown_refuses_a_different_attested_live_owner() {
     fixture.store().write_owner(&owner).unwrap();
     let deadline = later();
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
-        .with_posix_owner_live(|_| live_other())
+        .with_owner_record(|_| live_other())
         .with_proof(|| panic!("a different live owner cannot replay the intent"));
     let error = decide(&observation, SESSION, &surface, deadline).unwrap_err();
     assert!(error_text(&error).contains("does not match the attested owner"));
@@ -2913,7 +2913,7 @@ fn a_live_owner_without_its_control_record_is_refused_by_the_full_proof() {
     let adapters = Adapter::with_core(fixture.core.clone());
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
         .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
-        .with_posix_owner_live(|_| live_other())
+        .with_owner_record(|_| live_other())
         .with_proof(|| {
             let tty = crate::native::terminal::posix::verify_surface(
                 &adapters,

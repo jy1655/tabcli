@@ -289,7 +289,7 @@ fn cleanup_refuses_an_ended_copy_without_claiming_it_is_running() {
             CloseCause::Cleanup,
             budget::close_deadline(),
             |_| panic!("cleanup attested a copy"),
-            |_| panic!("cleanup dispatched a copy"),
+            |_, _| panic!("cleanup dispatched a copy"),
         )
         .unwrap_err();
         assert_eq!(
@@ -576,7 +576,7 @@ fn copy_launch_uses_only_the_recorded_deadline() {
             CloseCause::Cleanup,
             budget::close_deadline(),
             |_| panic!("cleanup attested a launching copy"),
-            |_| panic!("cleanup dispatched a launching copy"),
+            |_, _| panic!("cleanup dispatched a launching copy"),
         )
         .unwrap_err();
         assert_eq!(snapshot(&store), before);
@@ -631,7 +631,7 @@ fn cleanup_and_explicit_close_report_the_same_unreadable_launch_receipt_or_claim
                 cause,
                 budget::close_deadline(),
                 |_| panic!("copy owner observed"),
-                |_| panic!("copy dispatched"),
+                |_, _| panic!("copy dispatched"),
             )
             .unwrap_err();
             assert_eq!(

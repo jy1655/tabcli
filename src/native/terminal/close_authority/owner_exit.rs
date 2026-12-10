@@ -150,10 +150,10 @@ pub(super) enum CoreKept {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) fn core_kept(
     observation: &dyn super::CloseObservation,
+    close_owner: &super::close_owner::CloseOwner<'_>,
     expected_session_id: &str,
     session: &TerminalSession,
 ) -> Result<CoreKept> {
-    use super::OwnerRead;
     use crate::native::process_identity::Attested;
 
     session.verify_managed_session(expected_session_id)?;
@@ -165,7 +165,7 @@ pub(super) fn core_kept(
             unverified,
         }))
     };
-    let owner = match observation.read_owner() {
+    let owner = match close_owner.recorded() {
         Err(error) => {
             return created(
                 None,
@@ -173,19 +173,16 @@ pub(super) fn core_kept(
             );
         }
         // No record (a wrapper may still be registering), or one that cannot be decoded.
-        Ok(OwnerRead::Absent | OwnerRead::Malformed) => return created(None, None),
-        Ok(OwnerRead::Recorded(owner)) => *owner,
+        Ok(None) => return created(None, None),
+        Ok(Some(owner)) => owner,
     };
-    if !super::close_owner::trusted(&owner, expected_session_id) {
+    if !close_owner.trusted() {
         return created(None, None);
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let attestation = observation.posix_owner_live(&owner);
-    #[cfg(windows)]
-    let attestation = observation.observe_owner_record(&owner);
+    let attestation = close_owner.attestation();
     match &attestation.process {
         ProcessObservation::Live(Attested::Incarnation) => {
-            Ok(CoreKept::LiveOwner(Box::new((owner, attestation))))
+            Ok(CoreKept::LiveOwner(Box::new((owner.clone(), attestation))))
         }
         ProcessObservation::Unknown(reason) => created(
             None,

@@ -136,7 +136,7 @@ mod tests {
         Damaged, owner_path, read_error, write_damaged_owner,
     };
     use crate::native::session::test_support::lifecycle::link_directory;
-    use crate::native::terminal::close_authority::{CloseObservation, Production};
+    use crate::native::terminal::close_authority::{CloseObservation, OwnerReading, Production};
     use std::fs;
 
     fn owner() -> NativeSessionOwner {
@@ -362,8 +362,8 @@ mod tests {
         assert!(matches!(owner_at_close(&directory), OwnerAtClose::Ended));
     }
 
-    // The surface-ownership probe and the close authority's presence check read the owner
-    // under the one read policy.
+    // The surface-ownership probe and the close authority's Owner reading read the owner under
+    // the one read policy.
     #[test]
     fn owner_readers_refuse_records_the_read_policy_refuses() {
         let session: crate::native::terminal::TerminalSession =
@@ -386,16 +386,11 @@ mod tests {
                 "{damaged:?}"
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            assert_eq!(
-                format!(
-                    "{:#}",
-                    Production::new(&directory, "session-a", &session, deadline)
-                        .owner_present()
-                        .unwrap_err()
-                ),
-                expected,
-                "{damaged:?}"
-            );
+            let reading = Production::new(&directory, "session-a", &session, deadline).read_owner();
+            let OwnerReading::Unreadable(error) = reading else {
+                panic!("{damaged:?}: {reading:?}");
+            };
+            assert_eq!(format!("{error:#}"), expected, "{damaged:?}");
         }
     }
 }
