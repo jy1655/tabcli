@@ -1,7 +1,7 @@
 //! Claim-addressed lifecycle evidence. Bound claims settle through the transcript observer.
 use super::correlation::{framed_for, marker, valid_codex_thread_id};
 use super::{codex_input_correlates, codex_string, diagnose, established_codex_thread};
-use crate::native::provider::QuestionEmission;
+use crate::native::provider::{QuestionEmission, question_retention};
 use crate::native::session::primitives::unix_ms;
 use crate::native::session::requests;
 use crate::native::session::{Reader, Store, turn};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use std::{io::Write, path::Path};
+use std::path::Path;
 
 const BINDING_PREFIX: &str = "codex-turn-";
 const CANDIDATE_PREFIX: &str = "codex-candidate-";
@@ -308,8 +308,6 @@ pub(super) fn cancel_pending_turn(directory: &Path, claim_token: &str) -> Result
         .remove()
 }
 
-const QUESTION_RECORD_BYTES: u64 = 64 * 1024;
-
 #[derive(Deserialize, Serialize)]
 pub(super) struct QuestionRecord {
     pub(super) schema: u32,
@@ -343,48 +341,29 @@ fn valid_item(item: &QuestionEmission) -> bool {
         })
 }
 
-pub(super) fn questions(
-    reader: &Reader,
-    receipt: &requests::Receipt,
-) -> Result<Option<QuestionRecord>> {
-    let Some(bytes) = reader
-        .private(&question_name(&receipt.claim_token))
-        .timeline(QUESTION_RECORD_BYTES)?
-    else {
-        return Ok(None);
-    };
-    let record: QuestionRecord = serde_json::from_slice(&bytes)?;
-    if record.schema != 1
-        || record.request_id != receipt.request_id
-        || record.claim_token != receipt.claim_token
-        || !record.items.iter().all(valid_item)
-        || !question_fits(&record)
-        || record
-            .items
-            .iter()
-            .enumerate()
-            .any(|(i, item)| record.items[..i].iter().any(|p| p.id == item.id))
-    {
-        bail!("invalid Codex question record");
+impl question_retention::RetainedRecord for QuestionRecord {
+    fn name(token: &str) -> String {
+        question_name(token)
     }
-    Ok(Some(record))
-}
-
-struct SizeLimit(u64);
-impl Write for SizeLimit {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len() as u64)
-            .ok_or_else(|| std::io::Error::other("question record limit"))?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn check(&self, receipt: &requests::Receipt) -> Result<()> {
+        if self.schema != 1
+            || self.request_id != receipt.request_id
+            || self.claim_token != receipt.claim_token
+            || !self.items.iter().all(valid_item)
+            || !question_retention::fits(self)
+            || self
+                .items
+                .iter()
+                .enumerate()
+                .any(|(i, item)| self.items[..i].iter().any(|p| p.id == item.id))
+        {
+            bail!("invalid Codex question record");
+        }
         Ok(())
     }
-}
-pub(super) fn question_fits(value: &impl Serialize) -> bool {
-    serde_json::to_writer_pretty(SizeLimit(QUESTION_RECORD_BYTES), value).is_ok()
+    fn into_retained(self) -> (Vec<QuestionEmission>, bool) {
+        (self.items, self.incomplete)
+    }
 }
 
 const OBSERVER_PREFIX: &str = "codex-observer-";
