@@ -2793,7 +2793,8 @@ fn ghostty_saved_teardown_still_requires_the_recorded_owner() {
             deadline,
         );
     assert!(observation.decide(SESSION, &surface, deadline).is_err());
-    assert_eq!(observation.calls(), ["teardown-intent"]);
+    // The intent's check consults the Owner record the close transaction read.
+    assert_eq!(observation.calls(), ["teardown-intent", "read-owner"]);
 }
 
 #[cfg(unix)]

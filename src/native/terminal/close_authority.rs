@@ -956,6 +956,9 @@ pub(in crate::native::terminal) fn close_owned_surface_with(
 mod tests;
 
 #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+mod close_owner_tests;
+
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 mod projected_authority_tests {
     use super::test_support::{RecordValues, TestObservation};
     use super::*;
@@ -2319,6 +2322,151 @@ mod projected_authority_tests {
         reads.push("teardown-intent");
         reads.extend(["read-owner", "launch", "status", "owner-record"]);
         assert_eq!(observation.calls(), reads);
+    }
+
+    // The close transaction hands the decision the Owner record it read after claiming the
+    // handle. A writer that ignores the lifecycle lock replaces the record while the decision
+    // runs: the decision keeps the record it was handed, and the fresh ownership proof, which
+    // reads the record again, refuses the replacement before any action. The handle stays for a
+    // retry. On Linux no kind outside a core that keeps its terminals reaches the close
+    // transaction without being a copy.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_record_replaced_during_the_close_fails_its_fresh_proof() {
+        use crate::native::session::Store;
+        const ID: &str = "session-test";
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(ID);
+        std::fs::create_dir(&directory).unwrap();
+        let store = Store::open_unchecked(&directory);
+        crate::native::session::update_status(&directory, SessionState::Ready, None, None).unwrap();
+        #[cfg(windows)]
+        let kind = terminal::TerminalKind::WindowsConsole;
+        #[cfg(target_os = "macos")]
+        let kind = terminal::TerminalKind::Ghostty;
+        let owner = owner_record(Record::Bound).unwrap();
+        #[cfg(target_os = "macos")]
+        let owner = NativeSessionOwner {
+            terminal_tty: Some("/dev/test".into()),
+            terminal_tty_device: Some(1),
+            process_group: Some(4242),
+            terminal_process_group: Some(4242),
+            ..owner
+        };
+        store.write_owner(&owner).unwrap();
+        let surface = TerminalSession::new(kind, "42".into()).with_binding(Some(ID.into()));
+        store
+            .record(CoreRecord::Terminal)
+            .write_json(&surface)
+            .unwrap();
+        let handle = store.record(CoreRecord::Terminal).bytes().unwrap();
+        let foreign = NativeSessionOwner {
+            managed_session_id: Some("session-foreign".into()),
+            ..owner.clone()
+        };
+        let live = || OwnerAttestation {
+            process: ProcessObservation::Live(Attested::Incarnation),
+            control: ControlAttestation::Verified,
+            pid_alive: Some(true),
+        };
+        let deadline = crate::native::session::close::budget::close_deadline();
+        let error = crate::native::session::close::close_for_cause(
+            &store,
+            None,
+            CloseCause::Explicit,
+            deadline,
+            |_| live(),
+            |surface, reading| {
+                let mut reading = Some(reading);
+                let observation = TestObservation::on_records(&directory, ID, surface, deadline)
+                    .with_read_owner(move || {
+                        reading
+                            .take()
+                            .expect("the decision consults its Owner once")
+                            .into()
+                    })
+                    .with_owner_record(|_| {
+                        store.write_owner(&foreign).unwrap();
+                        live()
+                    })
+                    .with_presence(|| Ok(false));
+                #[cfg(windows)]
+                {
+                    struct NoCalls;
+                    impl terminal::windows_dispatch::Adapters for NoCalls {
+                        fn adapter(
+                            &self,
+                            _: terminal::TerminalKind,
+                        ) -> Result<&dyn terminal::windows_dispatch::WindowsTerminalAdapter>
+                        {
+                            panic!("a refused close reached an adapter");
+                        }
+                    }
+                    let observation = observation
+                        .with_console_owner(|_| ProcessObservation::Live(Attested::Incarnation))
+                        .with_proof(|| {
+                            terminal::ownership::verified_windows_native_owner(&directory, ID)
+                                .map(|_| ())
+                        });
+                    close_windows_owned_surface_with(
+                        || decide(&observation, ID, surface, deadline),
+                        &NoCalls,
+                        &directory,
+                        surface,
+                        deadline,
+                    )
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    use terminal::ownership::{NativeProcessIdentity, ProcessBirth};
+                    use terminal::posix_ownership::{
+                        ProcessReads, verified_posix_terminal_owner_with,
+                    };
+                    let identity = |pid| {
+                        Ok(NativeProcessIdentity {
+                            pid,
+                            parent_pid: 1,
+                            terminal_tty_device: 1,
+                            process_group: 4242,
+                            terminal_process_group: 4242,
+                            birth: ProcessBirth::Macos(1_790_000_000, 42),
+                        })
+                    };
+                    let tty_device = |_: &Path| Ok(1);
+                    let reads = ProcessReads {
+                        identity: &identity,
+                        tty_device: &tty_device,
+                    };
+                    let verify = || {
+                        verified_posix_terminal_owner_with(&directory, ID, surface, None, reads)
+                            .map(|_| ())
+                    };
+                    let observation = observation
+                        .with_evidence(terminal::close_evidence(kind))
+                        .with_proof(verify)
+                        .with_attest(verify);
+                    close_owned_surface_with(
+                        || decide(&observation, ID, surface, deadline),
+                        || panic!("a refused close ended no owner"),
+                        |_| panic!("a refused close reached an adapter"),
+                        deadline,
+                    )
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "native-session owner is not bound to this managed session"
+        );
+        assert_eq!(store.record(CoreRecord::Terminal).bytes().unwrap(), handle);
+        assert!(
+            store
+                .record(CoreRecord::TerminalClosing)
+                .bytes()
+                .unwrap()
+                .is_none()
+        );
     }
 
     // A kind whose core keeps its terminals consults the Owner record the close transaction read

@@ -676,10 +676,9 @@ fn a_failed_startup_closes_by_stable_id_or_settles_on_proven_absence() {
                 observation.calls(),
                 [
                     "teardown-intent",
-                    "owner-present",
+                    "read-owner",
                     "launch",
-                    "resumable",
-                    "owner",
+                    "close-intent",
                     "presence"
                 ]
             );
