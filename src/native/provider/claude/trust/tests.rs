@@ -161,6 +161,56 @@ fn listed_claude_workspace_with_its_own_git_file_preserves_exact_store_evidence(
     assert_eq!(workspace_trust(&workspace, &env, None).unwrap(), expected);
 }
 
+// As a target of another provider's consent, a folder needs exact scope whether Claude's store
+// lists it or not: the nearest `.git` entry sets the scope, and a parent's refuses.
+#[test]
+fn consent_target_requires_exact_scope_with_or_without_an_entry() {
+    for listed in [false, true] {
+        let (directory, workspace) = nested_workspace();
+        let env = consent::Environment::at_home(directory.path());
+        if listed {
+            list_workspace(&workspace, &env);
+        }
+        let answer = || consent_target(&workspace, &env);
+        assert_eq!(
+            answer().unwrap_err().to_string(),
+            PARENT_SCOPE,
+            "listed={listed}"
+        );
+        let git = workspace.join(".git");
+        std::fs::write(&git, "gitdir: unused/registration\n").unwrap();
+        assert_eq!(
+            answer().unwrap(),
+            consent::ConsentTarget::Receives,
+            "listed={listed}"
+        );
+        std::fs::remove_file(&git).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        assert_eq!(
+            answer().unwrap(),
+            consent::ConsentTarget::Receives,
+            "listed={listed}"
+        );
+        std::fs::remove_dir(&git).unwrap();
+        std::fs::remove_dir(workspace.parent().unwrap().join(".git")).unwrap();
+        assert_eq!(
+            answer().unwrap(),
+            consent::ConsentTarget::Receives,
+            "listed={listed}"
+        );
+        // A link at the folder's own `.git` is unreadable scope evidence.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(directory.path(), &git).unwrap();
+            assert_eq!(
+                answer().unwrap_err().to_string(),
+                "cannot verify Claude's Git workspace trust scope; use its own trust dialog",
+                "listed={listed}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn listed_workspace_with_a_git_symlink_refuses_scope() {

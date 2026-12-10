@@ -44,6 +44,18 @@ pub(super) fn workspace_trust(
     Ok(trust)
 }
 
+// Whether TAB's consent can stand for exactly `workspace` with Claude as the target: Claude's own
+// store first, then its Git scope for an accepted and an absent entry alike. For a folder whose
+// scope a parent repository sets, Claude would approve that repository, not the folder.
+pub(super) fn consent_target(
+    workspace: &Path,
+    env: &consent::Environment,
+) -> Result<consent::ConsentTarget> {
+    let trust = store_trust(workspace, env, None)?;
+    require_exact_claude_trust_scope(workspace)?;
+    Ok(consent::ConsentTarget::from_store(trust))
+}
+
 // What Claude's own store says of exactly `workspace`, from the store alone: unlike
 // `workspace_trust`, no probe of `.git` in the path's ancestors and no `git`, so nothing touches
 // the path. Consent's worktree screen asks only this.
@@ -336,7 +348,7 @@ fn permission(text: &str) -> bool {
         && (rule.is_empty() || (rule.len() > 2 && rule.ends_with(')')))
 }
 
-pub(in crate::native) fn require_exact_claude_trust_scope(workspace: &Path) -> Result<()> {
+fn require_exact_claude_trust_scope(workspace: &Path) -> Result<()> {
     if workspace_scope(workspace)? == WorkspaceScope::ParentRepository {
         bail!(
             "Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog"

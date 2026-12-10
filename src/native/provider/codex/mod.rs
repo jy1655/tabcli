@@ -410,6 +410,17 @@ impl NativeProviderAdapter for CodexAdapter {
         ))
     }
 
+    // Codex keeps consent out of no folder beyond its store's decline.
+    fn consent_target(
+        &self,
+        workspace: &Path,
+        env: &super::super::consent::Environment,
+    ) -> Result<super::super::consent::ConsentTarget> {
+        Ok(super::super::consent::ConsentTarget::from_store(
+            self.workspace_trust(workspace, env, None)?,
+        ))
+    }
+
     fn probe_environment_removals(&self) -> &'static [&'static str] {
         launch_environment_removals()
     }

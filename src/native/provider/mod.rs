@@ -389,6 +389,17 @@ trait NativeProviderAdapter: Sync {
         env: &super::consent::Environment,
         store: Option<&Path>,
     ) -> Result<bool>;
+    // Whether TAB's workspace consent can stand for exactly `workspace` with this provider as the
+    // target of the session's consent: its own store's answer for that folder, from its home in
+    // `env`, and any rule of its own that keeps consent out of a folder. Only consent's authority
+    // asks it, for the workspace and its main working tree; source discovery, rechecks,
+    // inheritance and the worktree screen read `workspace_trust` and `store_lists_trusted`.
+    // `Err` is evidence that cannot be read. No default: each adapter states its rule.
+    fn consent_target(
+        &self,
+        workspace: &Path,
+        env: &super::consent::Environment,
+    ) -> Result<super::consent::ConsentTarget>;
     fn result_timeout_diagnostic(&self) -> Option<super::diagnostics::ResultTimeoutDiagnostic>;
     fn diagnose(&self, context: super::diagnostics::Context<'_>) -> Vec<super::diagnostics::Check>;
     // Caller-environment variables removed from every short-lived provider query that
@@ -489,6 +500,14 @@ pub(super) fn store_lists_trusted(
     store: Option<&Path>,
 ) -> Result<bool> {
     adapter(provider).store_lists_trusted(workspace, env, store)
+}
+
+pub(super) fn consent_target(
+    provider: FirstPartyCli,
+    workspace: &Path,
+    env: &super::consent::Environment,
+) -> Result<super::consent::ConsentTarget> {
+    adapter(provider).consent_target(workspace, env)
 }
 
 // The Codex memory workspace that the launch admission protects. Only the Codex adapter
@@ -1029,6 +1048,35 @@ mod tests {
                 unevaluated: &["claude_native_readiness"],
             }
         );
+    }
+
+    // Each adapter answers for itself whether TAB's consent can stand for a folder with it as the
+    // target. For a folder below another folder's `.git`, with no store: Codex, Agy and Pi keep
+    // consent out of no folder beyond their stores, and Claude would approve the parent
+    // repository.
+    #[test]
+    fn adapters_declare_their_consent_target_rule() {
+        use super::super::consent::{ConsentTarget, Environment};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let repository = root.join("repository");
+        let workspace = repository.join("workspace");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(repository.join(".git")).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let env = Environment::at_home(&home);
+        for provider in agent_bridge::supported_clis().iter().copied() {
+            let answer = consent_target(provider, &workspace, &env);
+            if provider == FirstPartyCli::Claude {
+                assert_eq!(
+                    answer.unwrap_err().to_string(),
+                    "Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog"
+                );
+            } else {
+                assert_eq!(answer.unwrap(), ConsentTarget::Receives, "{provider:?}");
+            }
+        }
     }
 
     #[test]

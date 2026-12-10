@@ -32,7 +32,6 @@ mod registry;
 mod trust;
 #[cfg(test)]
 pub(in crate::native) use trust::record_dialog_scope;
-pub(in crate::native) use trust::require_exact_claude_trust_scope;
 mod turn;
 
 use messenger::{ClaudeMessage, run_message_guard, run_message_receipt};
@@ -193,6 +192,14 @@ impl NativeProviderAdapter for ClaudeAdapter {
             trust::store_trust(workspace, env, store)?,
             super::super::consent::Trust::Trusted(_)
         ))
+    }
+
+    fn consent_target(
+        &self,
+        workspace: &Path,
+        env: &super::super::consent::Environment,
+    ) -> Result<super::super::consent::ConsentTarget> {
+        trust::consent_target(workspace, env)
     }
 
     fn probe_environment_removals(&self) -> &'static [&'static str] {

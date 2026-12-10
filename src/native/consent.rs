@@ -8,8 +8,8 @@ mod wait;
 mod worktree;
 
 pub(in crate::native) use authority::{
-    Authority, LaunchGrant, LaunchOptionCheck, LaunchOptionRead, admit_launch, authority,
-    authorized, check_recorded_launch_option,
+    Authority, ConsentTarget, LaunchGrant, LaunchOptionCheck, LaunchOptionRead, admit_launch,
+    authority, authorized, check_recorded_launch_option,
 };
 #[cfg(test)]
 pub(in crate::native) use authority::{Consented, Refusal, check_recorded_launch_option_with};

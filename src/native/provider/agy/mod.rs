@@ -417,6 +417,17 @@ impl NativeProviderAdapter for AgyAdapter {
         ))
     }
 
+    // Agy keeps consent out of no folder beyond its store's answer.
+    fn consent_target(
+        &self,
+        workspace: &Path,
+        env: &super::super::consent::Environment,
+    ) -> Result<super::super::consent::ConsentTarget> {
+        Ok(super::super::consent::ConsentTarget::from_store(
+            self.workspace_trust(workspace, env, None)?,
+        ))
+    }
+
     fn probe_environment_removals(&self) -> &'static [&'static str] {
         // An independent Agy launch and its descendants must not carry the caller's
         // Codex identity/shutdown context or Claude identity/inbox.

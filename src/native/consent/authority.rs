@@ -43,6 +43,27 @@ pub(in crate::native) struct Refusal {
     pub(in crate::native) unreadable: bool,
 }
 
+/// What a target provider's own store and rules say about TAB's consent standing for one
+/// folder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::native) enum ConsentTarget {
+    /// The store trusts the folder, or does not list it and no rule of the provider keeps
+    /// consent out.
+    Receives,
+    /// The provider's own store declines the folder.
+    Declines,
+}
+
+impl ConsentTarget {
+    /// The answer of a provider whose only rule is its store's.
+    pub(in crate::native) fn from_store(trust: Trust) -> Self {
+        match trust {
+            Trust::Declined => Self::Declines,
+            Trust::Trusted(_) | Trust::Absent => Self::Receives,
+        }
+    }
+}
+
 impl Authority {
     pub(super) fn applied(&self) -> Applied<'_> {
         Applied::from_marker(self.applied.as_deref())
@@ -217,8 +238,8 @@ fn authority_for(
     }
     let main = assessment.repository_root.as_ref().map(|root| &root.path);
     for path in std::iter::once(&workspace).chain(main) {
-        match target_trust(target, path, env) {
-            Ok(Trust::Declined) => {
+        match provider::consent_target(target, path, env) {
+            Ok(ConsentTarget::Declines) => {
                 return Ok((
                     Authority::refused(
                         applied,
@@ -243,7 +264,7 @@ fn authority_for(
                     None,
                 ));
             }
-            Ok(_) => {}
+            Ok(ConsentTarget::Receives) => {}
         }
     }
     Ok((
@@ -257,19 +278,6 @@ fn authority_for(
         },
         Some(assessment.identity),
     ))
-}
-
-// A target with no entry can receive consent from another provider.
-fn target_trust(target: FirstPartyCli, path: &Path, env: &Environment) -> Result<Trust> {
-    let trust = provider::workspace_trust(target, path, env, None)?;
-    if trust == Trust::Absent {
-        match target {
-            FirstPartyCli::Claude => provider::claude::require_exact_claude_trust_scope(path)?,
-            // These targets need no Git scope check to apply TAB's workspace consent.
-            FirstPartyCli::Codex | FirstPartyCli::Agy | FirstPartyCli::Pi => {}
-        }
-    }
-    Ok(trust)
 }
 
 /// The authority as a yes or no, for an adapter that applies consent through its own launch
