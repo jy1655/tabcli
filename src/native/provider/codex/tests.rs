@@ -1735,3 +1735,20 @@ fn a_main_working_tree_lost_during_the_recheck_plans_a_plain_command() {
         plan.arguments
     );
 }
+
+#[test]
+fn round_two_codex_preparation_rejects_a_foreign_pending_frame() {
+    use crate::native::delivery::TurnKind;
+    let directory = tempfile::tempdir().unwrap();
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+    )
+    .unwrap();
+    let turn = super::super::transport_test_context(directory.path(), &surface, TurnKind::Initial);
+    install_pending_turn(directory.path(), "9-8-7").unwrap();
+    let error = CodexInitialPaste
+        .prepare(&turn)
+        .err()
+        .expect("framing accepted another pending Claim");
+    assert!(error.to_string().contains("does not identify"));
+}

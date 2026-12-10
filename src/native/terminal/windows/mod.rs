@@ -812,31 +812,18 @@ pub(in crate::native) fn console_control(
                 &mut SystemClock,
             )
         }
-        ResolvedAction::Send {
-            input: path,
-            claimed,
-            submit_count,
-            newline,
-            timeout,
-        } => {
-            let (input, deadline) = read_send_payload(&path, submit_count, timeout)?;
-            let handle = open_console_input(GENERIC_READ | GENERIC_WRITE)
-                .context("failed to open managed Windows console input")?;
-            dispatch_attached_send(
-                records.directory,
-                AttachedSend {
-                    input: &input,
-                    claimed,
-                    submit_count,
-                    newline,
-                    deadline,
-                },
-                |chunk| write_console_chunk(handle.as_raw_handle(), chunk),
-                || console_pending_count(handle.as_raw_handle()),
-                &mut std::io::stdout().lock(),
-                &mut SystemClock,
-            )
-        }
+        ResolvedAction::Send(send) => dispatch_attached_send(
+            records.directory,
+            send,
+            || {
+                open_console_input(GENERIC_READ | GENERIC_WRITE)
+                    .context("failed to open managed Windows console input")
+            },
+            |handle, chunk| write_console_chunk(handle.as_raw_handle(), chunk),
+            |handle| console_pending_count(handle.as_raw_handle()),
+            &mut std::io::stdout().lock(),
+            &mut SystemClock,
+        ),
         ResolvedAction::Window { .. } => loop {
             if let Some(window) = focus::attached_console_host_window() {
                 print!("{}", console_control::window_output(window));
@@ -1048,7 +1035,7 @@ fn screen_row(cells: &[u16], read: u32) -> Result<String> {
     Ok(String::from_utf16(characters)?)
 }
 
-pub(in crate::native) fn read_send_payload(
+fn read_send_payload(
     path: &Path,
     submit_count: usize,
     timeout: Duration,
@@ -1438,29 +1425,22 @@ fn wait_for_console_process_exit(process: &OwnedHandle) -> Result<()> {
     }
 }
 
-pub(in crate::native) struct AttachedSend<'a> {
-    pub input: &'a str,
-    pub claimed: bool,
-    pub submit_count: usize,
-    pub newline: ConsoleNewline,
-    pub deadline: Instant,
-}
-
-pub(in crate::native) fn dispatch_attached_send(
+pub(in crate::native) fn dispatch_attached_send<H>(
     directory: &Path,
-    send: AttachedSend<'_>,
-    mut write: impl FnMut(&[INPUT_RECORD]) -> Result<u32>,
-    pending: impl FnMut() -> Result<u32>,
+    send: console_control::ResolvedSend,
+    open: impl FnOnce() -> Result<H>,
+    mut write: impl FnMut(&H, &[INPUT_RECORD]) -> Result<u32>,
+    mut pending: impl FnMut(&H) -> Result<u32>,
     output: &mut impl std::io::Write,
     clock: &mut impl Clock,
 ) -> Result<()> {
-    let AttachedSend {
-        input,
-        claimed,
-        submit_count,
-        newline,
-        deadline,
-    } = send;
+    let (input, deadline) = read_send_payload(&send.input, send.submit_count, send.timeout)?;
+    let handle = open()?;
+    let claimed = send.claimed();
+    let submit_count = send.submit_count;
+    let newline = send.newline;
+    let mut write = |chunk: &[INPUT_RECORD]| write(&handle, chunk);
+    let pending = || pending(&handle);
     if submit_count == 0 || claimed {
         let action = if claimed {
             AttachedInput::ClaimedSend {
@@ -1486,7 +1466,7 @@ pub(in crate::native) fn dispatch_attached_send(
         bail!("Windows console input timed out before delivery");
     }
     write_console_input_with(
-        input,
+        &input,
         submit_count,
         newline,
         deadline,

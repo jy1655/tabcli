@@ -189,21 +189,41 @@ fn encode_arguments(id: &str, request: &ConsoleControlRequest) -> Vec<OsString> 
 #[cfg(windows)]
 pub(in crate::native) enum ResolvedAction {
     Screen,
-    Send {
-        input: PathBuf,
-        claimed: bool,
-        submit_count: usize,
-        newline: terminal::ConsoleNewline,
-        timeout: Duration,
-    },
-    Dialog {
-        input: PathBuf,
-        timeout: Duration,
-    },
-    Window {
-        timeout: Duration,
-    },
+    Send(ResolvedSend),
+    Dialog { input: PathBuf, timeout: Duration },
+    Window { timeout: Duration },
     Close,
+}
+
+#[cfg(windows)]
+pub(in crate::native) struct ResolvedSend {
+    pub input: PathBuf,
+    claimed: bool,
+    pub submit_count: usize,
+    pub newline: terminal::ConsoleNewline,
+    pub timeout: Duration,
+}
+
+#[cfg(windows)]
+impl ResolvedSend {
+    pub(in crate::native) fn claimed(&self) -> bool {
+        self.claimed
+    }
+
+    #[cfg(test)]
+    pub(in crate::native) fn claimed_fixture(
+        input: PathBuf,
+        submit_count: usize,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            input,
+            claimed: true,
+            submit_count,
+            newline: terminal::ConsoleNewline::LineFeed,
+            timeout,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -281,13 +301,13 @@ fn resolve_action(
                     .map_or((1, terminal::ConsoleNewline::LineFeed), |surface| {
                         (surface.submit_count, surface.newline)
                     });
-            ResolvedAction::Send {
+            ResolvedAction::Send(ResolvedSend {
                 input: input_path(&input_name),
                 claimed: mode == SendMode::ClaimedDefault,
                 submit_count: mode.override_count().unwrap_or(submit_count),
                 newline,
                 timeout,
-            }
+            })
         }
         Operation::Dialog {
             input_name,
@@ -492,4 +512,4 @@ pub(super) fn run(_request: ConsoleControlRequest, _id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, windows))]
-pub(in crate::native) use tests::with_in_process_helper;
+pub(in crate::native) use tests::{verify_provider_console_send, with_in_process_helper};

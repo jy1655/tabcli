@@ -22,6 +22,12 @@ pub(in crate::native) trait HelperProcess {
 
 pub(in crate::native) struct ProcessHelper;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static TEST_PROCESS_HELPER: std::cell::RefCell<Option<Box<dyn HelperProcess>>> =
+        std::cell::RefCell::new(None);
+}
+
 impl HelperProcess for ProcessHelper {
     fn output(
         &mut self,
@@ -29,6 +35,14 @@ impl HelperProcess for ProcessHelper {
         deadline: Instant,
         label: &str,
     ) -> std::result::Result<Output, CommandOutputFailure> {
+        #[cfg(test)]
+        if let Some(result) = TEST_PROCESS_HELPER.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(|helper| helper.output(command, deadline, label))
+        }) {
+            return result;
+        }
         crate::native::process_env::command_output_until_classified(command, deadline, label)
     }
 }

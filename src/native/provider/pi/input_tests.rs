@@ -1011,3 +1011,85 @@ fn input_claim_pi_withholds_surface_handoff_after_replacement() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn round_two_pi_console_send_preserves_the_delivery_claim_through_the_helper() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::pi::input_tests::round_two_pi_console_send_preserves_the_delivery_claim_through_the_helper",
+        FirstPartyCli::Pi,
+        |turn, path| input::Runtime::send(&mut input::Console::default(), turn, path),
+    );
+}
+
+#[test]
+fn round_two_pi_preparation_rejects_a_foreign_pending_frame() {
+    let directory = tempfile::tempdir().unwrap();
+    let pending = super::test_support::claim_pending_turn(directory.path());
+    let store = Store::open_unchecked(directory.path());
+    store
+        .private(PENDING_TURN_FILE)
+        .write_json(&PendingPiTurn::new("9-8-7").unwrap())
+        .unwrap();
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+    )
+    .unwrap();
+    let mut turn = super::super::transport_test_context(
+        directory.path(),
+        &surface,
+        delivery::TurnKind::Initial,
+    );
+    turn.claim_token = &pending.claim_token;
+    assert!(
+        input::prepare_windows(&turn, true)
+            .unwrap_err()
+            .to_string()
+            .contains("does not identify")
+    );
+}
+
+#[test]
+fn round_two_pi_posix_handoff_rechecks_close_and_original_claim() {
+    struct RefuseSend;
+    impl input::Runtime for RefuseSend {
+        #[cfg(windows)]
+        fn clock(&mut self) -> &mut dyn crate::native::clock::Clock {
+            unreachable!()
+        }
+        #[cfg(windows)]
+        fn accepted(&mut self, _: &TurnContext<'_>, _: &input::Fingerprint) -> Result<bool> {
+            unreachable!()
+        }
+        #[cfg(windows)]
+        fn current(&mut self, _: &TurnContext<'_>) -> Result<()> {
+            unreachable!()
+        }
+        fn send(&mut self, _: &TurnContext<'_>, _: &Path) -> terminal::TerminalSendResult {
+            panic!("stale Pi handoff reached the POSIX Surface")
+        }
+    }
+    for closed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let pending = super::test_support::claim_pending_turn(directory.path());
+        let store = Store::open_unchecked(directory.path());
+        let surface =
+            serde_json::from_value(serde_json::json!({"terminal":"herdr", "session_id":"t7"}))
+                .unwrap();
+        let mut turn = super::super::transport_test_context(
+            directory.path(),
+            &surface,
+            delivery::TurnKind::FollowUp,
+        );
+        turn.claim_token = &pending.claim_token;
+        if closed {
+            let mut status = store.status().unwrap();
+            status.state = SessionState::Closed;
+            store.write_closed(&status).unwrap();
+        } else {
+            store.record(CoreRecord::TurnClaim).remove().unwrap();
+        }
+        let failure = input::send_posix(&turn, Path::new("prompt"), &mut RefuseSend).unwrap_err();
+        assert!(!failure.delivery_may_have_occurred());
+    }
+}

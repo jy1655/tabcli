@@ -56,13 +56,23 @@ pub(super) fn read_pending_turn(directory: &Path) -> Result<Option<PendingAgyTur
 }
 
 pub(super) fn cancel_pending_turn(directory: &Path, claim_token: &str) -> Result<()> {
+    cancel_pending_turn_with(directory, claim_token, |store| {
+        store.private(PENDING_TURN_FILE).remove()
+    })
+}
+
+fn cancel_pending_turn_with(
+    directory: &Path,
+    claim_token: &str,
+    remove: impl FnOnce(&Store) -> Result<()>,
+) -> Result<()> {
     let store = Store::open_unchecked(directory);
     let _lock = store.lock()?;
     if session_turn::current_claim_token(&store)?.as_deref() != Some(claim_token) {
         return Ok(());
     }
     if read_pending_turn(directory)?.is_some_and(|pending| pending.claim_token == claim_token) {
-        store.private(PENDING_TURN_FILE).remove()?;
+        remove(&store)?;
     }
     Ok(())
 }
@@ -102,4 +112,35 @@ pub(super) fn correlated_response<'a>(
         bail!("Agy correlated response contained no assistant text")
     }
     Ok(body)
+}
+
+#[cfg(test)]
+#[test]
+fn round_two_agy_cleanup_holds_lifecycle_lock_through_removal() {
+    use crate::native::session::CoreRecord;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_unchecked(directory.path());
+    let claim = store.record(CoreRecord::TurnClaim);
+    claim.write_private(b"1-2-3").unwrap();
+    install_pending_turn(directory.path(), "1-2-3").unwrap();
+    cancel_pending_turn_with(directory.path(), "1-2-3", |store| {
+        assert!(
+            store.try_lock()?.is_none(),
+            "lifecycle lock released before Agy pending removal"
+        );
+        store.private(PENDING_TURN_FILE).remove()
+    })
+    .unwrap();
+    assert!(read_pending_turn(directory.path()).unwrap().is_none());
+
+    // An old pending record cannot grant cleanup rights over a different pending token.
+    let other = install_pending_turn(directory.path(), "9-8-7").unwrap();
+    cancel_pending_turn_with(directory.path(), "1-2-3", |_| {
+        panic!("removed another pending Claim")
+    })
+    .unwrap();
+    assert_eq!(
+        read_pending_turn(directory.path()).unwrap().unwrap().marker,
+        other.marker
+    );
 }

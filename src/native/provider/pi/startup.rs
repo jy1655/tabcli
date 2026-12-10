@@ -41,6 +41,16 @@ fn send_initial_prompt_after_startup(
     deadline: Instant,
     send: impl FnOnce() -> terminal::TerminalSendResult,
 ) -> terminal::TerminalSendResult {
+    send_initial_prompt_after_startup_with(claim, deadline, startup_ready::read, send)
+}
+
+#[cfg(any(windows, test))]
+fn send_initial_prompt_after_startup_with(
+    claim: InputClaim<'_>,
+    deadline: Instant,
+    read: impl Fn(&Reader) -> StartupReadiness,
+    send: impl FnOnce() -> terminal::TerminalSendResult,
+) -> terminal::TerminalSendResult {
     // Pi's session_start(startup) follows resolution of project_trust. A fixed delay
     // cannot prove that its trust dialog has gone away: Enter would choose a button.
     // This is readiness, not consent; Pi can reach session_start after declining trust.
@@ -59,7 +69,7 @@ fn send_initial_prompt_after_startup(
                 );
             }
             check_startup_claim(claim)?;
-            match startup_ready::read(&Reader::open_unchecked(claim.directory)) {
+            match read(&Reader::open_unchecked(claim.directory)) {
                 StartupReadiness::Absent => {}
                 StartupReadiness::Unreadable(error) => {
                     return Err(error.context(

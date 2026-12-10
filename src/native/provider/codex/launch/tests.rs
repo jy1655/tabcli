@@ -695,3 +695,51 @@ fn round_one_codex_close_outranks_replacement_at_entry_and_in_readiness() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn round_two_codex_legacy_send_preserves_the_delivery_claim_through_the_helper() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::codex::launch::tests::round_two_codex_legacy_send_preserves_the_delivery_claim_through_the_helper",
+        FirstPartyCli::Codex,
+        send_initial_prompt,
+    );
+}
+
+#[test]
+fn round_two_codex_close_facts_are_independently_diagnostic() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    for tombstone in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = super::super::test_support::launch_session(root.path(), Some("0.163.0"));
+        let store = Store::open_unchecked(&directory);
+        update_status(&directory, SessionState::Working, None, None).unwrap();
+        let token = turn::current_claim_token(&store).unwrap().unwrap();
+        let mut closed = store.status().unwrap();
+        closed.state = SessionState::Closed;
+        if tombstone {
+            store.write_closed(&closed).unwrap();
+        } else {
+            store
+                .record(CoreRecord::Status)
+                .write_json(&closed)
+                .unwrap();
+        }
+        store.record(CoreRecord::TurnClaim).remove().unwrap();
+        for injected in [false, true] {
+            let error = check_readiness_claim(
+                InputClaim {
+                    directory: &directory,
+                    token: &token,
+                },
+                injected,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("the session is closed and no longer waits")
+            );
+        }
+    }
+}

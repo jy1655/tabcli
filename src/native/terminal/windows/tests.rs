@@ -2560,24 +2560,24 @@ fn input_claim_windows_default_refuses_before_and_between_writes() {
             expires_unix_ms: Some(u128::MAX),
         })
         .unwrap();
-        let payload = String::from_utf8(payload).unwrap();
+        let path = directory.path().join("pending-prompt-fixture.txt");
+        fs::write(&path, payload).unwrap();
         let outcome = super::dispatch_attached_send(
             directory.path(),
-            super::AttachedSend {
-                input: &payload,
-                claimed: true,
-                newline: super::ConsoleNewline::LineFeed,
-                deadline: now + Duration::from_secs(30),
+            console_control::ResolvedSend::claimed_fixture(
+                path,
                 submit_count,
-            },
-            |chunk| {
+                Duration::from_secs(30),
+            ),
+            || Ok(()),
+            |(), chunk| {
                 writes.set(writes.get() + 1);
                 if case == "chunk" && writes.get() == 1 {
                     replace();
                 }
                 Ok(chunk.len() as u32)
             },
-            || {
+            |()| {
                 if case == "return" && writes.get() == 2 {
                     replace();
                 }

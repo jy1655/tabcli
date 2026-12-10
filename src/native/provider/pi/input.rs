@@ -120,7 +120,7 @@ pub(super) fn current(turn: &TurnContext<'_>) -> Result<()> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub(super) fn send_posix(
     turn: &TurnContext<'_>,
     path: &Path,

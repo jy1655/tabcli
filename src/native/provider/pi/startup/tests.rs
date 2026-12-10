@@ -132,7 +132,7 @@ fn ended_session_or_tombstone_refuses_the_initial_console_paste_at_once() {
                 directory: directory.path(),
                 token: &pending.claim_token,
             },
-            Instant::now() + Duration::from_secs(60),
+            Instant::now() + Duration::from_millis(500),
             || {
                 sent.set(true);
                 Ok(())
@@ -181,4 +181,66 @@ fn input_claim_pi_startup_refuses_a_successor_record_and_receipt() {
         failure.error().to_string(),
         "Pi initial turn is no longer claimed; no initial console input was sent"
     );
+}
+
+#[test]
+fn round_two_pi_startup_independently_rejects_a_foreign_pending_frame() {
+    use super::super::turn::{PENDING_TURN_FILE, PendingPiTurn};
+    use crate::native::session::Store;
+    let directory = tempfile::tempdir().unwrap();
+    let pending = claim_pending_turn(directory.path());
+    let store = Store::open_unchecked(directory.path());
+    store
+        .private(PENDING_TURN_FILE)
+        .write_json(&PendingPiTurn::new("9-8-7").unwrap())
+        .unwrap();
+    write_json_atomic(
+        &directory.path().join(STARTUP_READY_FILE),
+        &StartupReady {
+            input_ack_schema: Some(1),
+            schema: 3,
+            claim_token: pending.claim_token.clone(),
+            session_id: "pi-native-session".into(),
+        },
+    )
+    .unwrap();
+    let failure = send_initial_prompt_after_startup(
+        InputClaim {
+            directory: directory.path(),
+            token: &pending.claim_token,
+        },
+        Instant::now() + Duration::from_secs(1),
+        || panic!("startup accepted a foreign pending frame"),
+    )
+    .unwrap_err();
+    assert!(failure.error().to_string().contains("no longer claimed"));
+}
+
+#[test]
+fn round_two_pi_rechecks_the_claim_after_reading_startup() {
+    use crate::native::session::{CoreRecord, Store};
+    let directory = tempfile::tempdir().unwrap();
+    let pending = claim_pending_turn(directory.path());
+    let store = Store::open_unchecked(directory.path());
+    let failure = send_initial_prompt_after_startup_with(
+        InputClaim {
+            directory: directory.path(),
+            token: &pending.claim_token,
+        },
+        Instant::now() + Duration::from_millis(500),
+        |_| {
+            let _lock = store.lock().unwrap();
+            store.record(CoreRecord::TurnClaim).remove().unwrap();
+            StartupReadiness::Present(StartupReady {
+                schema: 3,
+                claim_token: pending.claim_token.clone(),
+                input_ack_schema: Some(1),
+                session_id: "pi-native-session".into(),
+            })
+        },
+        || panic!("Pi sent after losing its Claim during the startup read"),
+    )
+    .unwrap_err();
+    assert!(!failure.delivery_may_have_occurred());
+    assert!(failure.error().to_string().contains("no longer claimed"));
 }

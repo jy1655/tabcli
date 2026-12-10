@@ -642,6 +642,7 @@ fn input_claim_agy_close_with_live_status_withholds_the_herdr_paste() {
         "Agy session ended; the prompt was not pasted"
     );
     assert!(!runtime.io.sent);
+    assert_eq!(runtime.io.order, ["environment"]);
     fixture.assert_retained();
     assert_eq!(store.status().unwrap().state, SessionState::Working);
 }
@@ -754,4 +755,69 @@ fn round_one_agy_rechecks_claim_after_dispatch_trust() {
         "Agy turn claim changed or retired; the prompt was not pasted"
     );
     assert!(trace(&fixture.directory, &fixture.pending)["paste_started_unix_ms"].is_null());
+}
+
+#[cfg(windows)]
+#[test]
+fn round_two_agy_console_send_preserves_the_delivery_claim_through_the_helper() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::agy::transport_tests::round_two_agy_console_send_preserves_the_delivery_claim_through_the_helper",
+        FirstPartyCli::Agy,
+        |turn, path| super::delivery::ConsoleIo.send(turn, path),
+    );
+}
+
+#[test]
+fn round_two_agy_compares_pending_claim_at_framing_and_at_dispatch() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let surface = serde_json::from_value(runtime.io.expected_surface.clone()).unwrap();
+    let turn = fixture.context(&surface, true);
+    let other = install_pending_turn(&fixture.directory, "9-8-7").unwrap();
+    let prepare = AgyInitialPaste::new().prepare(&turn);
+    let error = prepare
+        .err()
+        .expect("framing accepted another pending Claim");
+    assert!(error.to_string().contains("does not identify"));
+    let (outcome, runtime) = fixture.send(runtime, false);
+    assert!(!runtime.io.sent);
+    let Outcome::NotSent(error) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(error.to_string().contains("does not identify"));
+    assert_eq!(
+        read_pending_turn(&fixture.directory)
+            .unwrap()
+            .unwrap()
+            .marker,
+        other.marker
+    );
+}
+
+#[test]
+fn round_two_agy_checks_claim_before_the_next_readiness_read() {
+    use crate::native::session::CoreRecord;
+    let fixture = Fixture::new();
+    let mut runtime = fixture.runtime();
+    let directory = fixture.directory.clone();
+    let mut first = true;
+    runtime.io.on_offset = Some(Box::new(move || {
+        if std::mem::take(&mut first) {
+            Store::open_unchecked(&directory)
+                .record(CoreRecord::TurnClaim)
+                .remove()
+                .unwrap();
+        }
+    }));
+    let (outcome, runtime) = fixture.send(runtime, cfg!(windows));
+    assert!(matches!(outcome, Outcome::NotSent(_)));
+    assert_eq!(
+        runtime
+            .io
+            .order
+            .iter()
+            .filter(|&&call| call == "offset")
+            .count(),
+        1
+    );
 }
