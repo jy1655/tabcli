@@ -636,7 +636,6 @@ fn full_incarnation_control_match_and_failed_control_preserve_process_evidence()
     let (owner, live) = fixture();
     for (control, expected) in [
         (Ok(Some(live)), "verified"),
-        (Ok(None), "exited"),
         (Err(anyhow::anyhow!("no TTY")), "unknown"),
     ] {
         let a = attest_owner_with(

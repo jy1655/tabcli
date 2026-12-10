@@ -516,7 +516,7 @@ fn recorded_lifecycle_ends_and_the_attested_owner_decide_ended() {
             || {
                 attestation(
                     ProcessObservation::Live(Attested::Incarnation),
-                    ControlAttestation::Unknown("exited during attestation".into()),
+                    ControlAttestation::Unknown("control inspection failed".into()),
                 )
             },
             Some(false),

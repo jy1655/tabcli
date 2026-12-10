@@ -635,18 +635,11 @@ pub(in crate::native) fn decide(
                 if let ProcessObservation::Unknown(reason) = &attestation.process {
                     bail!("{reason}");
                 }
-                match &attestation.control {
-                    crate::native::session::owner::ControlAttestation::Changed(reason)
-                    | crate::native::session::owner::ControlAttestation::Unknown(reason) => {
-                        bail!("{reason}")
-                    }
-                    crate::native::session::owner::ControlAttestation::Exited if ordinary => {
-                        return unowned(Some(&owner));
-                    }
-                    crate::native::session::owner::ControlAttestation::Exited => {
-                        bail!("exited during attestation")
-                    }
-                    _ => {}
+                if let crate::native::session::owner::ControlAttestation::Changed(reason)
+                | crate::native::session::owner::ControlAttestation::Unknown(reason) =
+                    &attestation.control
+                {
+                    bail!("{reason}")
                 }
                 if matches!(attestation.process, ProcessObservation::Gone(_)) {
                     return owner_exit::explicit_close(

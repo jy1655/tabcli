@@ -16,7 +16,8 @@
 - A reused pid is the verified death of the recorded incarnation and grants no authority over its
   surface. A changed control identity (controlling TTY, process groups) of a live incarnation is
   not a death. A second observation of the same pid is checked against the attested incarnation
-  before its control fields are compared; a later snapshot with another birth is reuse (#190).
+  before its control fields are compared; a later snapshot with another birth is reuse (#190),
+  and one that finds no process at the pid is the attested incarnation's exit.
 - For a native session Repair treats Gone from exit or reuse the same, whatever the owner record's binding.
   All consumers use a copy's records without consulting local processes or probing a local surface.
 - Regardless of session binding, attestation returns Unknown before any local PID lookup when
