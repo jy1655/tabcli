@@ -38,7 +38,7 @@ pub(in crate::native) trait WindowsTerminalAdapter {
         session: &TerminalSession,
         prompt_path: &Path,
         deadline: Instant,
-        claim: Option<InputClaim<'_>>,
+        claim: InputClaim<'_>,
     ) -> TerminalSendResult;
     fn read_screen(&self, session: &TerminalSession, deadline: Instant) -> Result<String>;
     // A kind that declares this refusal in its registration is refused by the shared
@@ -175,7 +175,7 @@ pub(in crate::native::terminal) fn send_file(
     session: &TerminalSession,
     prompt_path: &Path,
     deadline: Instant,
-    claim: Option<InputClaim<'_>>,
+    claim: InputClaim<'_>,
 ) -> TerminalSendResult {
     // Nothing is sent to a kind without an adapter.
     adapters

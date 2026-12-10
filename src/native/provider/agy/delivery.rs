@@ -36,6 +36,7 @@ pub(super) fn read_log_bytes(log_path: &Path) -> Result<Option<Vec<u8>>> {
 // poll remains a fresh read. Trust deliberately keeps its real store/log reads.
 pub(super) trait Io {
     fn environment(&mut self) -> Environment;
+    fn trust_at_dispatch(&mut self, directory: &Path, env: &Environment) -> Result<()>;
     fn read_log(&mut self, path: &Path) -> Result<Option<Vec<u8>>>;
     fn send(&mut self, turn: &TurnContext<'_>, prompt: &Path) -> terminal::TerminalSendResult;
 }
@@ -76,13 +77,11 @@ impl Io for ConsoleIo {
     fn read_log(&mut self, path: &Path) -> Result<Option<Vec<u8>>> {
         read_log_bytes(path)
     }
+    fn trust_at_dispatch(&mut self, directory: &Path, env: &Environment) -> Result<()> {
+        trust_at_dispatch(directory, env)
+    }
     fn send(&mut self, turn: &TurnContext<'_>, prompt: &Path) -> terminal::TerminalSendResult {
-        terminal::send_file(
-            turn.surface,
-            prompt,
-            turn.deadline,
-            Some(turn.input_claim()),
-        )
+        terminal::send_file(turn.surface, prompt, turn.deadline, turn.input_claim())
     }
 }
 
@@ -204,8 +203,9 @@ pub(super) fn deliver_terminal_turn<R: Runtime>(
         runtime,
         // The trust is consumed here, after every wait and immediately before the paste.
         |runtime| {
-            trust_at_dispatch(directory, &env)?;
-            check_before_input(claim, deadline, runtime.split().0)
+            let (clock, io) = runtime.split();
+            io.trust_at_dispatch(directory, &env)?;
+            check_before_input(claim, deadline, clock)
         },
         |runtime| runtime.split().1.send(turn, prompt_path),
         |runtime, pending, pre_paste_len| {

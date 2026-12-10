@@ -187,7 +187,6 @@
 - A full-width character fills two console cells and is returned once, so a screen row
   can hold fewer characters than cells. Do not treat a short row as a failed read.
 
-
 ## Claim-bound console input
 
 The console helper checks the expected Claim, close tombstone, status and expiry under the

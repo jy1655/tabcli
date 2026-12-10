@@ -118,7 +118,7 @@ impl client::HelperProcess for InProcessHelper {
             stdout,
             stderr: result
                 .err()
-                .map(|error| format!("Error: {error}").into_bytes())
+                .map(|error| format!("Error: {error:?}").into_bytes())
                 .unwrap_or_default(),
         })
     }
@@ -133,48 +133,19 @@ impl InProcessHelper {
         stdout: &mut Vec<u8>,
     ) -> Result<()> {
         use crate::native::session::{SessionState, Store, turn, update_status};
-        use terminal::windows::{AttachedInput, dispatch_attached_input, read_send_payload};
+        use terminal::windows::{
+            AttachedInput, AttachedSend, dispatch_attached_input, dispatch_attached_send,
+            read_send_payload,
+        };
         if matches!(action, ResolvedAction::Screen) {
             stdout.extend_from_slice(screen_output(&self.screen)?.as_bytes());
             return Ok(());
         }
         self.calls += 1;
         let stale = self.calls == self.phase;
-        let (bytes, action) = match action {
-            ResolvedAction::Dialog { input, timeout } => (
-                RecordReader::at(&input).raw_bytes()?,
-                AttachedInput::Dialog {
-                    deadline: Instant::now() + timeout,
-                },
-            ),
-            ResolvedAction::Send {
-                input,
-                submit_count,
-                newline,
-                timeout,
-                claimed,
-            } => {
-                let (input, deadline) = read_send_payload(&input, submit_count, timeout)?;
-                let action = if claimed {
-                    AttachedInput::ClaimedSend {
-                        newline,
-                        deadline,
-                        submit_count,
-                    }
-                } else {
-                    assert_eq!(
-                        submit_count, 0,
-                        "the fixture only reads structured payloads"
-                    );
-                    AttachedInput::Text { newline, deadline }
-                };
-                (input.into_bytes(), action)
-            }
-            _ => bail!("the race fixture expects console input"),
-        };
-        let token = turn::current_claim_token(&Reader::open_unchecked(&self.directory))?.unwrap();
+        let store = Store::open_unchecked(&self.directory);
+        let token = turn::current_claim_token(&store)?.unwrap();
         if stale {
-            let store = Store::open_unchecked(&self.directory);
             let _lock = store.lock()?;
             match self.change {
                 "retired" => fs::remove_file(self.directory.join("turn.claim"))?,
@@ -183,64 +154,102 @@ impl InProcessHelper {
                     store.private("turn.claim").write_private(b"1-2-3")?;
                 }
                 "closed" => update_status(&self.directory, SessionState::Closed, None, None)?,
-                "expired" => {}
+                "expired" | "unreadable-between" => {}
+                "unreadable-before" => corrupt_console_status(&store)?,
+                "tombstone" => {
+                    let mut closed = store.status()?;
+                    closed.state = SessionState::Closed;
+                    store.write_closed(&closed)?;
+                }
                 _ => unreachable!(),
             }
         }
-        let bytes = match action {
-            AttachedInput::Dialog { .. } => {
-                let mut input = decode_dialog_payload(&bytes)?;
-                assert_eq!(input.expected_claim.as_deref(), Some(token.as_str()));
-                assert!(input.expires_unix_ms.is_some());
-                if stale && self.change == "expired" {
-                    input.expires_unix_ms = Some(0);
-                }
-                serde_json::to_vec(&input)?
-            }
-            AttachedInput::Text { .. } | AttachedInput::ClaimedSend { .. } => {
-                let mut input = decode_text_payload(&bytes)?;
-                assert_eq!(input.expected_claim.as_deref(), Some(token.as_str()));
-                assert!(input.expires_unix_ms.is_some());
-                if stale && self.change == "expired" {
-                    input.expires_unix_ms = Some(0);
-                }
-                serde_json::to_vec(&input)?
-            }
-        };
         let now = Instant::now();
-        let mut count = 0;
         let mut written = Vec::new();
-        let result = dispatch_attached_input(
-            records.directory,
-            &bytes,
-            action,
-            || Ok(self.screen.clone()),
-            |chunk| {
-                assert!(
-                    Store::open_unchecked(records.directory)
-                        .try_lock()?
-                        .is_none()
-                );
-                count += chunk.len();
-                written.extend_from_slice(chunk);
-                Ok(chunk.len() as u32)
-            },
-            || {
-                assert!(
-                    Store::open_unchecked(records.directory)
-                        .try_lock()?
-                        .is_some()
-                );
-                Ok(0)
-            },
-            stdout,
-            &mut crate::native::clock::FakeClock::new(now),
-        );
-        if stale {
-            assert_eq!(count, 0, "stale helper must write zero input records");
+        let check_lock = match action {
+            ResolvedAction::Send {
+                claimed,
+                submit_count,
+                ..
+            } => claimed || submit_count == 0,
+            _ => true,
+        };
+        let write = |chunk: &[windows_sys::Win32::System::Console::INPUT_RECORD]| {
+            assert_eq!(store.try_lock()?.is_none(), check_lock);
+            if written.is_empty() && stale && self.change == "unreadable-between" {
+                corrupt_console_status(&store)?;
+            }
+            written.extend_from_slice(chunk);
+            Ok(chunk.len() as u32)
+        };
+        let pending = || {
+            assert!(store.try_lock()?.is_some());
+            Ok(0)
+        };
+        let mut clock = crate::native::clock::FakeClock::new(now);
+        let result = match action {
+            ResolvedAction::Dialog { input, timeout } => {
+                let mut payload = decode_dialog_payload(&RecordReader::at(&input).raw_bytes()?)?;
+                assert_eq!(payload.expected_claim.as_deref(), Some(token.as_str()));
+                assert!(payload.expires_unix_ms.is_some());
+                if stale && self.change == "expired" {
+                    payload.expires_unix_ms = Some(0);
+                }
+                dispatch_attached_input(
+                    records.directory,
+                    &serde_json::to_vec(&payload)?,
+                    AttachedInput::Dialog {
+                        deadline: now + timeout,
+                    },
+                    || Ok(self.screen.clone()),
+                    write,
+                    pending,
+                    stdout,
+                    &mut clock,
+                )
+            }
+            ResolvedAction::Send {
+                input,
+                submit_count,
+                newline,
+                timeout,
+                claimed,
+            } => {
+                let (mut input, deadline) = read_send_payload(&input, submit_count, timeout)?;
+                if claimed || submit_count == 0 {
+                    let mut payload = decode_text_payload(input.as_bytes())?;
+                    assert_eq!(payload.expected_claim.as_deref(), Some(token.as_str()));
+                    assert!(payload.expires_unix_ms.is_some());
+                    if stale && self.change == "expired" {
+                        payload.expires_unix_ms = Some(0);
+                        input = serde_json::to_string(&payload)?;
+                    }
+                }
+                dispatch_attached_send(
+                    records.directory,
+                    AttachedSend {
+                        input: &input,
+                        claimed,
+                        submit_count,
+                        newline,
+                        deadline,
+                    },
+                    write,
+                    pending,
+                    stdout,
+                    &mut clock,
+                )
+            }
+            _ => bail!("the race fixture expects console input"),
+        };
+        if stale && self.change != "unreadable-between" {
+            assert!(
+                written.is_empty(),
+                "stale helper must write zero input records"
+            );
             self.refused = true;
         } else {
-            assert!(count > 0);
+            assert!(!written.is_empty());
         }
         self.written.extend(written);
         result
@@ -428,7 +437,7 @@ fn payload_and_reply_codecs_preserve_the_existing_contract() {
     assert_eq!(input.expires_unix_ms, None);
     assert!(
         format!("{:#}", decode_text_payload(b"{}").err().unwrap())
-            .starts_with("invalid text-only console payload: missing field `text`")
+            .starts_with("invalid guarded console text payload: missing field `text`")
     );
     assert!(decode_dialog_payload(br#"{"screen":"dialog","key":"Enter"}"#).is_ok());
     assert!(decode_dialog_payload(br#"{"screen":"dialog","key":"down_enter"}"#).is_err());
@@ -494,17 +503,11 @@ fn process_start_evidence_and_prewrite_refusals_classify_delivery() {
             })
         }
     }
-    let session = serde_json::from_value(serde_json::json!({
-        "terminal":"windows-console", "session_id":"1", "managed_session_id":"session-failure"
-    }))
-    .unwrap();
     for started in [false, true] {
         let failure = client::Client::new(FailedProcess { started })
-            .send_file(
-                &session,
-                Path::new("pending-prompt-source.txt"),
+            .run_console_send_command(
+                &mut std::process::Command::new("fixture"),
                 Instant::now() + Duration::from_secs(5),
-                None,
             )
             .unwrap_err();
         assert_eq!(failure.delivery_may_have_occurred(), started);
@@ -814,22 +817,23 @@ fn client_operations_use_the_owned_helper_and_retire_private_payloads() {
                     assert!(!timeout.is_zero() && timeout <= Duration::from_secs(30));
                     let path = self.directory.join(input_name);
                     let text = consent::read_store(&path).unwrap().unwrap();
-                    if mode == SendMode::ProviderDefault {
+                    if mode == SendMode::ClaimedDefault {
                         self.calls.push("send");
-                        assert_eq!(text, "a\n한😀\n");
                     } else {
-                        self.calls.push("text");
                         assert_eq!(mode, SendMode::TextOnly);
-                        let input = decode_text_payload(text.as_bytes()).unwrap();
-                        assert_eq!(input.text, "a\n한😀\n");
-                        assert_eq!(input.expected_claim.as_deref(), Some("1-2-3"));
-                        assert!(
-                            input.expires_unix_ms.unwrap()
-                                > crate::native::session::primitives::unix_ms()
-                        );
-                        write_text_count(&mut stdout, 5).unwrap();
-                        self.payloads.push(path);
+                        self.calls.push("text");
                     }
+                    let input = decode_text_payload(text.as_bytes()).unwrap();
+                    assert_eq!(input.text, "a\n한😀\n");
+                    assert_eq!(input.expected_claim.as_deref(), Some("1-2-3"));
+                    assert!(
+                        input.expires_unix_ms.unwrap()
+                            > crate::native::session::primitives::unix_ms()
+                    );
+                    if mode == SendMode::TextOnly {
+                        write_text_count(&mut stdout, 5).unwrap();
+                    }
+                    self.payloads.push(path);
                 }
                 Operation::Screen => {
                     self.calls.push("screen");
@@ -875,7 +879,17 @@ fn client_operations_use_the_owned_helper_and_retire_private_payloads() {
     };
     let mut first = client::Client::new(replies("first screen"));
     let mut second = client::Client::new(replies("second screen"));
-    first.send_file(&session, &prompt, deadline, None).unwrap();
+    first
+        .send_file(
+            &session,
+            &prompt,
+            deadline,
+            crate::native::delivery::InputClaim {
+                directory: &directory,
+                token: "1-2-3",
+            },
+        )
+        .unwrap();
     assert_eq!(
         first
             .send_file_text_only(&session, &prompt, "1-2-3", deadline)
@@ -928,7 +942,7 @@ fn client_operations_use_the_owned_helper_and_retire_private_payloads() {
         ["send", "text", "screen", "dialog", "dialog", "close"]
     );
     assert_eq!(second.into_helper().calls, ["screen"]);
-    assert_eq!(first.payloads.len(), 3);
+    assert_eq!(first.payloads.len(), 4);
     assert!(first.payloads.iter().all(|path| !path.exists()));
     assert!(prompt.exists(), "the caller owns the source prompt");
 }
@@ -1350,11 +1364,11 @@ fn claimed_send_round_trips_original_address_and_provider_input() {
                 let mut foreign = session.clone();
                 foreign.managed_session_id = Some("session-other".into());
                 let error = client
-                    .send_file(&foreign, &prompt, deadline, Some(claim))
+                    .send_file(&foreign, &prompt, deadline, claim)
                     .unwrap_err();
                 assert!(!error.delivery_may_have_occurred());
                 client
-                    .send_file(&session, &prompt, deadline, Some(claim))
+                    .send_file(&session, &prompt, deadline, claim)
                     .unwrap();
             },
         );
@@ -1419,9 +1433,150 @@ fn an_older_helper_refuses_the_claimed_action_once_and_delivery_is_uncertain() {
             &session,
             &prompt,
             Instant::now() + Duration::from_secs(6),
-            Some(claim),
+            claim,
         )
         .unwrap_err();
     assert!(error.delivery_may_have_occurred());
     assert_eq!(client.into_helper().0, 1);
+}
+
+#[cfg(windows)]
+fn corrupt_console_status(store: &crate::native::session::Store) -> Result<()> {
+    let status = store.record(crate::native::session::CoreRecord::Status);
+    status.remove()?;
+    status.write_private(b"{")
+}
+
+#[cfg(windows)]
+#[test]
+fn round_one_windows_guard_error_classifies_by_whether_a_write_was_attempted() {
+    use crate::native::delivery::InputClaim;
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    let Some(root) = isolated_root(
+        "native::console_control::tests::round_one_windows_guard_error_classifies_by_whether_a_write_was_attempted",
+        "AB_CLAIM_ERROR_FIXTURE",
+    ) else {
+        return;
+    };
+    for change in ["unreadable-before", "unreadable-between"] {
+        let (directory, session) = session_fixture(&root, &format!("session-{change}"), "pi");
+        let store = Store::open_unchecked(&directory);
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(b"original")
+            .unwrap();
+        update_status(&directory, SessionState::Working, None, None).unwrap();
+        let prompt = directory.join("pending-prompt-source.txt");
+        fs::write(&prompt, "x".repeat(1200)).unwrap();
+        let claim = InputClaim {
+            directory: &directory,
+            token: "original",
+        };
+        let (error, helper) = with_helper(
+            InProcessHelper {
+                directory: directory.clone(),
+                phase: 1,
+                change,
+                screen: String::new(),
+                calls: 0,
+                refused: false,
+                written: Vec::new(),
+            },
+            |client| {
+                client
+                    .send_file(
+                        &session,
+                        &prompt,
+                        Instant::now() + Duration::from_secs(5),
+                        claim,
+                    )
+                    .unwrap_err()
+            },
+        );
+        assert_eq!(
+            helper.written.len(),
+            if change == "unreadable-before" {
+                0
+            } else {
+                1024
+            }
+        );
+        assert_eq!(
+            error.delivery_may_have_occurred(),
+            change == "unreadable-between",
+            "{change}: {error:?}"
+        );
+        let message = error.error().to_string();
+        assert!(
+            message.contains("could not verify claim currency before input"),
+            "{message}"
+        );
+        assert!(message.contains("status.json"), "{message}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn round_one_windows_claimed_wire_withholds_input_after_close() {
+    use crate::native::delivery::InputClaim;
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    let Some(root) = isolated_root(
+        "native::console_control::tests::round_one_windows_claimed_wire_withholds_input_after_close",
+        "AB_CLAIMED_SEND_CLOSE_FIXTURE",
+    ) else {
+        return;
+    };
+    for provider in ["agy", "pi", "codex"] {
+        let (directory, session) = session_fixture(&root, &format!("session-{provider}"), provider);
+        let store = Store::open_unchecked(&directory);
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(b"original")
+            .unwrap();
+        update_status(&directory, SessionState::Working, None, None).unwrap();
+        let prompt = directory.join("pending-prompt-source.txt");
+        fs::write(&prompt, "prompt").unwrap();
+        let claim = InputClaim {
+            directory: &directory,
+            token: "original",
+        };
+        let helper = |phase, change| InProcessHelper {
+            directory: directory.clone(),
+            phase,
+            change,
+            screen: String::new(),
+            calls: 0,
+            refused: false,
+            written: Vec::new(),
+        };
+        let (result, claimed) = with_helper(helper(1, "tombstone"), |client| {
+            client.send_file(
+                &session,
+                &prompt,
+                Instant::now() + Duration::from_secs(10),
+                claim,
+            )
+        });
+        let failure = result.unwrap_err();
+        assert!(!failure.delivery_may_have_occurred());
+        assert!(failure.error().to_string().contains(STALE_BEFORE_INPUT));
+        assert!(claimed.written.is_empty());
+        assert_eq!(claimed.calls, 1);
+        // Earlier clients still send raw bytes through the same helper selection.
+        let (_, raw) = with_helper(helper(usize::MAX, ""), |client| {
+            let mut request = std::process::Command::new("fixture");
+            request.args([
+                "native-console-control",
+                "send",
+                session.managed_session_id.as_deref().unwrap(),
+                "pending-prompt-source.txt",
+                "10000",
+            ]);
+            client
+                .run_console_send_command(&mut request, Instant::now() + Duration::from_secs(10))
+                .unwrap();
+        });
+        assert!(!raw.written.is_empty());
+        assert_eq!(raw.calls, 1);
+    }
 }

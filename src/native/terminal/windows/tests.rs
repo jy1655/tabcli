@@ -2303,7 +2303,16 @@ fn another_kinds_handle_is_refused_by_the_installed_lookup() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let prompt = directory.join("prompt.txt");
     fs::write(&prompt, "hello").unwrap();
-    let failure = terminal::send_file(&handle, &prompt, deadline, None).unwrap_err();
+    let failure = terminal::send_file(
+        &handle,
+        &prompt,
+        deadline,
+        crate::native::delivery::InputClaim {
+            directory: root.path(),
+            token: "fixture",
+        },
+    )
+    .unwrap_err();
     assert!(!failure.delivery_may_have_occurred());
     let errors = [
         terminal::ownership::verified_terminal_surface_owner(
@@ -2551,15 +2560,16 @@ fn input_claim_windows_default_refuses_before_and_between_writes() {
             expires_unix_ms: Some(u128::MAX),
         })
         .unwrap();
-        let outcome = super::dispatch_attached_input(
+        let payload = String::from_utf8(payload).unwrap();
+        let outcome = super::dispatch_attached_send(
             directory.path(),
-            &payload,
-            super::AttachedInput::ClaimedSend {
+            super::AttachedSend {
+                input: &payload,
+                claimed: true,
                 newline: super::ConsoleNewline::LineFeed,
                 deadline: now + Duration::from_secs(30),
                 submit_count,
             },
-            || panic!("default send reads no screen"),
             |chunk| {
                 writes.set(writes.get() + 1);
                 if case == "chunk" && writes.get() == 1 {
@@ -2715,4 +2725,36 @@ fn input_claim_windows_claimed_payload_and_final_expiry_gate() {
             );
         }
     }
+}
+
+#[test]
+fn round_one_windows_dialog_checks_monotonic_deadline_under_the_lock() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_unchecked(directory.path());
+    update_status(directory.path(), SessionState::Working, None, None).unwrap();
+    store
+        .record(CoreRecord::TurnClaim)
+        .write_private(b"original")
+        .unwrap();
+    let input = terminal::GuardedDialogInput {
+        screen: "draft".into(),
+        key: terminal::DialogKey::Enter,
+        expected_claim: Some("original".into()),
+        expires_unix_ms: Some(u128::MAX),
+    };
+    let now = Instant::now();
+    let mut output = Vec::new();
+    super::dispatch_attached_input(
+        directory.path(),
+        &serde_json::to_vec(&input).unwrap(),
+        super::AttachedInput::Dialog { deadline: now },
+        || Ok("draft".into()),
+        |_| panic!("expired dialog reached writer"),
+        || unreachable!("dialog does not drain"),
+        &mut output,
+        &mut FakeClock::new(now),
+    )
+    .unwrap();
+    assert_eq!(output, b"stale\n");
 }

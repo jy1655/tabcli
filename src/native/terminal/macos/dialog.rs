@@ -188,38 +188,30 @@ mod tests {
         assert!(!result, "changed screen remains the adapter's answer");
         assert_eq!(calls.get(), 1);
     }
-}
 
-#[cfg(test)]
-#[test]
-fn input_claim_dialog_tombstone_withholds_the_key_while_status_is_live() {
-    use crate::native::session::{SessionState, update_status};
-    use crate::native::terminal::DialogKey;
-    use std::time::Duration;
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open_unchecked(root.path());
-    update_status(root.path(), SessionState::Launching, None, None).unwrap();
-    store
-        .record(crate::native::session::CoreRecord::TurnClaim)
-        .write_private(b"expected")
-        .unwrap();
-    let mut closed = store.status().unwrap();
-    closed.state = SessionState::Closed;
-    store.write_closed(&closed).unwrap();
-    let mut input = GuardedDialogInput {
-        expected_claim: Some("expected".into()),
-        expires_unix_ms: Some(u128::MAX),
-        screen: "exact screen".into(),
-        key: DialogKey::Enter,
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    assert!(
-        dispatch(root.path(), &input, deadline, || panic!(
-            "Close reached automation"
-        ))
-        .unwrap_err()
-        .is::<StaleDialogClaim>()
-    );
-    input.expected_claim = None;
-    assert!(dispatch(root.path(), &input, deadline, || Ok(true)).unwrap());
+    #[test]
+    fn input_claim_dialog_tombstone_withholds_the_key_while_status_is_live() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path(), "launching", Some("expected"));
+        let store = Store::open_unchecked(root.path());
+        let mut closed = store.status().unwrap();
+        closed.state = crate::native::session::SessionState::Closed;
+        store.write_closed(&closed).unwrap();
+        let mut input = GuardedDialogInput {
+            expected_claim: Some("expected".into()),
+            expires_unix_ms: Some(u128::MAX),
+            screen: "exact screen".into(),
+            key: DialogKey::Enter,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(
+            dispatch(root.path(), &input, deadline, || panic!(
+                "Close reached automation"
+            ))
+            .unwrap_err()
+            .is::<StaleDialogClaim>()
+        );
+        input.expected_claim = None;
+        assert!(dispatch(root.path(), &input, deadline, || Ok(true)).unwrap());
+    }
 }

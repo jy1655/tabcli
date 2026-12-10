@@ -307,6 +307,9 @@ pub(in crate::native) const SUBMIT_DELAYS_EXHAUSTED: &str =
 pub(in crate::native) const STALE_BEFORE_INPUT: &str =
     "Windows console claim stale before any input";
 #[cfg(windows)]
+pub(in crate::native) const CLAIM_GUARD_BEFORE_INPUT: &str =
+    "Windows console claim verification failed before any input";
+#[cfg(windows)]
 pub(in crate::native) const STALE_AFTER_INPUT: &str =
     "Windows console claim stale after input dispatch";
 #[cfg(windows)]
@@ -321,6 +324,14 @@ pub(in crate::native) fn helper_reports_missing(message: &str) -> bool {
 pub(in crate::native) fn helper_proves_no_input(message: &str) -> bool {
     exact_helper_message(message, STALE_BEFORE_INPUT)
         || exact_helper_message(message, SUBMIT_DELAYS_EXHAUSTED)
+        || guard_failure_diagnostic(message).is_some()
+}
+
+#[cfg(windows)]
+fn guard_failure_diagnostic(message: &str) -> Option<&str> {
+    let (header, diagnostic) = message.trim().split_once('\n')?;
+    (exact_helper_message(header, CLAIM_GUARD_BEFORE_INPUT) && !diagnostic.trim().is_empty())
+        .then_some(diagnostic.trim())
 }
 
 #[cfg(windows)]
@@ -348,7 +359,11 @@ fn classify_send_output(
     }
     let message = helper_failure_message(&output);
     let not_sent = helper_proves_no_input(&message);
-    let error = anyhow::anyhow!(message);
+    let error = anyhow::anyhow!(
+        guard_failure_diagnostic(&message)
+            .unwrap_or(&message)
+            .to_owned()
+    );
     Err(if not_sent {
         terminal::TerminalSendFailure::not_sent(error)
     } else {
@@ -368,7 +383,7 @@ pub(in crate::native) struct GuardedTextInput {
 
 #[cfg(windows)]
 pub(in crate::native) fn decode_text_payload(payload: &[u8]) -> Result<GuardedTextInput> {
-    serde_json::from_slice(payload).context("invalid text-only console payload")
+    serde_json::from_slice(payload).context("invalid guarded console text payload")
 }
 
 #[cfg(windows)]

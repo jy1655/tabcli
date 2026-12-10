@@ -167,7 +167,7 @@ impl Runtime for Console {
         &mut self.clock
     }
     fn send(&mut self, turn: &TurnContext<'_>, path: &Path) -> terminal::TerminalSendResult {
-        terminal::send_file(turn.surface, path, turn.deadline, Some(turn.input_claim()))
+        terminal::send_file(turn.surface, path, turn.deadline, turn.input_claim())
     }
     #[cfg(windows)]
     fn accepted(&mut self, turn: &TurnContext<'_>, fingerprint: &Fingerprint) -> Result<bool> {

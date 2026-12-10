@@ -56,15 +56,15 @@ pub(super) fn read_pending_turn(directory: &Path) -> Result<Option<PendingAgyTur
 }
 
 pub(super) fn cancel_pending_turn(directory: &Path, claim_token: &str) -> Result<()> {
-    let Some(pending) = read_pending_turn(directory)? else {
-        return Ok(());
-    };
-    if pending.claim_token != claim_token {
+    let store = Store::open_unchecked(directory);
+    let _lock = store.lock()?;
+    if session_turn::current_claim_token(&store)?.as_deref() != Some(claim_token) {
         return Ok(());
     }
-    Store::open_unchecked(directory)
-        .private(PENDING_TURN_FILE)
-        .remove()
+    if read_pending_turn(directory)?.is_some_and(|pending| pending.claim_token == claim_token) {
+        store.private(PENDING_TURN_FILE).remove()?;
+    }
+    Ok(())
 }
 
 pub(super) fn correlated_prompt(prompt: &str, pending: &PendingAgyTurn) -> String {

@@ -1379,7 +1379,7 @@ mod windows_adapter {
             session: &TerminalSession,
             prompt_path: &Path,
             deadline: Instant,
-            _: Option<crate::native::delivery::InputClaim<'_>>,
+            _: crate::native::delivery::InputClaim<'_>,
         ) -> TerminalSendResult {
             self.send(session, prompt_path, deadline)
         }

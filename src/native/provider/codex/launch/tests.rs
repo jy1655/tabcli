@@ -527,6 +527,8 @@ fn input_claim_codex_refuses_replacement_before_both_readiness_routes() {
             .unwrap()
             .prompt;
         assert!(frame.contains(&original));
+        let path = directory.join("prompt.txt");
+        std::fs::write(&path, &frame).unwrap();
         let claim = store.record(CoreRecord::TurnClaim);
         claim.remove().unwrap();
         claim.write_private(b"successor").unwrap();
@@ -537,19 +539,18 @@ fn input_claim_codex_refuses_replacement_before_both_readiness_routes() {
             Ok(())
         };
         let outcome = send_initial_console_with(
-            delivery.input_claim(),
-            start + Duration::from_secs(30),
+            &delivery,
+            &path,
             &mut FakeClock::new(start),
             |_| {
                 calls.set(calls.get() + 1);
                 Ok(COMPOSER_ROW.into())
             },
-            || {
+            |_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             },
-            submitted,
-            submitted,
+            |_, _, _| submitted(),
         );
         assert_eq!(
             calls.get(),
@@ -580,24 +581,117 @@ fn input_claim_codex_keeps_the_launch_decision_across_the_readiness_wait() {
         .unwrap();
     let start = Instant::now();
     let injected = std::cell::Cell::new(0);
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+    )
+    .unwrap();
+    let mut delivery = super::super::super::transport_test_context(
+        &directory,
+        &surface,
+        crate::native::delivery::TurnKind::Initial,
+    );
+    delivery.claim_token = &token;
+    let path = directory.join("prompt.txt");
     send_initial_console_with(
-        InputClaim {
-            directory: &directory,
-            token: &token,
-        },
-        start + Duration::from_secs(30),
+        &delivery,
+        &path,
         &mut FakeClock::new(start),
         |_| {
             LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED.write(&directory);
             Ok(COMPOSER_ROW.into())
         },
-        || panic!("the recorded decision selected injected readiness"),
-        || {
+        |_| panic!("the recorded decision selected injected readiness"),
+        |use_hooks, claim, prompt| {
+            assert!(
+                use_hooks,
+                "changing the launch record during readiness cannot switch the input route"
+            );
+            assert_eq!(claim.token, token);
+            assert_eq!(claim.directory, directory);
+            assert_eq!(prompt, path);
             injected.set(injected.get() + 1);
             Ok(())
         },
-        || panic!("changing the launch record during readiness cannot switch the input route"),
     )
     .unwrap();
     assert_eq!(injected.get(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn round_one_codex_close_outranks_replacement_at_entry_and_in_readiness() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    use std::cell::Cell;
+
+    for injected in [true, false] {
+        for completed in [false, true] {
+            for close_during_wait in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let directory = launch_session(root.path(), Some("0.163.0"));
+                update_status(&directory, SessionState::Working, None, None).unwrap();
+                if injected {
+                    LaunchDecisionFixture::LIFECYCLE_INJECTED
+                } else {
+                    LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED
+                }
+                .write(&directory);
+                let store = Store::open_unchecked(&directory);
+                let token = turn::current_claim_token(&store).unwrap().unwrap();
+                let close = || {
+                    update_status(&directory, SessionState::Closed, None, None).unwrap();
+                    if completed {
+                        store.record(CoreRecord::TurnClaim).remove().unwrap();
+                    }
+                };
+                if !close_during_wait {
+                    close();
+                }
+                let reads = Cell::new(0);
+                let trusts = Cell::new(0);
+                let start = Instant::now();
+                let surface = serde_json::from_value(
+                    serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+                )
+                .unwrap();
+                let mut delivery = super::super::super::transport_test_context(
+                    &directory,
+                    &surface,
+                    crate::native::delivery::TurnKind::Initial,
+                );
+                delivery.claim_token = &token;
+                let error = send_initial_console_with(
+                    &delivery,
+                    &directory.join("prompt.txt"),
+                    &mut FakeClock::new(start),
+                    |_| {
+                        reads.set(reads.get() + 1);
+                        close();
+                        Ok(COMPOSER_ROW.into())
+                    },
+                    |_| {
+                        trusts.set(trusts.get() + 1);
+                        close();
+                        Ok(())
+                    },
+                    |_, _, _| panic!("Close reached input"),
+                )
+                .unwrap_err();
+                assert_eq!(reads.get(), usize::from(close_during_wait && injected));
+                assert_eq!(trusts.get(), usize::from(close_during_wait && !injected));
+                let gate = if injected {
+                    "the Codex composer"
+                } else {
+                    "workspace trust"
+                };
+                assert!(!error.delivery_may_have_occurred());
+                assert_eq!(
+                    error.error().to_string(),
+                    format!(
+                        "the session is closed and no longer waits for {gate}; no initial console input was sent"
+                    )
+                );
+            }
+        }
+    }
 }

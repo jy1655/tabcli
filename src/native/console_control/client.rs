@@ -107,23 +107,17 @@ impl<H: HelperProcess> Client<H> {
         session: &TerminalSession,
         prompt_path: &Path,
         deadline: Instant,
-        claim: Option<crate::native::delivery::InputClaim<'_>>,
+        claim: crate::native::delivery::InputClaim<'_>,
     ) -> TerminalSendResult {
-        let payload = claim
-            .map(|claim| {
-                guarded_prompt_file(claim.directory, session, prompt_path, claim.token, deadline)
-            })
-            .transpose()
-            .map_err(TerminalSendFailure::not_sent)?;
-        let (path, mode) = match &payload {
-            Some(file) => (file.path(), SendMode::ClaimedDefault),
-            None => (prompt_path, SendMode::ProviderDefault),
-        };
+        let payload =
+            guarded_prompt_file(claim.directory, session, prompt_path, claim.token, deadline)
+                .map_err(TerminalSendFailure::not_sent)?;
+        let path = payload.path();
         let path = path
             .to_str()
             .context("prompt path is not valid UTF-8")
             .map_err(TerminalSendFailure::not_sent)?;
-        self.run_console_send_helper(session, path, deadline, mode)
+        self.run_console_send_helper(session, path, deadline, SendMode::ClaimedDefault)
             .map(|_| ())
     }
 

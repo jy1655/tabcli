@@ -43,11 +43,19 @@ struct FakeIo {
     // Runs at every read of the log before the paste, to change the world at that point.
     on_offset: Option<Box<dyn FnMut()>>,
     on_receipt: Option<Box<dyn FnOnce()>>,
+    on_dispatch_trust: Option<Box<dyn FnOnce()>>,
 }
 impl Io for FakeIo {
     fn environment(&mut self) -> Environment {
         self.order.push("environment");
         Environment::at_home(&self.home)
+    }
+    fn trust_at_dispatch(&mut self, directory: &Path, env: &Environment) -> Result<()> {
+        super::trust::trust_at_dispatch(directory, env)?;
+        if let Some(change) = self.on_dispatch_trust.take() {
+            change();
+        }
+        Ok(())
     }
     fn read_log(&mut self, path: &Path) -> Result<Option<Vec<u8>>> {
         assert_eq!(path, self.directory.join(AGY_LOG_FILE));
@@ -177,6 +185,7 @@ impl Fixture {
             expected_deadline: self.start + Duration::from_secs(20),
             on_offset: None,
             on_receipt: None,
+            on_dispatch_trust: None,
         };
         FakeRuntime { clock, io }
     }
@@ -664,4 +673,85 @@ fn input_claim_agy_receipt_after_retirement_confirms_the_one_paste() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn round_one_agy_stale_discard_leaves_the_successor_and_pending_slot_alone() {
+    use crate::native::session::CoreRecord;
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let surface = serde_json::from_value(runtime.io.expected_surface.clone()).unwrap();
+    let delivery = fixture.context(&surface, false);
+    let transport = AgyPaste {
+        runtime: RefCell::new(runtime),
+    };
+    let prepared = transport.prepare(&delivery).unwrap();
+    let store = Store::open_unchecked(&fixture.directory);
+    let claim = store.record(CoreRecord::TurnClaim);
+    {
+        let _lock = store.lock().unwrap();
+        claim.remove().unwrap();
+        claim.write_private(b"9-8-7").unwrap();
+    }
+    let outcome = transport.send(
+        &delivery,
+        &prepared,
+        Some(&fixture.directory.join("prompt.txt")),
+    );
+    assert!(matches!(outcome, Outcome::NotSent(_)));
+    assert!(!transport.runtime.borrow().io.sent);
+    // The successor holds the Claim but has not installed its pending turn yet.
+    transport.discard_prepared(&delivery, Some(&prepared));
+    assert_eq!(
+        read_pending_turn(&fixture.directory)
+            .unwrap()
+            .unwrap()
+            .claim_token,
+        fixture.pending.claim_token,
+        "the stale rollback entered the pending-record removal before the successor installed"
+    );
+    let successor = install_pending_turn(&fixture.directory, "9-8-7").unwrap();
+    transport.discard_prepared(&delivery, Some(&prepared));
+    assert_eq!(
+        session_turn::current_claim_token(&store)
+            .unwrap()
+            .as_deref(),
+        Some("9-8-7")
+    );
+    assert_eq!(
+        read_pending_turn(&fixture.directory)
+            .unwrap()
+            .unwrap()
+            .marker,
+        successor.marker
+    );
+}
+
+#[test]
+fn round_one_agy_rechecks_claim_after_dispatch_trust() {
+    use crate::native::session::CoreRecord;
+    let fixture = Fixture::new();
+    let mut runtime = fixture.runtime();
+    runtime.io.expected_surface = serde_json::json!({"terminal":"herdr","session_id":"t7"});
+    let directory = fixture.directory.clone();
+    runtime.io.on_dispatch_trust = Some(Box::new(move || {
+        let store = Store::open_unchecked(&directory);
+        let _lock = store.lock().unwrap();
+        let claim = store.record(CoreRecord::TurnClaim);
+        claim.remove().unwrap();
+        claim.write_private(b"9-8-7").unwrap();
+    }));
+    let (outcome, runtime) = fixture.send(runtime, false);
+    assert!(
+        !runtime.io.sent,
+        "replacement during dispatch trust reached the Surface"
+    );
+    let Outcome::NotSent(error) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        error.to_string(),
+        "Agy turn claim changed or retired; the prompt was not pasted"
+    );
+    assert!(trace(&fixture.directory, &fixture.pending)["paste_started_unix_ms"].is_null());
 }
