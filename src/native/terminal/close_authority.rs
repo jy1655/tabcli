@@ -117,7 +117,7 @@ impl AcquiredOwner {
     }
 
     fn changed() -> anyhow::Error {
-        crate::native::session::close::CloseRecordChanged("native-session owner record").into()
+        crate::native::session::close::CloseRecordChanged("owner record").into()
     }
 
     /// The record at `directory` is still the one the transaction read.

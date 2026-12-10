@@ -1747,7 +1747,7 @@ fn a_production_close_refuses_an_owner_record_changed_after_its_transaction_read
     .unwrap_err();
     assert_eq!(
         format!("{error:#}"),
-        "native-session owner record changed during close. Retry to use the current records"
+        "owner record changed during close. Retry to use the current records"
     );
     assert_eq!(store.record(CoreRecord::Terminal).bytes().unwrap(), handle);
     assert!(host.try_wait().unwrap().is_none(), "the tab host was ended");

@@ -13,8 +13,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 const ID: &str = "session-test";
-const CHANGED: &str =
-    "native-session owner record changed during close. Retry to use the current records";
+const CHANGED: &str = "owner record changed during close. Retry to use the current records";
 
 fn owner() -> NativeSessionOwner {
     NativeSessionOwner {

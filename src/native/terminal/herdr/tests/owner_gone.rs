@@ -2494,8 +2494,7 @@ fn other_owner() -> (
 }
 
 #[cfg(unix)]
-const CHANGED: &str =
-    "native-session owner record changed during close. Retry to use the current records";
+const CHANGED: &str = "owner record changed during close. Retry to use the current records";
 
 // The live owner A of a Herdr session whose terminal the core reports absent is replaced, after
 // the close transaction read the record and before the decision consults it, by another valid
