@@ -103,8 +103,7 @@
   (below), the refusal writes nothing: the status, the Claim and the launch log stay as they
   were (for example a `Launching` status and the `launch_pending` line TAB wrote when the launch
   began), and the returned error holds the refusal. On established facts the refusal settles the
-  launch with a fixed reason that
-  names no path (`terminal launch failed: the Herdr launch host would refuse the session
+  launch with a fixed reason that names no path (`terminal launch failed: the Herdr launch host would refuse the session
   directory; no surface handle was recorded and no prompt was sent`): it writes the failed status
   with that reason, then releases the Claim, then appends the same line to the launch log. An
   error writing the status or releasing the Claim ends the settlement there and is returned with
@@ -122,8 +121,8 @@
   confirmed fails the launch at the next successful probe, on every platform, as a tmux
   surface that disappears does (owner's decision 2026-11-26, option A); this reverses, for a
   host that ended before startup, #409's choice to leave its admission, receipt, binding and
-  Pending-launch refusals to the launch deadline. It is an early decision (below,
-  `finished_before_startup`): a `Pending` receipt also means that no provider was started that
+  Pending-launch refusals to the launch deadline. It is an early decision (below):
+  a `Pending` receipt also means that no provider was started that
   could still confirm, so a `Spawning` receipt is left to its confirmation or its deadline. The
   ordinary poll's reading that it requires is read without its write: a launch-host Record's
   failure (`input_flush_failed`, `launch_shell_exec_failed`) is left to the ordinary poll to
@@ -132,8 +131,8 @@
   nothing and returns the wait to its ordinary polling, as in 0.4.49, while the launch budget
   lasts, also when the receipt's deadline deferred it (that deadline is not the launch
   deadline). If the core reports the terminal absent, ordinary settlement keeps a confirmed
-  or ended outcome it reads under the lock, can
-  return a record error, and uses the disappeared-surface reason for a launch that is still
+  or ended outcome it reads under the lock, can return a record error, and uses the
+  disappeared-surface reason for a launch that is still
   pending and that it can settle. Finished-terminal probes that keep deferring leave the launch
   to the ordinary poll and its deadline. On a completed settlement the Session records the
   fixed reason `terminal surface finished before provider launch was confirmed`, and the error
@@ -163,8 +162,8 @@
   That is what "fails at once" means, and it is the owner's decision.
   (d) An early decision never acts after the launch deadline; from then on only the existing
   deadline path acts.
-  One function establishes these facts for both decisions, in this order, writing nothing
-  (`launch::establish_early_facts`): the existing lifecycle lock file, opened for reading and
+  Both decisions establish these facts in the same order, writing nothing:
+  the existing lifecycle lock file, opened for reading and
   writing without creating or truncating it or changing its permissions, without blocking on
   a special file (macOS, Linux), and accepted only when the opened handle is a regular file
   (`Store::try_lock_existing`); one lock attempt; under it, this launch's Claim token at the
