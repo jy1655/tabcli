@@ -4,6 +4,7 @@ use super::args::{
     parse_common_start_option, set_once, text_option_value, validate_start_options,
 };
 use crate::native::failure_kind::DeliveryUncertain;
+use crate::native::preparation_budget;
 use crate::native::provider_installation::{check_provider_version_until, resolve_provider};
 use crate::native::session::{Reader, SessionState, Store, launch, requests, turn, update_status};
 use crate::native::turn_report::TurnReport;
@@ -19,7 +20,6 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 pub(super) mod admission;
-pub(super) mod deadline;
 mod provider_drift;
 
 pub(super) type ResultExtra = serde_json::Map<String, serde_json::Value>;
@@ -260,7 +260,7 @@ pub(super) fn resolve_with(
     probe: impl FnOnce(FirstPartyCli) -> Result<(PathBuf, String)>,
 ) -> Result<Resolved> {
     let _ = choose_before_probe(resolution.provider, resolution.surface)?;
-    deadline::before("resolving the workspace")?;
+    preparation_budget::before("resolving the workspace")?;
     let workspace =
         LaunchWorkspace::read(resolution.workspace)?.directory(resolution.workspace_noun)?;
     let root = Reader::state_root().map_err(resolution.admission_refusal)?;
@@ -291,7 +291,7 @@ pub(super) fn resolve_at(
         workspace_noun: _,
         admission_refusal,
     } = resolution;
-    deadline::before("checking launch admission")?;
+    preparation_budget::before("checking launch admission")?;
     admission::check(root, &workspace).map_err(admission_refusal)?;
     let (provider_path, provider_version) = probe(provider)?;
     // Once the installed CLI version is known, the choice is made again with it, before
@@ -319,8 +319,11 @@ pub(super) fn resolve_at(
         }
     } else {
         let discovery_started = Instant::now();
-        let launch_deadline =
-            launch::start_deadline(discovery_started, deadline::current(), Duration::ZERO);
+        let launch_deadline = launch::start_deadline(
+            discovery_started,
+            preparation_budget::deadline(),
+            Duration::ZERO,
+        );
         terminal::prepare_launch_endpoint(terminal_kind, launch_deadline)?.map(|path| {
             HerdrEndpoint {
                 path,
@@ -336,7 +339,7 @@ pub(super) fn resolve_at(
         default_title.render(provider, workspace_name)
     });
     let title = sanitize_title(&requested_title)?;
-    deadline::before("assessing workspace consent")?;
+    preparation_budget::before("assessing workspace consent")?;
     let consent = consent::assess(
         root,
         match consent_path {
@@ -493,7 +496,7 @@ pub(super) fn check_caller(
         _ => false,
     };
     let outcome = verify(selection);
-    deadline::before("using the Herdr caller check")?;
+    preparation_budget::before("using the Herdr caller check")?;
     match outcome {
         Ok(endpoint) => Ok(CallerCheck::Passed(endpoint)),
         Err(error) if version_decides => Ok(CallerCheck::Failed(error)),
@@ -938,7 +941,7 @@ fn run_ask_inner(request: AskRequest, report: &mut TurnReport) -> Result<()> {
         json: request.json,
     };
     let start = Start::new(options)?;
-    let (prepared, ()) = deadline::during(start.deadline(), || {
+    let (prepared, ()) = preparation_budget::during(start.deadline(), || {
         let resolved = resolve_fresh(&request, start.deadline())?;
         resolved.create_with(|spec, consent| {
             create_with_consent(spec, consent).map(|created| (created, ()))

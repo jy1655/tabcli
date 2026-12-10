@@ -1034,8 +1034,7 @@ fn verify_caller(core: &dyn Core, deadline: Instant) -> Result<PathBuf> {
 
 fn caller_deadline() -> Result<Instant> {
     let limit = deadline_after(CALLER_TIMEOUT)?;
-    Ok(crate::native::session_start::deadline::current()
-        .map_or(limit, |request| request.min(limit)))
+    Ok(crate::native::preparation_budget::deadline().map_or(limit, |request| request.min(limit)))
 }
 
 /// Discover and validate the endpoint without connecting. Opening uses this same path.

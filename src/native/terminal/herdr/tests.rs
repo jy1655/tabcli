@@ -1484,6 +1484,39 @@ fn the_launch_host_binds_only_to_its_own_terminal_and_program() {
 }
 
 #[test]
+fn request_deadline_caps_automatic_herdr_caller_verification() {
+    use crate::native::clock::FakeClock;
+    use crate::native::preparation_budget::during_with_clock;
+
+    let expired = Instant::now();
+    during_with_clock(expired, FakeClock::new(expired), || {
+        assert_eq!(caller_deadline().unwrap(), expired);
+    });
+
+    let start = Instant::now();
+    let long_end = start + Duration::from_secs(60);
+    let scoped = during_with_clock(long_end, FakeClock::new(start), || {
+        let before = Instant::now();
+        let actual = caller_deadline().unwrap();
+        let after = Instant::now();
+        (before, actual, after)
+    });
+    let before = Instant::now();
+    let actual = caller_deadline().unwrap();
+    let after = Instant::now();
+    for (before, actual, after, end) in [
+        (scoped.0, scoped.1, scoped.2, Some(long_end)),
+        (before, actual, after, None),
+    ] {
+        let cap = |now| {
+            let limit = now + Duration::from_secs(10);
+            end.map_or(limit, |end| end.min(limit))
+        };
+        assert!((cap(before)..=cap(after)).contains(&actual));
+    }
+}
+
+#[test]
 fn request_deadline_expiring_during_the_ancestry_walk_stops_it() {
     let core = FakeCore::new();
     core.0.borrow_mut().terminals.insert(
