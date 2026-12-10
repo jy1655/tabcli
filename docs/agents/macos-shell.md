@@ -7,6 +7,8 @@
   Before #376 the surface ran `/bin/zsh -l -i -c` under its TTY, and a startup file waiting for
   terminal input (Oh My Zsh's update prompt) held every launch until the 30-second deadline,
   with nothing recorded (four times on one Mac, 2026-10-06 to 2026-11-16).
+- On macOS, Herdr runs the same capture host: its registration records capture stages there,
+  and the launch-host command sends every capturing kind to this host.
 - A capture that needs a terminal is not supported: exports made only under `[[ -t 0 ]]` or
   after `tty` are not carried. Do not give the capture a terminal or a controlling TTY to
   restore them: zsh's `read -k` opens `/dev/tty` even with stdin redirected.
