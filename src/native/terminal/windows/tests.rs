@@ -2404,3 +2404,82 @@ fn windows_chooses_the_managed_console_or_an_explicit_kind_it_runs() {
         assert_eq!(super::select(preferred).unwrap(), expected, "{preferred:?}");
     }
 }
+
+// The handles this test process has open. The harness runs one test at a time, so only the
+// test's own calls change it.
+fn open_handles() -> u32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut count = 0;
+    let counted = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    assert_ne!(counted, 0, "{}", std::io::Error::last_os_error());
+    count
+}
+
+// A PID that the console listed can name another process by the time the close opens it: the
+// listed process has exited and Windows has given its PID to a process outside the console
+// (#508). That reuse cannot be forced, so here the console's first listing names a live process
+// of this test that no later listing names. The close keeps a handle only when the process it
+// holds is listed again while every listed process is held, and closes its handle to the other
+// without ending it.
+#[test]
+fn a_listed_pid_that_names_a_process_outside_the_console_is_closed_without_being_ended() {
+    use windows_sys::Win32::Foundation::{CompareObjectHandles, WAIT_TIMEOUT};
+    // `HeldChild` ends it through its creation handle; if the test runner is stopped before
+    // `HeldChild` drops, `ping` exits on its own within half a minute.
+    let running = || {
+        HeldChild::spawn(
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+    };
+    let (mut member, foreign) = (running(), running());
+    // The close is attached to the console too, and the console lists it.
+    let current = std::process::id();
+    let listings = std::cell::Cell::new(0);
+    let before = open_handles();
+    let processes = super::attached_console_processes_from(|| {
+        listings.set(listings.get() + 1);
+        Ok(match listings.get() {
+            1 => vec![current, member.id(), foreign.id()],
+            _ => {
+                assert_eq!(
+                    open_handles(),
+                    before + 2,
+                    "the console was listed again while not both listed processes were held"
+                );
+                vec![current, member.id()]
+            }
+        })
+    })
+    .unwrap();
+
+    let held = processes
+        .iter()
+        .map(|process| process.pid)
+        .collect::<Vec<_>>();
+    assert_eq!(held, [member.id()], "the processes the close holds");
+    assert_eq!(listings.get(), 2);
+    let names_member = unsafe {
+        CompareObjectHandles(processes[0].handle.as_raw_handle(), member.as_raw_handle())
+    };
+    assert_ne!(names_member, 0, "the kept handle names another process");
+    assert_eq!(
+        open_handles(),
+        before + 1,
+        "the close still holds the process outside the console"
+    );
+    drop(processes);
+    assert_eq!(open_handles(), before);
+    assert_eq!(
+        unsafe { WaitForSingleObject(foreign.as_raw_handle(), 1_000) },
+        WAIT_TIMEOUT,
+        "the process outside the console was ended"
+    );
+    assert!(
+        member.try_wait().unwrap().is_none(),
+        "the console process was ended before the close"
+    );
+}

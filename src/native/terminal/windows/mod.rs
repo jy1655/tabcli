@@ -1226,6 +1226,12 @@ struct ConsoleProcess {
 }
 
 fn attached_console_processes() -> Result<Vec<ConsoleProcess>> {
+    attached_console_processes_from(console_process_list)
+}
+
+// The PIDs of the processes attached to the console this process is attached to, itself
+// included.
+fn console_process_list() -> Result<Vec<u32>> {
     let mut processes = vec![0u32; 64];
     loop {
         let count =
@@ -1236,36 +1242,54 @@ fn attached_console_processes() -> Result<Vec<ConsoleProcess>> {
         }
         if count as usize <= processes.len() {
             processes.truncate(count as usize);
-            let current_pid = std::process::id();
-            return processes
-                .into_iter()
-                .filter(|pid| *pid != current_pid)
-                .filter_map(|pid| {
-                    let handle = unsafe {
-                        // allow-end-by-pid: no identity check after GetConsoleProcessList; tracked in #508.
-                        OpenProcess(
-                            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-                            0,
-                            pid,
-                        )
-                    };
-                    if handle.is_null() {
-                        if agent_bridge::process_is_alive(pid) {
-                            return Some(Err(std::io::Error::last_os_error()).with_context(|| {
-                                format!("failed to retain managed console process {pid}")
-                            }));
-                        }
-                        return None;
-                    }
-                    Some(Ok(ConsoleProcess {
-                        pid,
-                        handle: unsafe { OwnedHandle::from_raw_handle(handle) },
-                    }))
-                })
-                .collect();
+            return Ok(processes);
         }
         processes.resize(count as usize, 0);
     }
+}
+
+// The console's processes, each held by a handle opened by a PID that `list` gives. A listed
+// process can exit before it is opened, and Windows can give its PID to a process outside this
+// console, which the handle then names (#508). So the console is listed again while every handle
+// is held. A held handle keeps its PID from being given to another process, so a handle is kept
+// when its PID was in the first listing and the process it holds is in the console at the second.
+// Every other handle is closed here and its process is not ended. The two listings show no more:
+// a process that left the console and attached again between them is kept, and so is one that
+// took a listed PID before the open and attached by the second listing. A test gives the listings
+// (`tests::a_listed_pid_that_names_a_process_outside_the_console_is_closed_without_being_ended`).
+fn attached_console_processes_from(
+    mut list: impl FnMut() -> Result<Vec<u32>>,
+) -> Result<Vec<ConsoleProcess>> {
+    let current_pid = std::process::id();
+    let mut held = list()?
+        .into_iter()
+        .filter(|pid| *pid != current_pid)
+        .filter_map(|pid| {
+            let handle = unsafe {
+                // allow-end-by-pid: the console is listed again while these handles are held, and only PIDs listed both times are kept.
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                if agent_bridge::process_is_alive(pid) {
+                    return Some(Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("failed to retain managed console process {pid}")
+                    }));
+                }
+                return None;
+            }
+            Some(Ok(ConsoleProcess {
+                pid,
+                handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let listed_again = list()?;
+    held.retain(|process| listed_again.contains(&process.pid));
+    Ok(held)
 }
 
 // The host of a Windows Terminal tab creates the console root in the tab's console and
