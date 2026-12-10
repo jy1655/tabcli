@@ -1692,6 +1692,68 @@ fn explicit_close_of_a_retained_console_preserves_the_gone_owner_diagnosis() {
     }
 }
 
+// The close transaction hands `close_owned_surface` the Owner record it read after claiming the
+// handle. A writer that ignores the lifecycle lock binds that record to another session at the
+// closer's entry: the production close decides on the record it was handed (an ended owner of a
+// retained console whose root has ended) and refuses because the record changed. The tab host is
+// not ended, and the handle stays.
+#[test]
+fn a_production_close_refuses_an_owner_record_changed_after_its_transaction_read_it() {
+    use crate::native::session::{
+        CoreRecord, SessionState, Store, close, owner::attest_owner,
+        test_support::lifecycle::write_owned_terminal_state,
+    };
+    use crate::native::terminal::{
+        close_authority::CloseCause,
+        ownership::{NativeSessionOwner, close_owned_surface},
+    };
+    let id = "session-retained";
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(id);
+    std::fs::create_dir(&path).unwrap();
+    let (mut root, _pin) = console_process();
+    write_owned_terminal_state(&path, "working", root.id());
+    let store = Store::open_unchecked(&path);
+    root.kill().unwrap();
+    root.wait().unwrap();
+    let (mut host, _pin) = console_process();
+    crate::native::session::RecordStore::at(&path.join("console-host-process.json"))
+        .write_json(&serde_json::json!({"schema":1,"pid":host.id(),"identity":query_process_identity(host.id()).unwrap()})).unwrap();
+    let owner = NativeSessionOwner {
+        pid: root.id(),
+        managed_session_id: Some(id.into()),
+        windows_process_identity: store.terminal().unwrap().windows_identity().cloned(),
+        ..Default::default()
+    };
+    store.write_owner(&owner).unwrap();
+    let handle = store.record(CoreRecord::Terminal).bytes().unwrap();
+    let budget = close::budget::close_deadline();
+    let error = close::close_for_cause(
+        &store,
+        None,
+        CloseCause::Explicit,
+        budget,
+        attest_owner,
+        |surface, reading| {
+            store
+                .write_owner(&NativeSessionOwner {
+                    managed_session_id: Some("session-foreign".into()),
+                    ..owner.clone()
+                })
+                .unwrap();
+            close_owned_surface(&path, id, surface, CloseCause::Explicit, budget, reading)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "native-session owner record changed during close. Retry to use the current records"
+    );
+    assert_eq!(store.record(CoreRecord::Terminal).bytes().unwrap(), handle);
+    assert!(host.try_wait().unwrap().is_none(), "the tab host was ended");
+    assert_ne!(store.status().unwrap().state, SessionState::Closed);
+}
+
 #[test]
 fn console_newline_modes_preserve_text_and_plain_submission_records() {
     use super::ConsoleNewline;

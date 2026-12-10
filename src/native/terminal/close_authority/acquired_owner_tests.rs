@@ -155,6 +155,7 @@ fn close(
                 let observation = observation
                     .with_evidence(terminal::close_evidence(surface.kind))
                     .with_pid_alive(|_| false)
+                    .with_group_gone(|_| Ok(true))
                     .with_attest(|| bail!("injected re-verification failure"));
                 close_owned_surface_with(
                     || observation.authority(),
@@ -331,6 +332,64 @@ fn an_exact_close_intent_closes_nothing_when_its_owner_record_changed_after_the_
     );
 }
 
+// A close that replays its teardown intent: the intent names the owner whose record the
+// transaction read, and is validated against that record, not the replacement. The decision
+// finds the owner exited and its group gone, and the close refuses because the record changed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_teardown_intent_is_judged_against_the_record_the_close_read() {
+    let (_root, directory, surface) = session(
+        terminal::TerminalKind::Ghostty,
+        &owner(),
+        SessionState::Ready,
+        None,
+    );
+    let store = Store::open_unchecked(&directory);
+    crate::native::session::close::record_terminal_teardown_intent(
+        &store,
+        ID,
+        &surface,
+        &owner(),
+        4242,
+        "owner teardown",
+    )
+    .unwrap();
+    let handle = store.record(CoreRecord::Terminal).bytes().unwrap();
+    let intent = store
+        .record(CoreRecord::TerminalCloseIntent)
+        .bytes()
+        .unwrap();
+    let trace = RefCell::new(Vec::new());
+    let actions = Actions::default();
+    let result = close(
+        &directory,
+        |store| store.write_owner(&foreign()).unwrap(),
+        |observed| {
+            assert_eq!(
+                observed,
+                &owner(),
+                "the decision observes the record it was handed"
+            );
+            exited()
+        },
+        &trace,
+        &actions,
+    );
+    assert_refused(&directory, &handle, result, &actions, "teardown intent");
+    assert_eq!(
+        store
+            .record(CoreRecord::TerminalCloseIntent)
+            .bytes()
+            .unwrap(),
+        intent
+    );
+    assert!(
+        trace.borrow().iter().any(|call| call.name == "group-gone"),
+        "{:?}",
+        trace.borrow()
+    );
+}
+
 // The live owner A of a Terminal.app session whose app incarnation has ended is replaced by
 // another valid, live owner B bound to the same session. The decision judges A: its ended app
 // proves the surface absent, and the fresh re-verification passes for B. The close refuses
@@ -372,18 +431,27 @@ fn a_teardown_stops_no_owner_when_the_owner_record_changed_after_the_read() {
         |pid| Ok((pid == 457).then_some((200, 7))),
         || Ok(vec![app(457, 200)]),
     );
+    // B and its shell, as the fresh re-verification reads them.
     let identity = |pid: u32| {
-        assert_eq!(
-            pid, 4343,
-            "the fresh re-verification reads the replaced record"
-        );
-        Ok(NativeProcessIdentity {
-            pid,
-            parent_pid: 1,
-            terminal_tty_device: 43,
-            process_group: 4343,
-            terminal_process_group: 4343,
-            birth: ProcessBirth::Macos(1_790_000_001, 42),
+        Ok(if pid == 4343 {
+            NativeProcessIdentity {
+                pid,
+                parent_pid: 4000,
+                terminal_tty_device: 43,
+                process_group: 4343,
+                terminal_process_group: 4343,
+                birth: ProcessBirth::Macos(1_790_000_001, 42),
+            }
+        } else {
+            assert_eq!(pid, 4000, "the re-verification reads B and its shell");
+            NativeProcessIdentity {
+                pid,
+                parent_pid: 1,
+                terminal_tty_device: 43,
+                process_group: 4000,
+                terminal_process_group: 4343,
+                birth: ProcessBirth::Macos(1, 0),
+            }
         })
     };
     let tty_device = |_: &Path| Ok(43);
