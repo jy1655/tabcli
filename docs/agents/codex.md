@@ -305,9 +305,21 @@
   an unbound, notify-settled Claim cannot. Raw calls, tool output and prose supply no emission
   evidence. Optional turn attribution that is absent, malformed or different is ignored
   during byte-zero replay; an attributable item's malformed optional content marks incompleteness without
-  suspending completion. One private `codex-questions-<claim>.json` holds a prefix that
-  replay never rewrites. The 64 KiB limit covers the whole pretty-encoded record, Request
-  identity included. Replay preserves prior items and monotone incompleteness. Publication
+  suspending completion. Every adapter's record of retained Question emissions (this private
+  `codex-questions-<claim>.json` and Claude's `claude-questions-<claim>.json`) keeps one set of
+  rules, implemented in `src/native/provider/question_retention.rs`. The whole pretty-encoded
+  record, Request identity included, stays within 64 KiB. A retained item keeps its id and
+  questions; an item whose id is already retained adds nothing, and different questions under
+  that id mark the record incomplete; a flag the adapter records about the call, such as
+  Claude's `deflected`, is not content. Once the bound leaves an item out, the record (for Codex,
+  the Cursor's memory of it) is full and incomplete and retains nothing more, and incompleteness
+  is never cleared. A record that cannot be read within the bound, or that fails its adapter's
+  floor, is unreadable, never absent. A Codex write keeps every stored item: when the Cursor's
+  items are a prefix of the stored ones it at most marks the record incomplete, when they extend
+  them it writes them, and when they diverge it leaves the record as it is. Codex does not store
+  `full`: a fresh Cursor merges the stored `incomplete` before it measures, so it can retain an
+  item that an earlier write left out when `true`, one byte shorter than `false`, lets the record
+  fit. Publication
   checks the same locked Claim/status/pending predicate as binding plus exact Binding equality; failure
   never changes completion, and there is no backfill after Claim release, so a write that
   still fails at the terminal poll loses that evidence. The terminal flush reuses the
