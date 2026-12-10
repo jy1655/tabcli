@@ -38,6 +38,8 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 use std::{path::Path, time::Instant};
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod close_owner;
 pub(in crate::native) mod owner_exit;
 #[cfg(test)]
 pub(in crate::native) mod test_support;
@@ -593,11 +595,7 @@ pub(in crate::native) fn decide(
                             Err(_) if ordinary => return unowned(None),
                             owner => owner?,
                         };
-                        if ordinary
-                            && (owner.binding(expected_session_id) != OwnerBinding::Bound
-                                || crate::native::session::owner::record_conflicts(&owner)
-                                || !owner.control_record().is_complete()
-                                || owner.terminal_tty.as_deref().is_none_or(str::is_empty))
+                        if ordinary && !close_owner::controls_terminal(&owner, expected_session_id)
                         {
                             return unowned(None);
                         }
