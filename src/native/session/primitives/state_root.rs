@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::native::preparation_budget;
 use crate::native::session::root_privacy::{self, FailurePolicy};
-use crate::native::session_start::deadline;
 
 use super::durable::{
     fault_point, set_private_directory_permissions, sync_directory, write_json_atomic,
@@ -57,7 +57,7 @@ pub(in crate::native) fn create_root_directories(
     for directory in created.iter().rev() {
         // A concurrent creator may win the race; the ancestry walk below covers its
         // entries and this creator's alike.
-        deadline::before("creating state directories")?;
+        preparation_budget::before("creating state directories")?;
         let leaf = directory == root;
         let result = if leaf {
             root_privacy::create_leaf(directory, policy)
@@ -67,9 +67,9 @@ pub(in crate::native) fn create_root_directories(
         match result {
             Ok(()) if leaf => {
                 made_root = true;
-                deadline::wrote(root_fact);
+                preparation_budget::wrote(root_fact);
             }
-            Ok(()) => deadline::wrote("state directories were created"),
+            Ok(()) => preparation_budget::wrote("state directories were created"),
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() => {}
             Err(error) => {
@@ -132,9 +132,9 @@ pub(in crate::native) fn create_state_root_with(
         schema: 1,
         synced_unix_ms: unix_ms(),
     };
-    deadline::before("writing the state root durability receipt")?;
+    preparation_budget::before("writing the state root durability receipt")?;
     write_json_atomic(&root.join(STATE_ROOT_DURABLE_FILE), &receipt)?;
-    deadline::wrote("the state root durability receipt was written");
+    preparation_budget::wrote("the state root durability receipt was written");
     Ok(None)
 }
 
@@ -165,7 +165,7 @@ pub(in crate::native) fn sync_state_root_ancestry(
         } else {
             parent
         };
-        deadline::before("syncing state root ancestry")?;
+        preparation_budget::before("syncing state root ancestry")?;
         sync_directory(holder)
             .with_context(|| format!("failed to sync state directory {}", holder.display()))?;
         let holder_is_filesystem_root = parent.as_os_str().is_empty() || parent.parent().is_none();
@@ -262,7 +262,7 @@ pub(in crate::native) fn create_directory(
     durable_directories: &[PathBuf],
 ) -> Result<(PathBuf, String, Option<String>)> {
     let ancestry_error = create_state_root(root, durable_directories)?;
-    deadline::before("creating the Session directory")?;
+    preparation_budget::before("creating the Session directory")?;
     let temp = tempfile::Builder::new()
         .prefix("session-")
         .tempdir_in(root)?;
@@ -289,8 +289,8 @@ pub(in crate::native) fn create_directory(
 #[cfg(test)]
 mod request_deadline_tests {
     use super::*;
+    use crate::native::preparation_budget;
     use crate::native::session::test_support::with_sync_failure;
-    use crate::native::session_start::deadline;
 
     /// An existing state root inside a directory the test created, which the walk takes as
     /// durable, so the walk syncs only that directory. Above it the walk would sync the
@@ -326,7 +326,7 @@ mod request_deadline_tests {
     fn request_deadline_state_root_directory_is_absent() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("new");
-        let result = deadline::expire_at("creating state directories", || {
+        let result = preparation_budget::expire_at("creating state directories", || {
             create_state_root(&root, &[])
         });
         assert!(!root.exists(), "state root was created");
@@ -339,7 +339,7 @@ mod request_deadline_tests {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o750)).unwrap();
-        let result = deadline::during(std::time::Instant::now(), || {
+        let result = preparation_budget::during(std::time::Instant::now(), || {
             create_state_root(root.path(), &[])
         });
         assert_eq!(
@@ -372,7 +372,7 @@ mod request_deadline_tests {
         assert!(state_root_durability_receipt_present(root.path()));
         let error = root
             .walk(|durable| {
-                deadline::expire_at("creating the Session directory", || {
+                preparation_budget::expire_at("creating the Session directory", || {
                     create_directory(root.path(), durable)
                 })
             })
@@ -387,7 +387,7 @@ mod request_deadline_tests {
     fn request_deadline_state_root_receipt_is_absent() {
         let root = OwnRoot::new();
         let result = root.walk(|durable| {
-            deadline::expire_at("writing the state root durability receipt", || {
+            preparation_budget::expire_at("writing the state root durability receipt", || {
                 create_state_root(root.path(), durable)
             })
         });
@@ -402,7 +402,7 @@ mod request_deadline_tests {
     fn request_deadline_session_directory_is_absent() {
         let root = OwnRoot::new();
         let result = root.walk(|durable| {
-            deadline::expire_at("creating the Session directory", || {
+            preparation_budget::expire_at("creating the Session directory", || {
                 create_directory(root.path(), durable)
             })
         });

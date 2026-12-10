@@ -134,9 +134,7 @@ fn apply_policy(
     warn: impl FnOnce(String),
 ) -> Result<()> {
     match result {
-        Ok(true) => {
-            crate::native::session_start::deadline::wrote("state root permissions were set")
-        }
+        Ok(true) => crate::native::preparation_budget::wrote("state root permissions were set"),
         Ok(false) => {}
         Err(error) => match policy {
             FailurePolicy::Warn

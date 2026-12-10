@@ -695,9 +695,9 @@ impl Reservation {
             .record(CoreRecord::ReopenMarker)
             .path()
             .to_owned();
-        use crate::native::session_start::deadline;
+        use crate::native::preparation_budget;
         let store = Store::open_unchecked(directory);
-        let _lock = match deadline::current() {
+        let _lock = match preparation_budget::deadline() {
             Some(end) => session::TurnClaimLock::for_reopen(directory, end)?,
             None => store.lock()?,
         };
@@ -705,14 +705,14 @@ impl Reservation {
             // The gate re-ran under the lock, so the stale marker still names a refused launch
             // whose cleanup is verified now; releasing it here is the reconciliation the
             // crashed or timed-out parent never performed.
-            deadline::before("releasing the stale reopen marker")?;
+            preparation_budget::before("releasing the stale reopen marker")?;
             RecordStore::at(&path).remove().with_context(|| {
             format!(
                 "could not release the stale reopen marker of session {id} (reopened as {}, refused at {}, {})",
                 stale.refused_session, stale.gate, stale.cleanup
             )
         })?;
-            deadline::wrote("the stale reopen marker was removed");
+            preparation_budget::wrote("the stale reopen marker was removed");
         }
         let claim = format!(
             "{}-{}-{}",
@@ -727,7 +727,7 @@ impl Reservation {
             reopened_by: None,
             created_unix_ms: unix_ms(),
         };
-        deadline::before("writing the reopen marker")?;
+        preparation_budget::before("writing the reopen marker")?;
         session::RecordStore::at(&path)
             .write_private(&serde_json::to_vec_pretty(&marker)?)
             .map_err(|error| {

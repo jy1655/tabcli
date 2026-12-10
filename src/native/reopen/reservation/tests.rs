@@ -88,11 +88,11 @@ fn pre_creation_refusal_releases_the_marker_after_the_competing_holder() {
                 }
             },
             || {
-                session_start::deadline::expire_at("creating the Session directory", || {
+                preparation_budget::expire_at("creating the Session directory", || {
                     create_reopened_session(&worker_directory, id, &source, || {
                         reserved.send(()).unwrap();
                         wait_held.recv().unwrap();
-                        session_start::deadline::before("creating the Session directory")?;
+                        preparation_budget::before("creating the Session directory")?;
                         panic!("expired directory allocation")
                     })
                 })
@@ -137,7 +137,7 @@ fn request_deadline_contended_claim_returns_with_the_lock_still_held() {
     let (done, outcome) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_millis(200);
-        let result = session_start::deadline::during(deadline, || {
+        let result = preparation_budget::during(deadline, || {
             create_reopened_session(&worker_directory, id, &source, || bail!("entered creation"))
         });
         done.send(result.err().unwrap()).unwrap();
@@ -167,7 +167,7 @@ fn request_deadline_marker_is_absent() {
     );
     fs::remove_file(directory.join(crate::native::session::test_support::TURN_CLAIM_LOCK_FILE))
         .unwrap();
-    let result = session_start::deadline::expire_at("writing the reopen marker", || {
+    let result = preparation_budget::expire_at("writing the reopen marker", || {
         Reservation::claim(&directory, id, REOPEN_TEST_CONVERSATION)
     });
     assert!(
@@ -4569,7 +4569,7 @@ fn herdr_ask_and_reopen_open_the_admitted_endpoint() {
                     // The serial child fixture owns its environment. reached_by restores
                     // the marker and socket once admission returns, even on a panic.
                     unsafe { std::env::set_var("HC_TERMINAL_ID", "t7") };
-                    session_start::deadline::during(start.deadline(), || {
+                    preparation_budget::during(start.deadline(), || {
                         if reopen {
                             let attempt = ResolvedReopen::resolve(
                                 review_request(&source, requested),

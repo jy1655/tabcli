@@ -248,11 +248,11 @@ fn with_record_under<T>(
     if fs::symlink_metadata(parent).is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink()) {
         bail!("invalid workspace consent directory");
     }
-    use crate::native::session_start::deadline;
-    deadline::before("preparing the workspace consent directory")?;
+    use crate::native::preparation_budget;
+    preparation_budget::before("preparing the workspace consent directory")?;
     let create_directory = |directory: &Path, fact| -> std::io::Result<()> {
         match fs::create_dir(directory) {
-            Ok(()) => deadline::wrote(fact),
+            Ok(()) => preparation_budget::wrote(fact),
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() => {}
             Err(error) => return Err(error),
@@ -266,7 +266,7 @@ fn with_record_under<T>(
     )?;
     root_privacy::prepare(root, created, policy)?;
     create_directory(parent, "the workspace consent directory was created")?;
-    deadline::set_permissions(
+    preparation_budget::set_permissions(
         parent,
         "workspace consent directory permissions were set",
         || RecordStore::at(parent).set_directory_private(),
@@ -275,19 +275,19 @@ fn with_record_under<T>(
     if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
         bail!("invalid workspace consent lock");
     }
-    deadline::before("opening the workspace consent lock")?;
-    let lock = deadline::open_lock(
+    preparation_budget::before("opening the workspace consent lock")?;
+    let lock = preparation_budget::open_lock(
         &lock_path,
         OpenOptions::new().read(true).write(true),
         "the workspace consent lock file was created",
     )?;
-    deadline::set_permissions(
+    preparation_budget::set_permissions(
         &lock_path,
         "workspace consent lock permissions were set",
         || RecordStore::set_file_private(&lock),
     )?;
-    match deadline::current() {
-        Some(end) => deadline::lock(&lock, end, "locking workspace consent")?,
+    match preparation_budget::deadline() {
+        Some(end) => preparation_budget::lock(&lock, end, "locking workspace consent")?,
         None => lock.lock()?,
     }
     let record = read_store(&path)?
@@ -359,9 +359,9 @@ fn assess_identified(
         Mode::Record | Mode::Inherit => with_record(root, &identity.path, |path, existing| {
             let (assessment, write) = decide(root, existing, assessment, env, mode)?;
             if let Some(record) = write {
-                crate::native::session_start::deadline::before("writing workspace consent")?;
+                crate::native::preparation_budget::before("writing workspace consent")?;
                 RecordStore::at(path).write_json(&record)?;
-                crate::native::session_start::deadline::wrote("workspace consent was recorded");
+                crate::native::preparation_budget::wrote("workspace consent was recorded");
             }
             Ok(assessment)
         }),
@@ -1425,20 +1425,18 @@ fn request_deadline_consent_record_is_absent() {
     let workspace = tempfile::tempdir().unwrap();
     let canonical = workspace.path().canonicalize().unwrap();
     let env = Environment::at_home(root.path());
-    let result =
-        crate::native::session_start::deadline::expire_at("writing workspace consent", || {
-            assess_with(root.path(), &canonical, &env)
-        });
+    let result = crate::native::preparation_budget::expire_at("writing workspace consent", || {
+        assess_with(root.path(), &canonical, &env)
+    });
     assert!(
         !record_path(root.path(), &canonical).exists(),
         "consent record was written"
     );
     assert!(result.is_err());
-    let error =
-        crate::native::session_start::deadline::expire_at("writing workspace consent", || {
-            assess_with(root.path(), &canonical, &env)
-        })
-        .unwrap_err();
+    let error = crate::native::preparation_budget::expire_at("writing workspace consent", || {
+        assess_with(root.path(), &canonical, &env)
+    })
+    .unwrap_err();
     assert_eq!(
         error.to_string(),
         "the request's deadline passed before writing workspace consent; no Session was created"
@@ -1453,7 +1451,7 @@ fn request_deadline_reports_a_state_root_created_during_consent() {
     let workspace = temp.path().canonicalize().unwrap();
     for created in [true, false] {
         assert_eq!(root.exists(), !created);
-        let error = crate::native::session_start::deadline::expire_at(
+        let error = crate::native::preparation_budget::expire_at(
             "opening the workspace consent lock",
             || with_record(&root, &workspace, |_, _| Ok(())),
         )

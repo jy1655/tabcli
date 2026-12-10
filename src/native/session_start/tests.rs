@@ -1955,7 +1955,7 @@ fn an_expired_request_refuses_at_the_workspace_and_writes_no_consent() {
         .unwrap();
         let request = ask(provider);
         let deadline = Instant::now();
-        let error = deadline::during(deadline, || {
+        let error = preparation_budget::during(deadline, || {
             resolve(
                 fresh_resolution(&request, context::resolve(&[]).unwrap(), selection, caller),
                 deadline,
@@ -2227,14 +2227,14 @@ fn request_deadline_consumed_by_caller_verification_is_a_timeout() {
         if cfg!(windows) && provider == Some(FirstPartyCli::Codex) {
             continue;
         }
-        let error = deadline::during(Instant::now() + Duration::from_secs(60), || {
+        let error = preparation_budget::during(Instant::now() + Duration::from_secs(60), || {
             check_caller(
                 terminal::Selection::Herdr {
                     fallback: platform_fallback(),
                 },
                 provider,
                 |_| {
-                    deadline::spend();
+                    preparation_budget::spend();
                     bail!("Run inside Herdr")
                 },
             )

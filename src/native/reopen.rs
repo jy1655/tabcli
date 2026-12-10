@@ -5,6 +5,7 @@ use super::args::{
     validate_start_options,
 };
 use super::close::close_session_surface;
+use crate::native::preparation_budget;
 use crate::native::session::primitives::require_valid_session_id;
 use crate::native::session::schema::{SessionEvent, SessionManifest};
 use crate::native::session::{
@@ -220,7 +221,7 @@ fn run_reopen_inner(
             detach: request.detach,
             json: request.json,
         })?;
-        let attempt = session_start::deadline::during(start.deadline(), || {
+        let attempt = preparation_budget::during(start.deadline(), || {
             ResolvedReopen::resolve(request, start.deadline())?.create()
         })?;
         Ok::<_, anyhow::Error>((start, attempt))
@@ -312,7 +313,7 @@ impl ResolvedReopen {
         let root = Reader::state_root()?;
         session_start::check_launch_environment(&root)?;
         let source_directory = Reader::session_directory_in(&root, &request.id)?;
-        session_start::deadline::before("inspecting the reopen source")?;
+        preparation_budget::before("inspecting the reopen source")?;
         let source_paths = match Reader::open_unchecked(&source_directory).manifest() {
             Ok(manifest) => {
                 let workspace = session_start::LaunchWorkspace::read(&manifest.workspace)?

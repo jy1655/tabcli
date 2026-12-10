@@ -6,7 +6,7 @@ thread_local! {
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-pub(in crate::native) fn current() -> Option<Instant> {
+pub(in crate::native) fn deadline() -> Option<Instant> {
     DEADLINE.get()
 }
 
@@ -40,7 +40,7 @@ pub(in crate::native) fn expire_at<T>(step: &'static str, prepare: impl FnOnce()
 }
 
 pub(in crate::native) fn wrote(fact: &'static str) {
-    if current().is_some() {
+    if deadline().is_some() {
         WRITES.with_borrow_mut(|writes| {
             if !writes.contains(&fact) {
                 writes.push(fact);
@@ -55,7 +55,7 @@ pub(in crate::native) fn open_lock(
     options: &mut fs::OpenOptions,
     fact: &'static str,
 ) -> io::Result<fs::File> {
-    if current().is_none() {
+    if deadline().is_none() {
         return options.create(true).open(path);
     }
     match options.create_new(true).open(path) {
@@ -77,7 +77,7 @@ pub(in crate::native) fn set_permissions(
     fact: &'static str,
     apply: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let previous = current().and_then(|_| permissions(path));
+    let previous = deadline().and_then(|_| permissions(path));
     apply()?;
     if let Some(previous) = previous
         && permissions(path).is_some_and(|after| previous != after)
@@ -127,7 +127,7 @@ fn permissions(path: &Path) -> Option<Vec<u32>> {
 }
 
 pub(in crate::native) fn before(step: &'static str) -> anyhow::Result<()> {
-    let Some(deadline) = current() else {
+    let Some(deadline) = deadline() else {
         return Ok(());
     };
     #[cfg(test)]
