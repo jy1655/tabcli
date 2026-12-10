@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "tabcli"
-version = "0.4.53"
+version = "0.4.54"
 dependencies = [
  "anyhow",
  "libc",
