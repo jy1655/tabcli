@@ -796,7 +796,8 @@ mod tests {
               [[ $(/bin/ps -o stat= -p $(<$HOME/zombie)) == Z* ]] || exit 7\n",
         );
         let result = capture(base, Instant::now() + Duration::from_secs(5)).unwrap();
-        assert!(result.background_children_stopped >= 1, "{result:?}");
+        // The live `sleep 100` is counted; the zombie is not.
+        assert_eq!(result.background_children_stopped, 1, "{result:?}");
         assert_gone(&dir.path().join("child"));
     }
     #[test]
