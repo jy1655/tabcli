@@ -184,36 +184,60 @@ mod tests {
 
     #[test]
     fn native_trust_leaves_independent_evidence_available_without_its_marker() {
-        let (_temp, workspace, fixture) = setup();
-        let (_root, directory) = session(&workspace, "awaiting-initial-input");
-        trust_pi(&fixture, &workspace);
-        let wait = |ready: &mut dyn FnMut() -> bool| {
-            wait_for_native_trust_with(&directory, CODEX, Instant::now(), &fixture.env, ready)
-        };
-        wait(&mut || true).unwrap();
-        recorded_option(
-            &directory,
-            &workspace,
-            &fixture,
-            FirstPartyCli::Pi,
-            "pi-approve-once",
-        );
-        assert_eq!(
-            wait(&mut || false).unwrap_err().to_string(),
-            NATIVE_TRUST_TIMEOUT
-        );
-        wait(&mut || true).unwrap();
-        for applied in [serde_json::json!("unregistered"), serde_json::json!(42)] {
-            let path = directory.join(SESSION_FILE);
-            let mut value: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            value["applied"] = applied;
-            write_json_atomic(&path, &value).unwrap();
-            assert_eq!(
-                wait(&mut || false).unwrap_err().to_string(),
-                NATIVE_TRUST_TIMEOUT
+        for exact_store in [false, true] {
+            let (_temp, workspace, fixture) = setup();
+            let (_root, directory) = session(&workspace, "awaiting-initial-input");
+            trust_pi(&fixture, &workspace);
+            if exact_store {
+                trust_codex(&fixture, &workspace);
+            }
+            let assert_ready = || {
+                let wait = |ready: &mut dyn FnMut() -> bool| {
+                    wait_for_native_trust_with(
+                        &directory,
+                        CODEX,
+                        Instant::now(),
+                        &fixture.env,
+                        ready,
+                    )
+                };
+                if exact_store {
+                    wait(&mut || panic!("exact store trust precedes composer and deadline"))
+                        .unwrap();
+                } else {
+                    assert_eq!(
+                        wait(&mut || false).unwrap_err().to_string(),
+                        NATIVE_TRUST_TIMEOUT
+                    );
+                    wait(&mut || true).unwrap();
+                }
+            };
+            assert_ready();
+            recorded_option(
+                &directory,
+                &workspace,
+                &fixture,
+                FirstPartyCli::Pi,
+                "pi-approve-once",
             );
-            wait(&mut || true).unwrap();
+            assert_ready();
+
+            let path = directory.join(SESSION_FILE);
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            for marker in [
+                serde_json::Value::Null,
+                serde_json::json!("agy-settings-override"),
+                serde_json::json!("unregistered"),
+                serde_json::json!(42),
+            ] {
+                record["applied"] = marker;
+                write_json_atomic(&path, &record).unwrap();
+                assert_ready();
+            }
+            record.as_object_mut().unwrap().remove("applied");
+            write_json_atomic(&path, &record).unwrap();
+            assert_ready();
         }
     }
 
@@ -273,6 +297,10 @@ mod tests {
                         },
                     )
                 },
+            );
+            assert_eq!(
+                super::super::record::observe(&directory).applied_marker(),
+                Some("pi-approve-once")
             );
             assert_eq!(composer_calls, 1);
             if composer_ready {

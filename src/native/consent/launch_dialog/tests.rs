@@ -730,27 +730,51 @@ fn older_agy(yolo: bool) -> Consented {
 #[test]
 fn agy_session_consent_applied_states_keep_the_schema_one_bytes() {
     use super::super::record::{apply_option, option_unavailable};
-    use super::super::store::{Evidence, Identity, identity};
+    use super::super::store::identity;
     use serde::Serialize;
     use serde_json::{Value, json};
 
     #[derive(Serialize)]
+    struct LegacyIdentity<'a> {
+        path: &'a Path,
+        volume: u64,
+        file: u64,
+        created: u128,
+        owner: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct LegacySource<'a> {
+        provider: &'static str,
+        store: &'a Path,
+        key: String,
+    }
+
+    #[derive(Serialize)]
     struct LegacyAssessment<'a> {
         schema: u32,
-        identity: &'a Identity,
-        source: Evidence,
+        identity: LegacyIdentity<'a>,
+        source: LegacySource<'a>,
         state: &'static str,
         detail: &'static str,
         applied: Option<&'a str>,
     }
 
     let assert_record = |c: &Consented, applied| {
+        let identity = identity(&c.workspace).unwrap();
+        let (volume, file, created) = identity.filesystem_ids();
         let expected = LegacyAssessment {
             schema: 1,
-            identity: &identity(&c.workspace).unwrap(),
-            source: Evidence {
-                provider: "pi".into(),
-                store: c.stores.pi.clone(),
+            identity: LegacyIdentity {
+                path: &identity.path,
+                volume,
+                file,
+                created,
+                owner: &identity.owner,
+            },
+            source: LegacySource {
+                provider: "pi",
+                store: &c.stores.pi,
                 key: native_key(&c.workspace).unwrap(),
             },
             state: "verified",
@@ -851,9 +875,13 @@ fn an_inconclusive_agy_launch_never_falls_back_to_the_key() {
 // A value the step does not know refuses the step.
 #[test]
 fn an_unknown_launch_value_refuses_the_step() {
-    for target in [FirstPartyCli::Claude, FirstPartyCli::Agy] {
+    for (target, marker) in [
+        (FirstPartyCli::Claude, "some-future-option"),
+        (FirstPartyCli::Agy, "some-future-option"),
+        (FirstPartyCli::Claude, "launch-option-unavailable"),
+    ] {
         let c = consented(target, false);
-        super::super::record::applied(&c.directory, "some-future-option").unwrap();
+        super::super::record::applied(&c.directory, marker).unwrap();
         let error = c
             .complete(
                 target,
@@ -864,7 +892,9 @@ fn an_unknown_launch_value_refuses_the_step() {
             .unwrap_err();
         assert_eq!(
             format!("{error:#}"),
-            "the session's consent record holds an unknown launch value (some-future-option); no response sent"
+            format!(
+                "the session's consent record holds an unknown launch value ({marker}); no response sent"
+            )
         );
     }
 }

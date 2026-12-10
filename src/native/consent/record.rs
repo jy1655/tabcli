@@ -873,7 +873,7 @@ pub(super) enum Restore {
     ChangedBy(Option<String>),
 }
 
-/// Returns the applied value from `pending` to `assessed`, under the record's lock taken by
+/// Returns the pending response to the marker for `base`, under the record's lock taken by
 /// `deadline` (at least one attempt, also after the deadline: a cleanup, not a commit), and says
 /// what it found.
 pub(super) fn restore_dialog_response(

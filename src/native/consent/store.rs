@@ -21,6 +21,13 @@ pub(in crate::native) struct Identity {
     pub(super) owner: String,
 }
 
+#[cfg(test)]
+impl Identity {
+    pub(super) fn filesystem_ids(&self) -> (u64, u64, u128) {
+        (self.volume, self.file, self.created)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(in crate::native) struct Evidence {
     pub(in crate::native) provider: String,
