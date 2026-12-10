@@ -84,8 +84,9 @@ pub(in crate::native) enum OwnerRead {
 }
 
 /// Why a close runs. Only `close-session --explicit` (and the sessions it lists with
-/// `--with-started-from`) may act on a gone owner's terminal by its creation record; a close
-/// that cleans up after another command keeps the earlier authorities only.
+/// `--with-started-from`) may act on a gone owner's terminal by its creation record or end a live
+/// attested owner whose surface is proven absent; a close that cleans up after another command
+/// keeps the earlier authorities only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::native) enum CloseCause {
     Explicit,
@@ -653,6 +654,11 @@ pub(in crate::native) fn decide(
                         return Err(error);
                     }
                     observation.attest_owner()?;
+                    // Only an explicit close ends it, as on Windows
+                    // (`windows_live_herdr_teardown`).
+                    if observation.cause() != CloseCause::Explicit {
+                        return Err(error);
+                    }
                     return Ok(TerminalCloseAuthority::OwnerTeardown);
                 }
                 return Ok(TerminalCloseAuthority::LiveOwner);
