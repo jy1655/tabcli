@@ -685,6 +685,47 @@ fn a_tmux_pane_host_is_given_the_bytes_of_a_directory_that_is_not_text() {
     );
 }
 
+// Temporary: the registration's readers give, for every kind on this OS, what the per-kind
+// tables they replaced gave (copied verbatim from `bound_host.rs` at 5ea6d9b). Removed before
+// merge, so that no second table stays in the tree.
+#[test]
+fn the_registration_judges_as_the_table_it_replaced() {
+    fn label(judged: Option<Judged<'_>>) -> Option<&'static str> {
+        judged.map(|judged| match judged {
+            Judged::Own => "own",
+            Judged::For(_) => "for",
+            Judged::AccountUnknown => "account unknown",
+        })
+    }
+    fn table_judged_by_the_launcher(kind: TerminalKind) -> Option<Judged<'static>> {
+        match kind {
+            TerminalKind::Tmux => cfg!(target_os = "linux").then_some(Judged::Own),
+            TerminalKind::Iterm2
+            | TerminalKind::WezTerm
+            | TerminalKind::AppleTerminal
+            | TerminalKind::Ghostty
+            | TerminalKind::Warp => cfg!(target_os = "macos").then_some(Judged::AccountUnknown),
+            TerminalKind::Herdr => Some(Judged::AccountUnknown),
+            TerminalKind::WindowsConsole => None,
+        }
+    }
+    const fn table_sends_directory_as_text(kind: TerminalKind) -> bool {
+        !matches!(kind, TerminalKind::Tmux | TerminalKind::WindowsConsole)
+    }
+    for kind in TerminalKind::ALL {
+        let registration = (
+            label(super::judged_by_the_launcher(kind)),
+            super::sends_directory_as_text(kind),
+        );
+        let table = (
+            label(table_judged_by_the_launcher(kind)),
+            table_sends_directory_as_text(kind),
+        );
+        eprintln!("{kind:?}: registration {registration:?}, table {table:?}");
+        assert_eq!(registration, table, "{kind:?}");
+    }
+}
+
 // A macOS terminal application's host is given its session directory as text.
 #[cfg(target_os = "macos")]
 #[test]
