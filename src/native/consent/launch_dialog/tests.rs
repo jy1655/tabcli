@@ -275,7 +275,7 @@ fn unsupported_dialog_response_preserves_consent_without_pending_input() {
 // the Claim and the deadline that the step hands on. The launch entry would first read a live
 // terminal, so the test enters at the step, with the screen scripted and the production answer.
 // The Apple Terminal surface has no window identity: a key that passes the gate fails in the
-// adapter before any automation runs.
+// adapter before any automation runs, which shows that the gate let it through.
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
@@ -301,7 +301,8 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
     }
     let session =
         terminal::TerminalSession::new(terminal::TerminalKind::AppleTerminal, "unused".into());
-    for (case, refusal) in [
+    for (case, outcome) in [
+        ("current", "Terminal window identity missing"),
         (
             "successor",
             "workspace trust response claim changed or retired",
@@ -316,19 +317,21 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
             .write_private(token.as_bytes())
             .unwrap();
         let now = Instant::now();
-        let (deadline, mut clock) = if case == "successor" {
-            let _lock = store.lock().unwrap();
-            let claim = store.record(CoreRecord::TurnClaim);
-            claim.remove().unwrap();
-            claim.write_private(b"1-2-3").unwrap();
-            (now + Duration::from_secs(30), FakeClock::new(now))
-        } else {
+        let (deadline, mut clock) = match case {
+            "current" => (now + Duration::from_secs(30), FakeClock::new(now)),
+            "successor" => {
+                let _lock = store.lock().unwrap();
+                let claim = store.record(CoreRecord::TurnClaim);
+                claim.remove().unwrap();
+                claim.write_private(b"1-2-3").unwrap();
+                (now + Duration::from_secs(30), FakeClock::new(now))
+            }
             // The Claim stays current. The step's own clock runs ten seconds before the
             // deadline, which the gate's clock has already reached.
-            (
+            _ => (
                 now,
                 FakeClock::new(now.checked_sub(Duration::from_secs(10)).unwrap()),
-            )
+            ),
         };
         let error = LaunchDialog {
             directory: &c.directory,
@@ -350,9 +353,19 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
         )
         .unwrap_err();
         let detail = format!("{error:#}");
-        assert!(detail.contains(refusal), "{case}: {detail}");
-        assert!(detail.contains("no response sent"), "{case}: {detail}");
-        assert!(!detail.contains("possible response"), "{case}: {detail}");
+        assert!(detail.contains(outcome), "{case}: {detail}");
+        // Only the key that passed the gate may have been sent.
+        let passed = case == "current";
+        assert_eq!(
+            detail.contains("possible response"),
+            passed,
+            "{case}: {detail}"
+        );
+        assert_eq!(
+            detail.contains("no response sent"),
+            !passed,
+            "{case}: {detail}"
+        );
     }
 }
 
