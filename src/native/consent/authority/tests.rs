@@ -605,6 +605,23 @@ fn a_claude_target_with_no_entry_requires_exact_scope_for_another_providers_cons
             ),
         })
     );
+    // Claude's store is read before the scope: a store that cannot be read is unreadable
+    // evidence, also where a parent repository sets the scope.
+    write_private(&fixture.claude, b"{").unwrap();
+    let store_error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+    assert_eq!(
+        authority(&session.directory, FirstPartyCli::Claude, &fixture.env)
+            .unwrap()
+            .verdict,
+        Err(Refusal {
+            unreadable: true,
+            reason: format!(
+                "claude's trust of {} cannot be read: {store_error}",
+                workspace.display()
+            ),
+        })
+    );
+    fs::remove_file(&fixture.claude).unwrap();
     // A regular .git file establishes the scope here even with an enclosing repository.
     fs::write(workspace.join(".git"), "").unwrap();
     assert_eq!(

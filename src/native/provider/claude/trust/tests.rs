@@ -211,6 +211,59 @@ fn consent_target_requires_exact_scope_with_or_without_an_entry() {
     }
 }
 
+// Below a parent repository, evidence that cannot be read stays unreadable and is never consent
+// kept out: Claude's store is read first, and the folder's own `.git` entry before any
+// ancestor's.
+#[test]
+fn unreadable_evidence_below_a_parent_repository_stays_unreadable() {
+    let (directory, workspace) = nested_workspace();
+    let env = consent::Environment::at_home(directory.path());
+    let store = trust_store(&env).unwrap();
+    crate::native::session::primitives::write_private(&store, b"{").unwrap();
+    let store_error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+    assert_eq!(
+        consent_target(&workspace, &env).unwrap_err().to_string(),
+        store_error.to_string()
+    );
+    std::fs::remove_file(&store).unwrap();
+    assert_eq!(
+        consent_target(&workspace, &env).unwrap(),
+        consent::ConsentTarget::Excludes(PARENT_SCOPE.to_owned())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        const UNVERIFIED: &str =
+            "cannot verify Claude's Git workspace trust scope; use its own trust dialog";
+        let git = workspace.join(".git");
+        std::os::unix::fs::symlink(directory.path(), &git).unwrap();
+        assert_eq!(
+            consent_target(&workspace, &env).unwrap_err().to_string(),
+            UNVERIFIED
+        );
+        std::fs::remove_file(&git).unwrap();
+        let name = std::ffi::CString::new(git.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            consent_target(&workspace, &env).unwrap_err().to_string(),
+            UNVERIFIED
+        );
+        std::fs::remove_file(&git).unwrap();
+        // The folder's own `.git` cannot be inspected: the folder is not searchable (for a user
+        // other than root).
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let answer = consent_target(&workspace, &env);
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            answer
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn listed_workspace_with_a_git_symlink_refuses_scope() {
