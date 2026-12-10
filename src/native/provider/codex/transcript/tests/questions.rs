@@ -740,6 +740,125 @@ fn budget_charges_the_full_pretty_record_and_keeps_only_a_whole_prefix() {
 }
 
 #[test]
+fn codex_question_record_keeps_its_exact_bytes() {
+    let (_root, directory, pending, _, mut observer) = question_fixture();
+    emit(
+        &directory,
+        question_item(
+            "call_exact",
+            json!([
+                {"title":"Which format?","options":["Text","Table"]},
+                {"title":"Heading?","options":null}
+            ]),
+        ),
+    );
+    observer.poll(&directory, false);
+    let receipt = request(&directory, &pending);
+    let expected = format!(
+        r#"{{
+  "schema": 1,
+  "request_id": "{}",
+  "claim_token": "{}",
+  "items": [
+    {{
+      "id": "call_exact",
+      "questions": [
+        {{
+          "title": "Which format?",
+          "options": [
+            "Text",
+            "Table"
+          ]
+        }},
+        {{
+          "title": "Heading?",
+          "options": null
+        }}
+      ]
+    }}
+  ],
+  "incomplete": false
+}}"#,
+        receipt.request_id, pending.claim_token
+    );
+    assert_eq!(
+        String::from_utf8(std::fs::read(question_path(&directory, &pending)).unwrap()).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn an_oversized_repeat_of_a_retained_id_fills_the_codex_record() {
+    let (_root, directory, pending, _, mut observer) = question_fixture();
+    emit(&directory, simple_item("first"));
+    emit(
+        &directory,
+        question_item(
+            "first",
+            json!([{"title":"x".repeat(64 * 1024),"options":null}]),
+        ),
+    );
+    emit(&directory, simple_item("second"));
+    observer.poll(&directory, false);
+    let observed = result(&directory, &pending);
+    assert_eq!(
+        observed["question_emissions"],
+        json!([{"id":"first","questions":[{"title":"Which baseline?","options":null}]}])
+    );
+    assert_eq!(observed["question_observation"], "incomplete");
+}
+
+#[test]
+fn a_codex_record_that_fits_on_disk_but_not_re_encoded_is_unreadable() {
+    let (_root, directory, pending, _, mut observer) = question_fixture();
+    emit(&directory, simple_item("first"));
+    observer.poll(&directory, false);
+    let path = question_path(&directory, &pending);
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["items"][0]["questions"] = Value::Array(vec![json!({"title":"x","options":null}); 1500]);
+    let compact = serde_json::to_vec(&record).unwrap();
+    assert!(compact.len() <= 64 * 1024);
+    assert!(serde_json::to_vec_pretty(&record).unwrap().len() > 64 * 1024);
+    std::fs::write(&path, &compact).unwrap();
+    let observed = result(&directory, &pending);
+    assert!(observed.get("question_emissions").is_none());
+    assert_eq!(observed["question_observation"], "unreadable");
+    emit(&directory, simple_item("second"));
+    observer.poll(&directory, false);
+    assert_eq!(std::fs::read(&path).unwrap(), compact);
+    assert_pending(&directory, &pending);
+}
+
+#[test]
+fn a_fresh_codex_cursor_retains_the_item_an_earlier_write_left_out() {
+    let (_root, directory, pending, _, mut observer) = question_fixture();
+    let receipt = request(&directory, &pending);
+    let mut expected = json!({"schema":1,"claim_token":pending.claim_token,"request_id":receipt.request_id,
+        "items":[{"id":"near_limit","questions":[{"title":"","options":null}]}],"incomplete":false});
+    let overhead = serde_json::to_vec_pretty(&expected).unwrap().len();
+    let title = "x".repeat(64 * 1024 - overhead + 1);
+    expected["items"][0]["questions"][0]["title"] = json!(title);
+    emit(
+        &directory,
+        question_item("near_limit", expected["items"][0]["questions"].clone()),
+    );
+    observer.poll(&directory, false);
+    let path = question_path(&directory, &pending);
+    let first = result(&directory, &pending);
+    assert!(first.get("question_emissions").is_none());
+    assert_eq!(first["question_observation"], "incomplete");
+    Observer::default().poll(&directory, false);
+    assert_pending(&directory, &pending);
+    let observed = result(&directory, &pending);
+    assert_eq!(
+        observed["question_emissions"][0]["questions"][0]["title"],
+        title
+    );
+    assert_eq!(observed["question_observation"], "incomplete");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 64 * 1024);
+}
+
+#[test]
 fn flush_rechecks_claim_state_pending_and_binding_under_the_existing_lock() {
     for change in ["claim", "closed", "pending", "binding"] {
         let (_root, directory, pending, _, mut observer) = question_fixture();
