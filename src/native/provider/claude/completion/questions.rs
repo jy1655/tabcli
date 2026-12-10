@@ -1,7 +1,6 @@
 use super::records::{Binding, MAX_INDEX, QuestionRecord, position};
-use crate::native::provider::{
-    EmittedQuestion, QuestionEmission, QuestionEmissions, QuestionObservation,
-};
+use crate::native::provider::question_retention::{self, Retaining};
+use crate::native::provider::{EmittedQuestion, QuestionEmission, QuestionEmissions};
 use crate::native::session::{Reader, Store, requests};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -12,21 +11,7 @@ pub(in crate::native::provider) fn read(
     reader: &Reader,
     receipt: &requests::Receipt,
 ) -> Option<QuestionEmissions> {
-    match QuestionRecord::read(reader, receipt) {
-        Ok(None) => None,
-        Ok(Some(record)) => Some(QuestionEmissions {
-            items: record.items,
-            observation: if record.incomplete {
-                QuestionObservation::Incomplete
-            } else {
-                QuestionObservation::Complete
-            },
-        }),
-        Err(_) => Some(QuestionEmissions {
-            items: vec![],
-            observation: QuestionObservation::Unreadable,
-        }),
-    }
+    question_retention::emissions::<QuestionRecord>(reader, receipt)
 }
 
 fn emission(step: u64, item: &Value) -> Option<QuestionEmission> {
@@ -108,28 +93,11 @@ pub(super) fn publish(store: &Store, binding: &Binding, data: &Value) -> Result<
                 saved.incomplete = true;
                 continue;
             };
-            if let Some(previous) = saved.items.iter().find(|previous| previous.id == item.id) {
-                // A replay compares content only: a recorded deflection is not a conflict.
-                saved.incomplete |= previous.questions != item.questions;
-                continue;
-            }
-            if saved.full {
-                continue;
-            }
-            if saved
-                .items
-                .last()
-                .is_some_and(|previous| position(&previous.id) >= position(&item.id))
-            {
-                saved.incomplete = true;
-                continue;
-            }
-            saved.items.push(item);
-            if !saved.fits() {
-                saved.items.pop();
-                saved.incomplete = true;
-                saved.full = true;
-            }
+            // Positions are retained in strictly increasing order; the persisted `full` stops a
+            // later report from retaining an item after one that the bound left out.
+            question_retention::retain(&mut saved, item, |last, item| {
+                position(&last.id) < position(&item.id)
+            });
         }
     } else {
         saved.incomplete = true;
@@ -175,10 +143,9 @@ pub(super) fn deflect(store: &Store, binding: &Binding, data: &Value) -> Result<
     }) {
         Some(found) if !saved.items[found].deflected => {
             saved.items[found].deflected = true;
-            if !saved.fits() {
+            if !question_retention::fits(&saved) {
                 saved.items[found].deflected = false;
-                saved.incomplete = true;
-                saved.full = true;
+                saved.retained().fill();
             }
         }
         Some(_) => {}
