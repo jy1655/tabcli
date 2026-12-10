@@ -642,3 +642,74 @@ fn a_session_directory_that_cannot_be_sent_as_text_is_refused_before_any_surface
         )
     );
 }
+
+// A tmux pane host runs in a server this process starts, so the launcher judges its directory
+// for this process's account; Herdr's host runs as its core, whose account the launcher does
+// not know. A directory the test process creates is its own, so no directory fixture tells
+// the two judgments apart.
+#[test]
+fn the_launcher_judges_tmux_for_this_process_and_herdr_without_an_account() {
+    assert!(matches!(
+        super::judged_by_the_launcher(TerminalKind::Herdr),
+        Some(Judged::AccountUnknown)
+    ));
+    if cfg!(target_os = "linux") {
+        assert!(matches!(
+            super::judged_by_the_launcher(TerminalKind::Tmux),
+            Some(Judged::Own)
+        ));
+    }
+}
+
+// A tmux pane host is given the exact bytes of its session directory, so a private directory
+// whose path is not Unicode text passes the launcher's admission for tmux; Herdr's host is
+// given text, so the same directory is refused for Herdr.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tmux_pane_host_is_given_the_bytes_of_a_directory_that_is_not_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join(std::ffi::OsStr::from_bytes(b"state-\xff"));
+    fs::create_dir(&parent).unwrap();
+    let directory = parent.join("session-bytes");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    refuse_before_launch(&directory, TerminalKind::Tmux).unwrap();
+    let refusal = refuse_before_launch(&directory, TerminalKind::Herdr).unwrap_err();
+    assert_eq!(
+        format!("{refusal:#}"),
+        format!(
+            "the Herdr launch host would refuse the session directory {}: Herdr launch directory is not Unicode text, which is how the launch host is given it",
+            directory.display()
+        )
+    );
+}
+
+// A macOS terminal application's host is given its session directory as text.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_application_is_given_its_directory_as_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/state-\xff/session-text"));
+    let refusal = refuse_before_launch(directory, TerminalKind::Iterm2).unwrap_err();
+    assert_eq!(
+        format!("{refusal:#}"),
+        format!(
+            "the iTerm2 launch host would refuse the session directory {}: iTerm2 launch directory is not Unicode text, which is how the launch host is given it",
+            directory.display()
+        )
+    );
+}
+
+// The launcher judges no kind this OS does not run, so that kind's surface keeps its own
+// refusal: even a session directory that does not exist passes the launcher's check.
+#[test]
+fn the_launcher_judges_no_kind_this_os_does_not_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("session-missing");
+    for kind in TerminalKind::ALL {
+        if !kind.supported_on_this_platform() {
+            refuse_before_launch(&missing, kind).unwrap();
+        }
+    }
+}
