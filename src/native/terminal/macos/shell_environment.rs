@@ -780,6 +780,25 @@ mod tests {
         assert!(result.elapsed < Duration::from_secs(2));
         assert_gone(&dir.path().join("child"));
     }
+    // A group member that has exited but is not yet reaped is not a live process. Its parent
+    // here never reaps it, and the shell exits only once the member is a zombie, so the
+    // supervisor's first count always meets it (the oversize step of the test below met one
+    // by chance on CI, PR #528).
+    #[test]
+    fn an_unreaped_group_member_is_not_a_cleanup_failure() {
+        let (dir, base) = fixture(
+            b"( /bin/sleep 0 & echo $! > $HOME/zombie; exec /bin/sleep 100 ) &!\n\
+              echo $! > $HOME/child\n\
+              for i in {1..100}; do\n\
+                [[ -s $HOME/zombie && $(/bin/ps -o stat= -p $(<$HOME/zombie)) == Z* ]] && break\n\
+                /bin/sleep 0.01\n\
+              done\n\
+              [[ $(/bin/ps -o stat= -p $(<$HOME/zombie)) == Z* ]] || exit 7\n",
+        );
+        let result = capture(base, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(result.background_children_stopped >= 1, "{result:?}");
+        assert_gone(&dir.path().join("child"));
+    }
     #[test]
     fn exit_signal_empty_oversize_and_output_flood_are_classified() {
         let error = run(b"exit 3\n").unwrap_err();
