@@ -271,6 +271,91 @@ fn unsupported_dialog_response_preserves_consent_without_pending_input() {
     }
 }
 
+// On macOS the production surface answers through the local guarded dialog gate, which reads
+// the Claim and the deadline that the step hands on. The launch entry would first read a live
+// terminal, so the test enters at the step, with the screen scripted and the production answer.
+// The Apple Terminal surface has no window identity: a key that passes the gate fails in the
+// adapter before any automation runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
+    use crate::native::session::{CoreRecord, Store};
+    struct ProductionAnswer<'a> {
+        screen: String,
+        surface: TerminalDialogSurface<'a>,
+    }
+    impl DialogSurface for ProductionAnswer<'_> {
+        fn guarded_key(&self) -> GuardedKey {
+            self.surface.guarded_key()
+        }
+        fn screen(&mut self, _: &str, _: Instant) -> Result<String> {
+            Ok(self.screen.clone())
+        }
+        fn answer(
+            &mut self,
+            input: &terminal::GuardedDialogInput,
+            deadline: Instant,
+        ) -> Result<bool> {
+            self.surface.answer(input, deadline)
+        }
+    }
+    let session =
+        terminal::TerminalSession::new(terminal::TerminalKind::AppleTerminal, "unused".into());
+    for (case, refusal) in [
+        (
+            "successor",
+            "workspace trust response claim changed or retired",
+        ),
+        ("deadline", "workspace trust response deadline expired"),
+    ] {
+        let c = consented(FirstPartyCli::Claude, false);
+        let store = Store::open_unchecked(&c.directory);
+        let token = "6-5-4";
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(token.as_bytes())
+            .unwrap();
+        let now = Instant::now();
+        let (deadline, mut clock) = if case == "successor" {
+            let _lock = store.lock().unwrap();
+            let claim = store.record(CoreRecord::TurnClaim);
+            claim.remove().unwrap();
+            claim.write_private(b"1-2-3").unwrap();
+            (now + Duration::from_secs(30), FakeClock::new(now))
+        } else {
+            // The Claim stays current. The step's own clock runs ten seconds before the
+            // deadline, which the gate's clock has already reached.
+            (
+                now,
+                FakeClock::new(now.checked_sub(Duration::from_secs(10)).unwrap()),
+            )
+        };
+        let error = LaunchDialog {
+            directory: &c.directory,
+            target: FirstPartyCli::Claude,
+            expected_claim: token,
+            deadline,
+        }
+        .complete(
+            provider::launch_dialog(FirstPartyCli::Claude),
+            &c.stores.env,
+            &mut clock,
+            &mut ProductionAnswer {
+                screen: claude_dialog(&c.workspace, ""),
+                surface: TerminalDialogSurface {
+                    directory: &c.directory,
+                    session: &session,
+                },
+            },
+        )
+        .unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains(refusal), "{case}: {detail}");
+        assert!(detail.contains("no response sent"), "{case}: {detail}");
+        assert!(!detail.contains("possible response"), "{case}: {detail}");
+    }
+}
+
 // The refusal names the surface, sends no key and records no pending response.
 #[test]
 fn the_unguarded_refusal_names_the_surface_and_records_nothing() {

@@ -882,20 +882,58 @@ fn round_three_codex_injected_writer_uses_original_claim_after_readiness() {
     );
 }
 
+// A successor installed after the injected paste's last Claim check, right before the body's
+// text helper, meets the Claim that Delivery holds at the helper: none of the body is written.
+#[cfg(windows)]
+#[test]
+fn codex_injected_body_text_carries_the_delivery_claim_past_the_last_check() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::codex::launch::tests::codex_injected_body_text_carries_the_delivery_claim_past_the_last_check",
+        FirstPartyCli::Codex,
+        crate::native::console_control::ConsoleClaimRace::AfterPasteClaimCheck {
+            call: 1,
+            frame: framed_composer,
+        },
+        send_injected_with_framed_prompt,
+    );
+}
+
+// The same for the guarded Return after body and tail were written: the Return is withheld.
+#[cfg(windows)]
+#[test]
+fn codex_injected_return_carries_the_delivery_claim_past_the_last_check() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::codex::launch::tests::codex_injected_return_carries_the_delivery_claim_past_the_last_check",
+        FirstPartyCli::Codex,
+        crate::native::console_control::ConsoleClaimRace::AfterPasteClaimCheck {
+            call: 3,
+            frame: framed_composer,
+        },
+        send_injected_with_framed_prompt,
+    );
+}
+
+#[cfg(windows)]
+fn framed_prompt(token: &str) -> String {
+    format!("body\n<!-- agent-bridge-codex-turn:{token} -->")
+}
+
+// The Codex composer showing the whole framed prompt.
+#[cfg(windows)]
+fn framed_composer(token: &str) -> String {
+    format!(
+        "› {}\n\n  100% context left\n",
+        framed_prompt(token).replace('\n', "\n  ")
+    )
+}
+
 #[cfg(windows)]
 fn send_injected_with_framed_prompt(
     turn: &TurnContext<'_>,
     path: &Path,
 ) -> terminal::TerminalSendResult {
     super::super::test_support::LaunchDecisionFixture::LIFECYCLE_INJECTED.write(turn.directory);
-    std::fs::write(
-        path,
-        format!(
-            "body\n<!-- agent-bridge-codex-turn:{} -->",
-            turn.claim_token
-        ),
-    )
-    .unwrap();
+    std::fs::write(path, framed_prompt(turn.claim_token)).unwrap();
     send_initial_prompt(turn, path)
 }
 

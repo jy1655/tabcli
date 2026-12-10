@@ -97,10 +97,7 @@ impl Harness {
     }
 
     fn screen(&self) -> String {
-        format!(
-            "Accessing workspace:\n{}\nQuick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.\nClaude Code'll be able to read, edit, and execute files here.\nSecurity guide\n❯ No, exit\nYes, I trust this folder\nEnter to confirm · Esc to cancel\n",
-            native_key(&self.workspace).unwrap()
-        )
+        claude_dialog_screen(&self.workspace)
     }
 
     fn trust_claude(&self) {
@@ -125,6 +122,13 @@ impl Harness {
         })
         .unwrap();
     }
+}
+
+fn claude_dialog_screen(workspace: &std::path::Path) -> String {
+    format!(
+        "Accessing workspace:\n{}\nQuick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.\nClaude Code'll be able to read, edit, and execute files here.\nSecurity guide\n❯ No, exit\nYes, I trust this folder\nEnter to confirm · Esc to cancel\n",
+        native_key(workspace).unwrap()
+    )
 }
 
 // Claude's one-second settle on Windows: a budget below it sends nothing. The one dispatch comes
@@ -617,6 +621,98 @@ fn launch_dialog_claim_and_original_expiry_reach_real_helper() {
         claim.retain();
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// From the launcher's entry on a managed console: the dialog step has no Claim check of its
+// own, so a successor installed before it meets the launcher's Claim at the console helper,
+// which writes no key. Every helper call, the dialog key's included, gets the launch's deadline.
+#[cfg(windows)]
+#[test]
+fn launch_entry_hands_its_claim_and_deadline_to_the_console_helper() {
+    use super::store::Environment;
+    use super::tests::fixture;
+    use crate::native::session::{CoreRecord, schema::SessionManifest};
+    let Some(root) = crate::native::console_control::isolated_root(
+        "native::consent::launch_tests::launch_entry_hands_its_claim_and_deadline_to_the_console_helper",
+        "AB_LAUNCH_ENTRY_CONSOLE_HELPER",
+    ) else {
+        return;
+    };
+    RecordStore::at(&root).set_directory_private().unwrap();
+    // The isolated child's `HOME` is `root`, where the provider stores live.
+    let stores = fixture(&root);
+    let workspace = root.canonicalize().unwrap().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    trust_pi(&stores, &workspace);
+    let id = "session-launch-entry";
+    let directory = root.join(id);
+    fs::create_dir_all(directory.join("events")).unwrap();
+    let manifest = SessionManifest {
+        schema: 1,
+        id: id.into(),
+        provider: FirstPartyCli::Claude.as_str().into(),
+        provider_path: "claude".into(),
+        provider_version: "test".into(),
+        workspace: workspace.clone(),
+        title: "launch entry".into(),
+        model: None,
+        effort: None,
+        yolo: false,
+        created_unix_ms: 1,
+    };
+    write_json_atomic(&directory.join("manifest.json"), &manifest).unwrap();
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    let store = Store::open_unchecked(&directory);
+    let token = "6-5-4";
+    store
+        .record(CoreRecord::TurnClaim)
+        .write_private(token.as_bytes())
+        .unwrap();
+    let assessment = assess_with(&root, &workspace, &Environment::current()).unwrap();
+    assert_eq!(assessment.state, "verified");
+    record(&directory, &assessment).unwrap();
+    launch_dialog_before_spawn(&directory, FirstPartyCli::Claude, &manifest).unwrap();
+    store
+        .write_owner(&crate::native::terminal::ownership::NativeSessionOwner {
+            pid: std::process::id(),
+            windows_process_identity: crate::native::tests::test_windows_process_identity(
+                std::process::id(),
+            ),
+            managed_session_id: Some(id.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let surface: terminal::TerminalSession = serde_json::from_value(serde_json::json!({
+        "terminal": "windows-console", "session_id": "1", "managed_session_id": id
+    }))
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    crate::native::console_control::with_installed_in_process_helper(
+        crate::native::delivery::InputClaim {
+            directory: &directory,
+            token,
+        },
+        &surface,
+        FirstPartyCli::Claude,
+        deadline,
+        (1, "already-replaced"),
+        &claude_dialog_screen(&workspace),
+        || {
+            {
+                let _lock = store.lock().unwrap();
+                let claim = store.record(CoreRecord::TurnClaim);
+                claim.remove().unwrap();
+                claim.write_private(b"1-2-3").unwrap();
+            }
+            let error =
+                complete_launch(&directory, FirstPartyCli::Claude, &surface, token, deadline)
+                    .unwrap_err();
+            let detail = format!("{error:#}");
+            assert!(detail.contains("stale"), "{detail}");
+            assert!(detail.contains("no response sent"), "{detail}");
+            assert!(!detail.contains("possible response"), "{detail}");
+        },
+    );
 }
 
 #[test]

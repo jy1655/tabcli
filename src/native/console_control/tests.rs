@@ -27,10 +27,47 @@ pub(in crate::native) fn with_in_process_helper(
     session: &terminal::TerminalSession,
     provider: agent_bridge::FirstPartyCli,
     deadline: Instant,
-    (phase, change): (usize, &'static str),
+    race: (usize, &'static str),
     screen: &str,
     run: impl FnOnce(&mut client::Client<InProcessHelper>),
 ) {
+    let (_, helper) = with_helper(
+        in_process_helper(claim, session, provider, deadline, race, screen),
+        run,
+    );
+    assert_eq!(helper.calls, race.0);
+    assert_eq!(helper.refused, race.0 != 0);
+}
+
+// The same helper behind the installed client, which production code opens for itself.
+#[cfg(windows)]
+pub(in crate::native) fn with_installed_in_process_helper(
+    claim: crate::native::delivery::InputClaim<'_>,
+    session: &terminal::TerminalSession,
+    provider: agent_bridge::FirstPartyCli,
+    deadline: Instant,
+    race: (usize, &'static str),
+    screen: &str,
+    run: impl FnOnce(),
+) {
+    let (_, helper) = with_installed_helper(
+        in_process_helper(claim, session, provider, deadline, race, screen),
+        None,
+        run,
+    );
+    assert_eq!(helper.calls, race.0);
+    assert_eq!(helper.refused, race.0 != 0);
+}
+
+#[cfg(windows)]
+fn in_process_helper(
+    claim: crate::native::delivery::InputClaim<'_>,
+    session: &terminal::TerminalSession,
+    provider: agent_bridge::FirstPartyCli,
+    deadline: Instant,
+    (phase, change): (usize, &'static str),
+    screen: &str,
+) -> InProcessHelper {
     use crate::native::session::{CoreRecord, Store};
     let directory = claim.directory;
     let store = Store::open_unchecked(directory);
@@ -53,22 +90,17 @@ pub(in crate::native) fn with_in_process_helper(
             .unwrap();
     }
     store.write_terminal(session).unwrap();
-    let (_, helper) = with_helper(
-        InProcessHelper {
-            directory: directory.into(),
-            expected_token: claim.token.into(),
-            expected_deadline: Some(deadline),
-            phase,
-            change,
-            screen: screen.into(),
-            calls: 0,
-            refused: false,
-            written: Vec::new(),
-        },
-        run,
-    );
-    assert_eq!(helper.calls, phase);
-    assert_eq!(helper.refused, phase != 0);
+    InProcessHelper {
+        directory: directory.into(),
+        expected_token: claim.token.into(),
+        expected_deadline: Some(deadline),
+        phase,
+        change,
+        screen: screen.into(),
+        calls: 0,
+        refused: false,
+        written: Vec::new(),
+    }
 }
 
 #[cfg(windows)]
@@ -79,6 +111,60 @@ fn with_helper<T>(
     let mut client = client::Client::new(helper);
     let result = run(&mut client);
     (result, client.into_helper())
+}
+
+// The helper that the installed client reaches in a test. Once the console has taken input,
+// its screen shows `after_input` when one is given, as a provider draws what was pasted.
+#[cfg(windows)]
+struct RecordingHelper {
+    helper: std::rc::Rc<std::cell::RefCell<InProcessHelper>>,
+    after_input: Option<String>,
+}
+
+#[cfg(windows)]
+impl HelperProcess for RecordingHelper {
+    fn output(
+        &mut self,
+        command: &mut std::process::Command,
+        deadline: Instant,
+        label: &str,
+    ) -> std::result::Result<std::process::Output, crate::native::process_env::CommandOutputFailure>
+    {
+        let output = self.helper.borrow_mut().output(command, deadline, label);
+        let mut helper = self.helper.borrow_mut();
+        if let Some(screen) = &self.after_input
+            && !helper.written.is_empty()
+        {
+            helper.screen.clone_from(screen);
+        }
+        output
+    }
+}
+
+#[cfg(windows)]
+fn with_installed_helper<T>(
+    helper: InProcessHelper,
+    after_input: Option<String>,
+    run: impl FnOnce() -> T,
+) -> (T, InProcessHelper) {
+    let helper = std::rc::Rc::new(std::cell::RefCell::new(helper));
+    client::TEST_PROCESS_HELPER.with(|slot| {
+        assert!(
+            slot.replace(Some(Box::new(RecordingHelper {
+                helper: helper.clone(),
+                after_input,
+            })))
+            .is_none()
+        );
+    });
+    let result = run();
+    client::TEST_PROCESS_HELPER.with(|slot| {
+        slot.replace(None);
+    });
+    let helper = std::rc::Rc::into_inner(helper)
+        .expect("the installed client keeps no helper")
+        .into_inner();
+    (result, helper)
 }
 
 #[cfg(windows)]
@@ -1621,10 +1707,20 @@ fn round_one_windows_claimed_wire_withholds_input_after_close() {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
 pub(in crate::native) enum ConsoleClaimRace {
     BeforeWriter,
     AtHelper,
-    AfterCodexReadiness { injected: bool },
+    AfterCodexReadiness {
+        injected: bool,
+    },
+    /// The successor is installed after the injected paste's last Claim check, right before
+    /// its helper call `call` (1 the body, 2 the tail, 3 the Return). Once input was written,
+    /// the console shows `frame` of the Delivery's token.
+    AfterPasteClaimCheck {
+        call: usize,
+        frame: fn(&str) -> String,
+    },
 }
 
 #[cfg(windows)]
@@ -1636,22 +1732,6 @@ pub(in crate::native) fn verify_provider_console_send(
 ) {
     use crate::native::delivery::{TurnContext, TurnKind};
     use crate::native::session::{CoreRecord, SessionState, Store, update_status};
-    use std::{cell::RefCell, rc::Rc};
-
-    struct RecordingHelper(Rc<RefCell<InProcessHelper>>);
-    impl HelperProcess for RecordingHelper {
-        fn output(
-            &mut self,
-            command: &mut std::process::Command,
-            deadline: Instant,
-            label: &str,
-        ) -> std::result::Result<
-            std::process::Output,
-            crate::native::process_env::CommandOutputFailure,
-        > {
-            self.0.borrow_mut().output(command, deadline, label)
-        }
-    }
 
     let Some(root) = isolated_root(test, "AB_PROVIDER_CONSOLE_HANDOFF") else {
         return;
@@ -1667,11 +1747,14 @@ pub(in crate::native) fn verify_provider_console_send(
     let prompt = directory.join("pending-prompt-source.txt");
     fs::write(&prompt, "original prepared frame").unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let helper = Rc::new(RefCell::new(InProcessHelper {
+    let helper = InProcessHelper {
         directory: directory.clone(),
         expected_token: token.into(),
         expected_deadline: Some(deadline),
-        phase: 1,
+        phase: match race {
+            ConsoleClaimRace::AfterPasteClaimCheck { call, .. } => call,
+            _ => 1,
+        },
         change: match race {
             ConsoleClaimRace::AtHelper => "replaced",
             _ => "already-replaced",
@@ -1680,7 +1763,7 @@ pub(in crate::native) fn verify_provider_console_send(
         calls: 0,
         refused: false,
         written: Vec::new(),
-    }));
+    };
     let replace_claim = {
         let store = Store::open_unchecked(&directory);
         move || {
@@ -1695,46 +1778,57 @@ pub(in crate::native) fn verify_provider_console_send(
         ConsoleClaimRace::AfterCodexReadiness { .. } => BEFORE_INITIAL_CONSOLE_SEND.with(|slot| {
             assert!(slot.replace(Some(Box::new(replace_claim))).is_none());
         }),
+        ConsoleClaimRace::AfterPasteClaimCheck { call, .. } => {
+            AFTER_PASTE_CLAIM_CHECK.with(|slot| {
+                assert!(
+                    slot.replace(Some((call, Box::new(replace_claim))))
+                        .is_none()
+                );
+            });
+        }
         ConsoleClaimRace::AtHelper => {}
     }
-    client::TEST_PROCESS_HELPER.with(|slot| {
-        assert!(
-            slot.replace(Some(Box::new(RecordingHelper(helper.clone()))))
-                .is_none()
-        );
-    });
-    let result = send(
-        &TurnContext {
-            kind: TurnKind::Initial,
-            directory: &directory,
-            session_id: "session-handoff",
-            claim_token: token,
-            surface: &surface,
-            provider_path: Path::new("provider"),
-            bridge_executable: Path::new("tabcli"),
-            prompt: "original prepared frame",
-            deadline,
-        },
-        &prompt,
-    );
-    client::TEST_PROCESS_HELPER.with(|slot| {
-        slot.replace(None);
+    let after_input = match race {
+        ConsoleClaimRace::AfterPasteClaimCheck { frame, .. } => Some(frame(token)),
+        _ => None,
+    };
+    let (result, helper) = with_installed_helper(helper, after_input, || {
+        send(
+            &TurnContext {
+                kind: TurnKind::Initial,
+                directory: &directory,
+                session_id: "session-handoff",
+                claim_token: token,
+                surface: &surface,
+                provider_path: Path::new("provider"),
+                bridge_executable: Path::new("tabcli"),
+                prompt: "original prepared frame",
+                deadline,
+            },
+            &prompt,
+        )
     });
     let error = result.unwrap_err();
-    assert!(!error.delivery_may_have_occurred());
-    let injected_race = matches!(
-        race,
-        ConsoleClaimRace::AfterCodexReadiness { injected: true }
-    );
-    let expected = if injected_race {
-        "Codex claim changed"
-    } else {
-        STALE_BEFORE_INPUT
+    // (diagnosis, helper calls, whether the provider may have taken input)
+    let (expected, calls, may_have_occurred) = match race {
+        ConsoleClaimRace::AfterCodexReadiness { injected: true } => {
+            ("Codex claim changed", 0, false)
+        }
+        ConsoleClaimRace::AfterPasteClaimCheck { call, .. } => {
+            assert!(
+                AFTER_PASTE_CLAIM_CHECK.with(|slot| slot.borrow_mut().take().is_none()),
+                "the paste never reached helper call {call}"
+            );
+            assert!(helper.refused, "helper call {call} was not refused");
+            ("stale", call, call != 1)
+        }
+        _ => (STALE_BEFORE_INPUT, 1, false),
     };
+    assert_eq!(error.delivery_may_have_occurred(), may_have_occurred);
     assert!(error.error().to_string().contains(expected), "{error:?}");
-    let helper = helper.borrow();
-    assert_eq!(helper.calls, usize::from(!injected_race));
-    assert!(helper.written.is_empty());
+    assert_eq!(helper.calls, calls);
+    // Only the calls before the refused one wrote.
+    assert_eq!(helper.written.is_empty(), calls <= 1);
 }
 
 #[cfg(windows)]
@@ -1786,4 +1880,33 @@ pub(in crate::native) fn run_before_initial_console_send() {
             before_send();
         }
     });
+}
+
+// The step to run at one of the injected paste's helper calls, counted from 1.
+#[cfg(windows)]
+type PasteCheckpoint = (usize, Box<dyn FnOnce()>);
+
+#[cfg(windows)]
+thread_local! {
+    static AFTER_PASTE_CLAIM_CHECK: std::cell::RefCell<Option<PasteCheckpoint>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Called by the injected paste between its last Claim check and each helper call.
+#[cfg(windows)]
+pub(in crate::native) fn run_after_paste_claim_check() {
+    let due = AFTER_PASTE_CLAIM_CHECK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_mut() {
+            Some((call, _)) if *call > 1 => {
+                *call -= 1;
+                None
+            }
+            Some(_) => slot.take().map(|(_, step)| step),
+            None => None,
+        }
+    });
+    if let Some(step) = due {
+        step();
+    }
 }
