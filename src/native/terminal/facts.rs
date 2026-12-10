@@ -1,7 +1,7 @@
 //! Adapter declarations are portable: a persisted handle can name another platform.
 //! Each terminal kind is registered once, in its own `facts.rs`, and every shared
-//! lookup (surface facts, host command, launch host, close evidence, declared refusals
-//! and binding facts) reads that registration.
+//! lookup (surface facts, host command, launch host, close evidence, declared refusals,
+//! directory admission and binding facts) reads that registration.
 use super::TerminalKind;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use super::TerminalSession;
@@ -61,6 +61,44 @@ impl LaunchHost {
     }
 }
 
+/// How a kind's bound host admits its Session directory (`bound_host`): the account the host
+/// runs as, and whether the host is given the directory as text. A kind whose surface runs no
+/// bound host declares none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+pub(in crate::native::terminal) struct DirectoryAdmission {
+    pub(in crate::native::terminal) host_runs_as: HostRunsAs,
+    /// Text (an argv string, a command line, a frame) rather than the path's exact bytes.
+    pub(in crate::native::terminal) given_as_text: bool,
+}
+
+impl DirectoryAdmission {
+    /// A macOS terminal application's host: it runs as the application's account and is given
+    /// the directory as text.
+    pub(in crate::native::terminal) const APPLICATION: Self = Self {
+        host_runs_as: HostRunsAs::UnattestedApplication,
+        given_as_text: true,
+    };
+}
+
+/// Whose account a bound host runs as.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+pub(in crate::native::terminal) enum HostRunsAs {
+    /// This process's: the host runs in a server this process starts.
+    ThisProcess,
+    /// A terminal application's, which TAB does not attest.
+    UnattestedApplication,
+    /// The core's, which only the connection that creates the terminal names.
+    Core,
+}
+
 /// One kind's registration. A refusal of `None` means the kind supports the operation.
 /// Dispatch code that reads a declared refusal returns its exact message before calling an adapter.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -69,6 +107,7 @@ pub(in crate::native) struct Registration {
     pub(in crate::native) host_command: &'static str,
     /// A recognized launch-host command and record kind, with its local handoff.
     pub(in crate::native) launch_host: Option<LaunchHost>,
+    pub(in crate::native::terminal) directory_admission: Option<DirectoryAdmission>,
     pub(in crate::native) close_evidence: CloseEvidenceChoice,
     pub(in crate::native) screen_read_refusal: Option<&'static str>,
     pub(in crate::native) guarded_input_refusal: Option<&'static str>,

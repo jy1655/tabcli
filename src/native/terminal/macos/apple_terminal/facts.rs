@@ -1,5 +1,6 @@
 use crate::native::terminal::facts::{
-    CloseEvidenceChoice, OwnerSurvival, PasteEnvelope, Registration, SurfaceFacts,
+    CloseEvidenceChoice, DirectoryAdmission, OwnerSurvival, PasteEnvelope, Registration,
+    SurfaceFacts,
 };
 
 #[cfg(target_os = "macos")]
@@ -14,6 +15,8 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
     },
     host_command: "native-terminal-host",
     launch_host: None,
+    // The bootstrap's shell command line carries the directory as text.
+    directory_admission: Some(DirectoryAdmission::APPLICATION),
     close_evidence: CloseEvidenceChoice::AppleTerminal,
     screen_read_refusal: None,
     guarded_input_refusal: None,

@@ -1,6 +1,7 @@
 //! Bound hosts share private-directory admission, binding observation and refusal reporting.
 //! The direct handoffs also recheck the pending Claim and exact binding under the lifecycle
 //! lock before flushing input. The wrapper owns final spawn admission in every mode.
+use super::facts::HostRunsAs;
 #[cfg(any(target_os = "linux", windows, test))]
 use super::record::HerdrHostBirth;
 use super::{TerminalKind, TerminalSession};
@@ -199,32 +200,32 @@ enum Judged<'a> {
     AccountUnknown,
 }
 
-/// How the launcher judges the session directory of a kind's launch host before it opens a
-/// surface, on this platform. A host this platform does not run judges nothing here, so an
-/// unsupported surface keeps its own refusal. tmux runs its host in a server this process
-/// starts, so as this process's account; TAB does not attest the account of a macOS terminal
-/// application, so only what needs no account is judged; Herdr's host runs as its core, so
-/// only what needs no account is judged before the core is reached, and the rest by the
-/// adapter on the connection that creates the terminal (`refuse_before_core_launch`); the
-/// Windows console host is no bound host.
+/// How the launcher judges a kind's Session directory before it opens a surface: for the
+/// account the kind's registration declares its bound host runs as, where that account is
+/// known before any Surface exists. Only this process's account is: an application's is not
+/// attested, and a core's is named on the connection that creates the terminal, where the
+/// adapter judges the rest (`refuse_before_core_launch`); for those two only what needs no
+/// account is judged here. A kind that declares no admission, or that this OS does not run
+/// (`OsTerminals::CURRENT`), judges nothing here, so an unsupported surface keeps its own
+/// refusal.
 fn judged_by_the_launcher(kind: TerminalKind) -> Option<Judged<'static>> {
-    match kind {
-        TerminalKind::Tmux => cfg!(target_os = "linux").then_some(Judged::Own),
-        TerminalKind::Iterm2
-        | TerminalKind::WezTerm
-        | TerminalKind::AppleTerminal
-        | TerminalKind::Ghostty
-        | TerminalKind::Warp => cfg!(target_os = "macos").then_some(Judged::AccountUnknown),
-        TerminalKind::Herdr => Some(Judged::AccountUnknown),
-        TerminalKind::WindowsConsole => None,
+    if !kind.supported_on_this_platform() {
+        return None;
     }
+    let judged = match kind.registration().directory_admission?.host_runs_as {
+        HostRunsAs::ThisProcess => Judged::Own,
+        HostRunsAs::UnattestedApplication | HostRunsAs::Core => Judged::AccountUnknown,
+    };
+    Some(judged)
 }
 
-/// Whether the kind's launch host is given its session directory as text (Herdr's JSON argv,
-/// the command lines and frames of the macOS applications). A tmux pane host is given the
-/// path's exact bytes.
+/// Whether the kind's bound host is given its Session directory as text rather than as the
+/// path's exact bytes, as its registration declares.
 const fn sends_directory_as_text(kind: TerminalKind) -> bool {
-    !matches!(kind, TerminalKind::Tmux | TerminalKind::WindowsConsole)
+    match kind.registration().directory_admission {
+        Some(admission) => admission.given_as_text,
+        None => false,
+    }
 }
 
 /// The launcher's admission: the host's own, on the text the host is given. A session
@@ -246,10 +247,11 @@ fn admit_as_sent<'a>(
 }
 
 /// The launcher's check before it creates a surface whose launch host runs `admit`: the
-/// same admission, as far as the launcher can establish the host's account
-/// (`judged_by_the_launcher`), on the text the host is given. A refusal here is one the host
-/// would make, so no Surface is created: the launcher settles it as a failure to open one. A
-/// read that fails other than by the directory's absence refuses nothing (`inconclusive`).
+/// same admission, for the account the kind's registration declares as far as the launcher
+/// can know it (`judged_by_the_launcher`), on the path as the registration declares the host
+/// is given it (`sends_directory_as_text`). A refusal here is one the host would make, so no
+/// Surface is created: the launcher settles it as a failure to open one. A read that fails
+/// other than by the directory's absence refuses nothing (`inconclusive`).
 pub(in crate::native::terminal) fn refuse_before_launch(
     directory: &Path,
     kind: TerminalKind,

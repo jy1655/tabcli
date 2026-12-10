@@ -1,5 +1,6 @@
 use crate::native::terminal::facts::{
-    CloseEvidenceChoice, LaunchHost, OwnerSurvival, PasteEnvelope, Registration, SurfaceFacts,
+    CloseEvidenceChoice, DirectoryAdmission, LaunchHost, OwnerSurvival, PasteEnvelope,
+    Registration, SurfaceFacts,
 };
 
 #[cfg(target_os = "macos")]
@@ -20,6 +21,8 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
         #[cfg(any(target_os = "linux", windows))]
         None,
     )),
+    // The host command line carries the directory as text.
+    directory_admission: Some(DirectoryAdmission::APPLICATION),
     close_evidence: CloseEvidenceChoice::PresenceOnly,
     screen_read_refusal: None,
     guarded_input_refusal: None,

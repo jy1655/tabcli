@@ -14,6 +14,8 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
     },
     host_command: "native-console-host",
     launch_host: None,
+    // The console host is no bound host: it checks only that the path is a directory.
+    directory_admission: None,
     close_evidence: CloseEvidenceChoice::PresenceOnly,
     screen_read_refusal: None,
     guarded_input_refusal: None,
