@@ -88,8 +88,8 @@ An ignored live test is never evidence that a runtime path passed. Follow
 
 ## Pull requests
 
-Describe the problem, the resulting behavior, and the scope of the change. Link the issue when
-there is one. Include a concrete before/after example when it helps explain the fix.
+Fill in every section of the [pull request template](.github/pull_request_template.md) and link
+the issue when there is one.
 
 - Add or update tests with behavior changes.
 - For lifecycle or concurrency changes, reproduce the race or partial transition in a
