@@ -611,11 +611,13 @@ fn a_session_directory_that_cannot_be_sent_as_text_is_refused_before_any_surface
 }
 
 // A tmux pane host runs in a server this process starts, so the launcher judges its directory
-// for this process's account; Herdr's host runs as its core, whose account the launcher does
-// not know. A directory the test process creates is its own, so no directory fixture tells
-// the two judgments apart.
+// for this process's account. A macOS terminal application's host runs as the application's
+// account, which TAB does not attest, and Herdr's host as its core's, so the launcher knows
+// neither account. iTerm2 stands for the five applications, which share one declaration. A
+// directory the test process creates is its own, so no directory fixture tells the judgments
+// apart.
 #[test]
-fn the_launcher_judges_tmux_for_this_process_and_herdr_without_an_account() {
+fn the_launcher_judges_tmux_for_this_process_and_applications_and_herdr_without_an_account() {
     assert!(matches!(
         judged_by_the_launcher(TerminalKind::Herdr),
         Some(Judged::AccountUnknown)
@@ -624,6 +626,12 @@ fn the_launcher_judges_tmux_for_this_process_and_herdr_without_an_account() {
         assert!(matches!(
             judged_by_the_launcher(TerminalKind::Tmux),
             Some(Judged::Own)
+        ));
+    }
+    if cfg!(target_os = "macos") {
+        assert!(matches!(
+            judged_by_the_launcher(TerminalKind::Iterm2),
+            Some(Judged::AccountUnknown)
         ));
     }
 }
