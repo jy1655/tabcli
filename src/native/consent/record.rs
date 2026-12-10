@@ -1419,7 +1419,7 @@ mod tests {
 #[cfg(test)]
 mod preparation_tests {
     use super::*;
-    use crate::native::clock::{ExpiresAtRead, FakeClock};
+    use crate::native::clock::{Clock, ExpiresAtRead, FakeClock};
     use crate::native::preparation_budget::{during_with_clock, sweep_expiry};
     use std::sync::mpsc;
     use std::thread;
@@ -1524,13 +1524,42 @@ mod preparation_tests {
         );
     }
 
-    #[test]
-    fn request_deadline_contended_workspace_consent_preserves_the_record() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let canonical = workspace.path().canonicalize().unwrap();
-        assess_with(root.path(), &canonical, &Environment::at_home(root.path())).unwrap();
-        let path = record_path(root.path(), &canonical);
+    // A fake clock that keeps each sleep of the lock wait in order and runs a hook after the
+    // first one, so that a test can release a contended lock at an exact poll.
+    struct Polls {
+        clock: FakeClock,
+        sleeps: std::rc::Rc<std::cell::RefCell<Vec<Duration>>>,
+        after_first_sleep: Option<Box<dyn FnOnce()>>,
+    }
+
+    impl Polls {
+        fn new(start: Instant) -> Self {
+            Self {
+                clock: FakeClock::new(start),
+                sleeps: std::rc::Rc::default(),
+                after_first_sleep: None,
+            }
+        }
+    }
+
+    impl Clock for Polls {
+        fn now(&mut self) -> Instant {
+            self.clock.now()
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.sleeps.borrow_mut().push(duration);
+            self.clock.sleep(duration);
+            if let Some(hook) = self.after_first_sleep.take() {
+                hook();
+            }
+        }
+    }
+
+    // A Record whose lock another handle holds, and that handle.
+    fn contended_record(root: &Path, canonical: &Path) -> (PathBuf, Vec<u8>, fs::File) {
+        assess_with(root, canonical, &Environment::at_home(root)).unwrap();
+        let path = record_path(root, canonical);
         let bytes = fs::read(&path).unwrap();
         let holder = OpenOptions::new()
             .read(true)
@@ -1538,25 +1567,37 @@ mod preparation_tests {
             .open(path.with_extension("lock"))
             .unwrap();
         holder.lock().unwrap();
+        (path, bytes, holder)
+    }
+
+    #[test]
+    fn request_deadline_contended_workspace_consent_preserves_the_record() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = workspace.path().canonicalize().unwrap();
+        let (path, bytes, holder) = contended_record(root.path(), &canonical);
 
         let worker_root = root.path().to_owned();
         let (done, outcome) = mpsc::channel();
         let worker = thread::spawn(move || {
             let start = Instant::now();
             let duration = Duration::from_millis(7);
-            let clock = FakeClock::new(start);
-            let now = clock.shared();
+            let clock = Polls::new(start);
+            let now = clock.clock.shared();
+            let sleeps = std::rc::Rc::clone(&clock.sleeps);
             let result = during_with_clock(start + duration, clock, || {
                 with_record(&worker_root, &canonical, |_, _| {
                     bail!("entered Record callback")
                 })
             });
-            done.send((result, now.get() - start)).unwrap();
+            let sleeps = sleeps.borrow().clone();
+            done.send((result, now.get() - start, sleeps)).unwrap();
         });
         let refused = outcome.recv_timeout(Duration::from_secs(3));
         drop(holder);
         worker.join().unwrap();
-        let (result, elapsed): (Result<()>, _) = refused.expect("consent waited past its deadline");
+        let (result, elapsed, sleeps): (Result<()>, _, _) =
+            refused.expect("consent waited past its deadline");
         let error = result.unwrap_err();
         assert!(
             error.is::<crate::native::failure_kind::TimedOut>(),
@@ -1566,7 +1607,50 @@ mod preparation_tests {
             error.to_string(),
             "the request's deadline passed before locking workspace consent; no Session was created"
         );
+        // Each poll sleeps at most 5 ms, and the last only for what remains of the budget.
+        assert_eq!(sleeps, [Duration::from_millis(5), Duration::from_millis(2)]);
         assert_eq!(elapsed, Duration::from_millis(7));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn request_deadline_workspace_consent_released_after_the_first_poll_is_acquired() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = workspace.path().canonicalize().unwrap();
+        let (path, _, holder) = contended_record(root.path(), &canonical);
+
+        let worker_root = root.path().to_owned();
+        let (polled, first_poll) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (done, outcome) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let mut clock = Polls::new(start);
+            let now = clock.clock.shared();
+            let sleeps = std::rc::Rc::clone(&clock.sleeps);
+            clock.after_first_sleep = Some(Box::new(move || {
+                polled.send(()).unwrap();
+                // The holder releases the lock while this poll sleeps.
+                let _ = released.recv();
+            }));
+            let result = during_with_clock(start + Duration::from_millis(7), clock, || {
+                with_record(&worker_root, &canonical, |record_path, record| {
+                    Ok((record_path.to_owned(), record.is_some()))
+                })
+            });
+            let sleeps = sleeps.borrow().clone();
+            done.send((result, now.get() - start, sleeps)).unwrap();
+        });
+        let first = first_poll.recv_timeout(Duration::from_secs(3));
+        drop(holder);
+        let _ = release.send(());
+        let finished = outcome.recv_timeout(Duration::from_secs(3));
+        worker.join().unwrap();
+        first.expect("the contended lock wait did not sleep through the request's clock");
+        let (result, elapsed, sleeps) = finished.expect("consent waited past its release");
+        assert_eq!(result.unwrap(), (path, true));
+        assert_eq!(sleeps, [Duration::from_millis(5)]);
+        assert_eq!(elapsed, Duration::from_millis(5));
     }
 }

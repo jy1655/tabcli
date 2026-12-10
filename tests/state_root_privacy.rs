@@ -8,6 +8,10 @@ use std::{
 };
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    command(root, args).output().unwrap()
+}
+
+fn command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tabcli"));
     command
         .args(args)
@@ -22,7 +26,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
             });
         }
     }
-    command.output().unwrap()
+    command
 }
 
 fn successful(output: Output) -> Value {
@@ -392,6 +396,65 @@ fn queries_preserve_root_permissions_and_session_records() {
         assert_eq!(permissions(), before, "{args:?}");
         assert_eq!(support::entries(root), records, "{args:?}");
     }
+}
+
+// Outside `ask` and `reopen` no request deadline applies, so a standalone consent writer
+// waits on a held workspace consent lock instead of polling it. A writer that does not block
+// is found only if it reaches the lock within the window; a correct one passes regardless.
+#[test]
+fn standalone_consent_writer_waits_for_a_held_workspace_consent_lock() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("state");
+    let workspace = temp.path().to_str().unwrap();
+    let revoked = successful(run(&root, &["consent", "revoke", workspace, "--json"]));
+    assert_eq!(revoked["revoked"], true);
+    let locks: Vec<_> = std::fs::read_dir(root.join("workspace-consent"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .collect();
+    let [lock] = locks.as_slice() else {
+        panic!("expected one workspace consent lock: {locks:?}");
+    };
+    let record = lock.with_extension("json");
+    let held = std::fs::read(&record).unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock)
+        .unwrap();
+    holder.lock().unwrap();
+
+    let mut writer = command(&root, &["consent", "reset", workspace, "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let window = Instant::now() + Duration::from_secs(1);
+    let mut exited = writer.try_wait().unwrap();
+    while exited.is_none() && Instant::now() < window {
+        std::thread::sleep(Duration::from_millis(10));
+        exited = writer.try_wait().unwrap();
+    }
+    let while_held = std::fs::read(&record).unwrap();
+    drop(holder);
+    let output = writer.wait_with_output().unwrap();
+    assert!(
+        exited.is_none(),
+        "the writer did not wait for the held lock: {output:?}"
+    );
+    assert_eq!(while_held, held);
+    let reset = successful(output);
+    assert_eq!(reset["revoked"], false);
+    let stored: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(stored, reset);
 }
 
 #[cfg(unix)]
