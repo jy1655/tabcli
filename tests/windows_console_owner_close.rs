@@ -23,12 +23,18 @@ use windows_sys::Win32::{
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
+            TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        },
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
         },
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-            QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+            OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess,
+            WaitForSingleObject,
         },
     },
 };
@@ -125,7 +131,7 @@ impl Fixture {
 }
 
 /// A process held open by this test, so that its PID names it until the test drops it, and
-/// ended then if it still runs.
+/// ended then if it still runs and this test may end it.
 struct Process {
     pid: u32,
     handle: OwnedHandle,
@@ -140,17 +146,15 @@ impl Process {
         }
     }
 
-    /// The process with `pid` if it is a child of `parent`. `cmd.exe` creates `ping.exe`, so
-    /// this test has no handle from its creation and opens it by its PID. By then Windows can
-    /// have given that PID to another process, and a process started by an earlier holder of
-    /// the parent's PID names the same parent. The handle is kept only for a process created
-    /// no earlier than `parent`, which this test holds, that names `parent` while the handle
-    /// holds its PID: a child of `parent`. Any other handle is closed without ending anything.
-    fn child_of(parent: &Process, pid: u32) -> Option<Self> {
+    /// The process with `pid` if it is in `job`, held only to observe it: the handle carries no
+    /// right to end it. `cmd.exe` creates `ping.exe`, so this test has no handle from its
+    /// creation and opens it by its PID. The handle keeps that PID on the process it names, and
+    /// only the shell was put in the job, so a member of the job is the shell's own. The job ends
+    /// it.
+    fn in_job(job: &OwnedHandle, pid: u32) -> Option<Self> {
         let handle = unsafe {
-            // allow-end-by-pid: cmd.exe creates ping.exe; only the held shell's child is kept.
             OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                 0,
                 pid,
             )
@@ -159,11 +163,14 @@ impl Process {
             return None;
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let child = creation_time(handle.as_raw_handle()) >= creation_time(parent.raw())
-            && processes()
-                .iter()
-                .any(|(listed, of, _)| *listed == pid && *of == parent.pid);
-        if child {
+        let mut member = 0;
+        assert_ne!(
+            unsafe { IsProcessInJob(handle.as_raw_handle(), job.as_raw_handle(), &mut member) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        if member != 0 {
             Some(Self { pid, handle })
         } else {
             None
@@ -175,6 +182,13 @@ impl Process {
     }
 
     fn identity(&self) -> Value {
+        let mut creation = FILETIME::default();
+        let mut other = [FILETIME::default(); 3];
+        let [exit, kernel, user] = &mut other;
+        assert_ne!(
+            unsafe { GetProcessTimes(self.raw(), &mut creation, exit, kernel, user) },
+            0
+        );
         let mut path = vec![0u16; 32768];
         let mut length = path.len() as u32;
         assert_ne!(
@@ -182,7 +196,8 @@ impl Process {
             0
         );
         json!({
-            "creation_time": creation_time(self.raw()),
+            "creation_time": (u64::from(creation.dwHighDateTime) << 32)
+                | u64::from(creation.dwLowDateTime),
             "executable_path": String::from_utf16(&path[..length as usize]).unwrap(),
         })
     }
@@ -197,9 +212,12 @@ impl Process {
         Some(code)
     }
 
+    /// Ends the process and waits for it, when the handle has the right to end it. A handle that
+    /// only observes, or a process that has already ended, has its request refused.
     fn end(&self) {
-        unsafe { TerminateProcess(self.raw(), 1) };
-        self.exit_code_within(Duration::from_secs(10));
+        if unsafe { TerminateProcess(self.raw(), 1) } != 0 {
+            self.exit_code_within(Duration::from_secs(10));
+        }
     }
 }
 
@@ -209,18 +227,35 @@ impl Drop for Process {
     }
 }
 
-/// A console without a window, held by a `cmd.exe` that has started `ping.exe` in it.
-fn console() -> (Process, Process) {
+/// A console without a window: the `cmd.exe` that holds it, and the `ping.exe` that it has
+/// started in it. Both are in a job of this test's own, which ends what still runs of them when
+/// it is dropped.
+struct Console {
+    job: OwnedHandle,
+    shell: Process,
+    ping: Process,
+}
+
+fn console() -> Console {
+    let job = kill_on_close_job();
+    // Suspended until it is in the job, so that everything it starts is in the job too.
     let shell = Process::of(
         Command::new(std::env::var_os("ComSpec").unwrap())
             .args(["/d", "/c", PING])
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
+    assert_ne!(
+        unsafe { AssignProcessToJobObject(job.as_raw_handle(), shell.raw()) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    resume(shell.pid);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let ping = processes()
@@ -228,25 +263,63 @@ fn console() -> (Process, Process) {
             .filter(|(_, parent, image)| {
                 *parent == shell.pid && image.eq_ignore_ascii_case("ping.exe")
             })
-            .find_map(|(pid, _, _)| Process::child_of(&shell, pid));
+            .find_map(|(pid, _, _)| Process::in_job(&job, pid));
         if let Some(ping) = ping {
-            return (shell, ping);
+            return Console { job, shell, ping };
         }
-        assert!(Instant::now() < deadline, "cmd.exe started no ping.exe");
+        assert!(
+            Instant::now() < deadline,
+            "cmd.exe started no ping.exe in its job"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// When the process was created, in the units of `FILETIME`.
-fn creation_time(process: HANDLE) -> u64 {
-    let mut creation = FILETIME::default();
-    let mut other = [FILETIME::default(); 3];
-    let [exit, kernel, user] = &mut other;
+/// A job that ends every process in it when its last handle is closed.
+fn kill_on_close_job() -> OwnedHandle {
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    assert!(!job.is_null(), "{}", std::io::Error::last_os_error());
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     assert_ne!(
-        unsafe { GetProcessTimes(process, &mut creation, exit, kernel, user) },
-        0
+        unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
     );
-    (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+    job
+}
+
+/// Starts the suspended process `pid`. This test holds it by the handle from its creation and it
+/// has not run, so its one thread is still there and every thread listed with its PID is its own.
+fn resume(pid: u32) {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    assert_ne!(snapshot, INVALID_HANDLE_VALUE);
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            assert!(!thread.is_null(), "{}", std::io::Error::last_os_error());
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+            assert_eq!(unsafe { ResumeThread(thread.as_raw_handle()) }, 1);
+            return;
+        }
+        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    panic!("the suspended process {pid} has no thread");
 }
 
 /// Every process Windows lists now: its PID, the PID it names as its parent, and its image name.
@@ -290,20 +363,6 @@ fn suspended() -> Process {
     )
 }
 
-// The fixture keeps a process it opened by PID only if it is the given parent's child, and
-// closes the handle to any other process without ending it.
-#[test]
-fn a_process_opened_by_pid_is_kept_only_as_its_parents_child() {
-    let parent = suspended();
-    let other = suspended();
-    assert!(Process::child_of(&parent, other.pid).is_none());
-    assert_eq!(
-        other.exit_code_within(Duration::ZERO),
-        None,
-        "a process that is not the parent's child was ended"
-    );
-}
-
 // The root has ended while the wrapper that it started still runs in the console with its
 // provider: it exited, or its PID now names a process created at another time. The close
 // reaches the console through the wrapper, ends both and then the tab host the session
@@ -325,7 +384,11 @@ fn a_live_owner_whose_root_has_ended_is_closed_through_its_console() {
             fixture.bind_root(&root);
             root.end();
         }
-        let (owner, provider) = console();
+        let Console {
+            job: _job,
+            shell: owner,
+            ping: provider,
+        } = console();
         fixture.bind_owner(&owner);
         let host = in_tab.then(|| {
             let host = suspended();
@@ -367,7 +430,11 @@ fn a_live_owner_whose_root_has_ended_is_closed_through_its_console() {
 #[test]
 fn a_live_owner_and_its_root_are_closed_through_the_roots_console() {
     let fixture = Fixture::new();
-    let (root, owner) = console();
+    let Console {
+        job: _job,
+        shell: root,
+        ping: owner,
+    } = console();
     fixture.bind_root(&root);
     fixture.bind_owner(&owner);
 

@@ -3,8 +3,8 @@
 //! closed, so a test that opens a process by its PID to end it can end an unrelated process. A
 //! test ends the process through this handle, or through one duplicated from it, and dropping
 //! the fixture ends the process through it if it still runs.
-//! `scripts/check_test_process_handles.py` rejects test code that opens a process by PID to end
-//! it.
+//! `scripts/check_test_process_handles.py` rejects Rust code that opens a process by PID to end
+//! it unless the line states a reason.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::{Child, Command};
