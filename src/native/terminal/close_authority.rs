@@ -434,16 +434,16 @@ fn unowned_close(
 
 /// A live attested owner whose ownership proof failed: whether the close may end it because its
 /// surface is proven absent. Only an explicit close may, on every OS; any other close keeps the
-/// proof's error, and `absent` is not asked.
+/// proof's error, and `present` is not asked.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(in crate::native::terminal) fn live_owner_teardown(
     proof: Result<()>,
     cause: CloseCause,
-    absent: impl FnOnce() -> Result<bool>,
+    present: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
     match proof {
         Ok(()) => Ok(false),
-        Err(_) if cause == CloseCause::Explicit && matches!(absent(), Ok(true)) => Ok(true),
+        Err(_) if cause == CloseCause::Explicit && matches!(present(), Ok(false)) => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -655,6 +655,7 @@ pub(in crate::native) fn decide(
                     observation
                         .evidence()
                         .surface_absent(Some(&owner), Box::new(surface_present))
+                        .map(|absent| !absent)
                 })? {
                     observation.attest_owner()?;
                     return Ok(TerminalCloseAuthority::OwnerTeardown);
@@ -702,9 +703,11 @@ pub(in crate::native) fn decide(
                     && session.kind == terminal::TerminalKind::Herdr
                 {
                     return Ok(
-                        if live_owner_teardown(ownership_proof(), observation.cause(), || {
-                            surface_present().map(|present| !present)
-                        })? {
+                        if live_owner_teardown(
+                            ownership_proof(),
+                            observation.cause(),
+                            surface_present,
+                        )? {
                             TerminalCloseAuthority::WindowsHerdrTeardown(Box::new(owner))
                         } else {
                             TerminalCloseAuthority::LiveOwner

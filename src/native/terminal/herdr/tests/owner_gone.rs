@@ -2387,7 +2387,6 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
                     &surface,
                     Duration::from_secs(60),
                 )
-                .map(|present| !present)
             },
         );
         match label {
