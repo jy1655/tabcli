@@ -137,7 +137,7 @@ struct DialogScope {
 }
 
 // The wrapper holds the lifecycle lock through this first write and the provider spawn.
-pub(in crate::native) fn record_dialog_scope(directory: &Path, workspace: &Path) -> Result<()> {
+fn record_dialog_scope(directory: &Path, workspace: &Path) -> Result<()> {
     let path = directory.join(DIALOG_SCOPE_FILE);
     match path.symlink_metadata() {
         Ok(_) => bail!("Claude's launch dialog scope was already recorded"),
@@ -173,6 +173,12 @@ fn read_dialog_scope(directory: &Path) -> Option<DialogScope> {
 pub(super) struct ClaudeLaunchDialog;
 
 impl consent::LaunchDialogAnswerer for ClaudeLaunchDialog {
+    // The launch workspace and its scope, recorded before Claude can cache a scope of its own;
+    // the policy answers only while current scope matches this record.
+    fn before_spawn(&self, launch: consent::LaunchFacts<'_>) -> Result<()> {
+        record_dialog_scope(launch.directory, launch.workspace)
+    }
+
     fn policy<'a>(
         &'a self,
         launch: consent::LaunchFacts<'a>,

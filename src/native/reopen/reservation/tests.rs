@@ -677,7 +677,6 @@ fn non_claude_sources_are_refused_with_each_adapters_own_reason() {
                 support.prepare(provider::ResumeContext {
                     bridge_executable: Path::new("/opt/agent-bridge"),
                     directory: root.path(),
-                    workspace: root.path(),
                     provider_session_id: REOPEN_TEST_CONVERSATION,
                     yolo: false,
                     model: None,
@@ -1080,7 +1079,7 @@ fn resumed_session_launch_passes_the_official_resume_plan_and_no_policy_the_requ
     let provider = root.path().join("claude.cmd");
     write_private(
         &provider,
-        b"@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo 2.1.302\r\n  exit /b 0\r\n)\r\necho %*> \"%AGENT_BRIDGE_NATIVE_SESSION_DIR%\\argv.txt\"\r\n",
+        b"@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo 2.1.302\r\n  exit /b 0\r\n)\r\nif exist \"%AGENT_BRIDGE_NATIVE_SESSION_DIR%\\claude-dialog-scope.json\" echo present> \"%AGENT_BRIDGE_NATIVE_SESSION_DIR%\\scope-at-start.txt\"\r\necho %*> \"%AGENT_BRIDGE_NATIVE_SESSION_DIR%\\argv.txt\"\r\n",
     )
     .unwrap();
     let id = "session-reopenlaunch";
@@ -1121,6 +1120,9 @@ fn resumed_session_launch_passes_the_official_resume_plan_and_no_policy_the_requ
     result.unwrap();
 
     let arguments = fs::read_to_string(directory.join("argv.txt")).unwrap();
+    // The scope record of Claude's launch dialog was in the new Session's directory when its
+    // provider started.
+    assert!(directory.join("scope-at-start.txt").is_file());
     // The spawned provider is recorded with its Windows identity before the session leaves
     // its launch state; the stub has exited by now, so the record verifies it gone.
     let record: ProviderProcessRecord = read_json(&directory.join(PROVIDER_PROCESS_FILE)).unwrap();

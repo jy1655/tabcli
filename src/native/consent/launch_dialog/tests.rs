@@ -18,14 +18,15 @@ const UNGUARDED_ADVICE: &str =
     "no key was sent; use the provider's own workspace trust prompt, then launch again";
 
 // A provider policy that a test scripts. It answers `Enter` for `DIALOG` only, and
-// records the launch facts it received, how often its start report was read and how often
-// it gave its diagnostic.
+// records the launch facts it received before spawn and for its policy, how often its start
+// report was read and how often it gave its diagnostic.
 #[derive(Default)]
 struct FakePolicy {
     // `None`: the provider has no start signal. Otherwise the reports in turn, the last
     // one repeated; `Err` is a read error.
     start: Option<Vec<std::result::Result<ProviderStart, &'static str>>>,
     settle: Duration,
+    before_spawn: RefCell<Vec<(PathBuf, PathBuf, Bypass)>>,
     received: RefCell<Vec<(PathBuf, PathBuf, Bypass)>>,
     start_reads: Cell<usize>,
     diagnostics: Cell<usize>,
@@ -43,6 +44,15 @@ impl FakePolicy {
 struct FakeLaunch<'a>(&'a FakePolicy);
 
 impl LaunchDialogAnswerer for FakePolicy {
+    fn before_spawn(&self, launch: LaunchFacts<'_>) -> Result<()> {
+        self.before_spawn.borrow_mut().push((
+            launch.directory.to_owned(),
+            launch.workspace.to_owned(),
+            launch.bypass,
+        ));
+        Ok(())
+    }
+
     fn policy<'a>(&'a self, launch: LaunchFacts<'a>) -> Box<dyn LaunchDialogPolicy + 'a> {
         self.received.borrow_mut().push((
             launch.directory.to_owned(),
@@ -173,9 +183,7 @@ fn consented(provider: FirstPartyCli, yolo: bool) -> Consented {
     manifest.provider = provider.as_str().into();
     manifest.yolo = yolo;
     write_json_atomic(&directory.join("manifest.json"), &manifest).unwrap();
-    if provider == FirstPartyCli::Claude {
-        provider::claude::record_dialog_scope(&directory, &workspace).unwrap();
-    }
+    launch_dialog_before_spawn(&directory, provider, &manifest).unwrap();
     Consented {
         _home: home,
         _root: root,
@@ -1153,14 +1161,23 @@ struct StartMarker<'a> {
 }
 
 #[cfg(target_os = "macos")]
+fn claude_answerer() -> &'static dyn LaunchDialogAnswerer {
+    let LaunchDialogSupport::Answered(claude) = provider::launch_dialog(FirstPartyCli::Claude)
+    else {
+        panic!("Claude answers its launch dialog");
+    };
+    claude
+}
+
+#[cfg(target_os = "macos")]
 impl LaunchDialogAnswerer for ClaudeWithStartMarker {
+    fn before_spawn(&self, launch: LaunchFacts<'_>) -> Result<()> {
+        claude_answerer().before_spawn(launch)
+    }
+
     fn policy<'a>(&'a self, launch: LaunchFacts<'a>) -> Box<dyn LaunchDialogPolicy + 'a> {
-        let LaunchDialogSupport::Answered(claude) = provider::launch_dialog(FirstPartyCli::Claude)
-        else {
-            panic!("Claude answers its launch dialog");
-        };
         Box::new(StartMarker {
-            claude: claude.policy(launch),
+            claude: claude_answerer().policy(launch),
             directory: launch.directory,
         })
     }
@@ -2146,7 +2163,7 @@ fn assert_worktree_dialog_stays_manual(screen: impl Fn(&WorktreeDialogFixture) -
         let mut manifest = Reader::open_unchecked(&r.directory).manifest().unwrap();
         manifest.yolo = yolo;
         write_json_atomic(&r.directory.join("manifest.json"), &manifest).unwrap();
-        provider::claude::record_dialog_scope(&r.directory, &manifest.workspace).unwrap();
+        launch_dialog_before_spawn(&r.directory, FirstPartyCli::Claude, &manifest).unwrap();
         crate::native::provider::ClaudeCompletionRecordFixture::NATIVE_MODE.write(&r.directory);
 
         let mut clock = FakeClock::new(Instant::now());
@@ -2233,26 +2250,8 @@ fn claude_sends_no_key_if_a_git_file_appears_at_dispatch() {
 #[test]
 fn claude_sends_no_key_if_the_worktree_git_file_disappears_after_launch() {
     let r = worktree_dialog_fixture(false);
-    let reader = Reader::open_unchecked(&r.directory);
-    let mut manifest = reader.manifest().unwrap();
-    manifest.provider_version = "2.1.332 (Claude Code)".into();
-    write_json_atomic(&r.directory.join("manifest.json"), &manifest).unwrap();
-    let plan = provider::prepare_launch(
-        FirstPartyCli::Claude,
-        provider::LaunchContext {
-            bridge_executable: Path::new("tabcli"),
-            directory: &r.directory,
-            workspace: &manifest.workspace,
-            title: &manifest.title,
-            prompt: "fixture",
-            yolo: false,
-            model: None,
-            effort: None,
-            provider_version: &manifest.provider_version,
-        },
-    )
-    .unwrap();
-    let watcher = plan.watcher.start(&r.directory).unwrap();
+    let manifest = Reader::open_unchecked(&r.directory).manifest().unwrap();
+    launch_dialog_before_spawn(&r.directory, FirstPartyCli::Claude, &manifest).unwrap();
     let pointer = manifest.workspace.join(".git");
     assert!(pointer.is_file());
 
@@ -2282,7 +2281,6 @@ fn claude_sends_no_key_if_the_worktree_git_file_disappears_after_launch() {
             },
         ),
     );
-    watcher.stop().unwrap();
     assert!(!pointer.exists());
     assert_eq!(
         answers.get(),
@@ -2296,4 +2294,54 @@ fn claude_sends_no_key_if_the_worktree_git_file_disappears_after_launch() {
             .ends_with("no response sent")
     );
     assert_eq!(observe(&r.directory).applied_marker(), None);
+}
+
+// The step before spawn reads no record and no consent: it takes the launch's facts from the
+// manifest the launcher holds. Codex and Pi answer no dialog and Agy fixes nothing before spawn,
+// so only Claude's step adds a record; a test's own answerer receives the facts.
+#[test]
+fn the_pre_spawn_step_reads_no_record_and_records_only_for_an_answering_policy() {
+    for yolo in [false, true] {
+        let c = consented(FirstPartyCli::Codex, yolo);
+        let manifest = Reader::open_unchecked(&c.directory).manifest().unwrap();
+        for record in ["status.json", "manifest.json", SESSION_FILE] {
+            replace_private(&c.directory.join(record), b"{");
+        }
+        let listing = || {
+            let mut names = fs::read_dir(&c.directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let before = listing();
+        for provider in [FirstPartyCli::Codex, FirstPartyCli::Pi, FirstPartyCli::Agy] {
+            launch_dialog_before_spawn(&c.directory, provider, &manifest).unwrap();
+            assert_eq!(listing(), before, "{provider:?} yolo={yolo}");
+        }
+        launch_dialog_before_spawn(&c.directory, FirstPartyCli::Claude, &manifest).unwrap();
+        let after = listing();
+        assert_eq!(after.len(), before.len() + 1, "yolo={yolo}");
+        assert!(
+            before.iter().all(|name| after.contains(name)),
+            "yolo={yolo}"
+        );
+
+        let fake = FakePolicy::default();
+        before_spawn_with(
+            LaunchDialogSupport::Answered(&fake),
+            &c.directory,
+            &manifest,
+        )
+        .unwrap();
+        let bypass = if yolo { Bypass::On } else { Bypass::Off };
+        assert_eq!(
+            *fake.before_spawn.borrow(),
+            [(c.directory.clone(), c.workspace.clone(), bypass)]
+        );
+        assert!(fake.received.borrow().is_empty());
+        before_spawn_with(LaunchDialogSupport::NotAnswered, &c.directory, &manifest).unwrap();
+        assert_eq!(listing(), after, "yolo={yolo}");
+    }
 }

@@ -15,7 +15,7 @@ pub(in crate::native) use authority::{
 pub(in crate::native) use authority::{Consented, Refusal, check_recorded_launch_option_with};
 pub(in crate::native) use launch_dialog::{
     Bypass, BypassStart, LaunchDialogAnswerer, LaunchDialogPolicy, LaunchDialogSupport,
-    LaunchFacts, ProviderStart, complete_launch,
+    LaunchFacts, ProviderStart, complete_launch, launch_dialog_before_spawn,
 };
 pub(in crate::native) use record::{
     Assessment, ConsentState, SessionConsentObservation, apply_option, assess,

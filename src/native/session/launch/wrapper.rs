@@ -175,7 +175,6 @@ fn provision_for_wrapper(
                 } = provider::reopen(provider)?.prepare(provider::ResumeContext {
                     bridge_executable: &executable,
                     directory,
-                    workspace: &manifest.workspace,
                     provider_session_id: &resumed_from.provider_session_id,
                     yolo: manifest.yolo,
                     model: manifest.model.as_deref(),
@@ -261,6 +260,7 @@ fn provision_for_wrapper(
             ))
         },
         || {
+            crate::native::consent::launch_dialog_before_spawn(directory, provider, &manifest)?;
             active_watcher = Some(watcher.start(directory)?);
             Ok(())
         },

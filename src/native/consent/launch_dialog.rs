@@ -39,6 +39,12 @@ pub(in crate::native) enum LaunchDialogSupport<'a> {
 
 /// An adapter's launch-dialog policy, built for one launch from that launch's facts.
 pub(in crate::native) trait LaunchDialogAnswerer {
+    /// What this adapter's policy must fix from the launch's facts when the provider is
+    /// spawned rather than read at the dialog, recorded once for the launch. Called under the
+    /// session's lifecycle lock after the spawn fence and before the provider process exists,
+    /// for a fresh launch and a reopen; an error starts nothing. No default: an adapter that
+    /// fixes nothing says so.
+    fn before_spawn(&self, launch: LaunchFacts<'_>) -> Result<()>;
     fn policy<'a>(&'a self, launch: LaunchFacts<'a>) -> Box<dyn LaunchDialogPolicy + 'a>;
 }
 
@@ -130,6 +136,45 @@ pub(in crate::native) fn complete_launch(
         &mut SystemClock,
         &mut TerminalDialogSurface { directory, session },
     )
+}
+
+/// The launch dialog's step before spawn, from the manifest the launcher already holds. It
+/// reads neither the session's core records nor its consent: whether the dialog is answered is
+/// decided after spawn (`complete_launch`).
+pub(in crate::native) fn launch_dialog_before_spawn(
+    directory: &Path,
+    target: FirstPartyCli,
+    manifest: &SessionManifest,
+) -> Result<()> {
+    before_spawn_with(provider::launch_dialog(target), directory, manifest)
+}
+
+// The same step with the adapter's support given, as `LaunchDialog::complete` takes it, so that a
+// test can pass its own answerer.
+pub(super) fn before_spawn_with(
+    support: LaunchDialogSupport<'_>,
+    directory: &Path,
+    manifest: &SessionManifest,
+) -> Result<()> {
+    match support {
+        LaunchDialogSupport::NotAnswered => Ok(()),
+        LaunchDialogSupport::Answered(answerer) => {
+            answerer.before_spawn(launch_facts(directory, manifest))
+        }
+    }
+}
+
+// The facts of one launch, from its manifest.
+fn launch_facts<'a>(directory: &'a Path, manifest: &'a SessionManifest) -> LaunchFacts<'a> {
+    LaunchFacts {
+        directory,
+        workspace: &manifest.workspace,
+        bypass: if manifest.yolo {
+            Bypass::On
+        } else {
+            Bypass::Off
+        },
+    }
 }
 
 pub(super) trait DialogSurface {
@@ -256,16 +301,9 @@ impl LaunchDialog<'_> {
             DialogConsent::NoKey => return Ok(()),
         }
         let manifest = Reader::open_unchecked(directory).manifest()?;
-        let bypass = if manifest.yolo {
-            Bypass::On
-        } else {
-            Bypass::Off
-        };
-        let policy = answerer.policy(LaunchFacts {
-            directory,
-            workspace: &manifest.workspace,
-            bypass,
-        });
+        let facts = launch_facts(directory, &manifest);
+        let bypass = facts.bypass;
+        let policy = answerer.policy(facts);
         let guarded_key = surface.guarded_key();
         // Under bypass the provider may show no dialog, and then its trust store never
         // changes: only its own start report ends the wait. A launch without that report

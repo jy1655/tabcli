@@ -2,7 +2,7 @@
 //! provider exists, while it still holds the provider's `Child`. The provider it spawned must
 //! end with it. The provider is a `.ps1` shim that runs this test binary and waits while the
 //! test holds it, so that only the wrapper's job can end it before the test lets it go.
-use crate::native::session::primitives::{STATE_DIR_ENV, with_step_at};
+use crate::native::session::primitives::{SESSION_DIR_ENV, STATE_DIR_ENV, with_step_at};
 use std::{
     ffi::OsString,
     fs,
@@ -91,7 +91,19 @@ fn order_child() {
             );
             panic!("the wrapper did not reach its provider: {result:?}");
         }
-        "provider" => wait_while_held(&shared),
+        "provider" => {
+            // Whether the scope record of Claude's launch dialog was in the Session's directory
+            // when the provider started.
+            let directory = PathBuf::from(std::env::var_os(SESSION_DIR_ENV).unwrap());
+            let scope = if directory.join("claude-dialog-scope.json").exists() {
+                "present"
+            } else {
+                "absent"
+            };
+            fs::write(shared.join("scope.tmp"), scope).unwrap();
+            fs::rename(shared.join("scope.tmp"), shared.join("scope")).unwrap();
+            wait_while_held(&shared)
+        }
         _ => panic!("unknown test role {role}"),
     }
 }
@@ -253,6 +265,15 @@ fn a_wrapper_ended_at_the_first_point_its_provider_exists_takes_the_provider_wit
         wait_for_file(&shared.join("started"), Duration::from_secs(60)),
         "the wrapper did not reach its provider; launch log: {}",
         fs::read_to_string(directory.join("launch.log")).unwrap_or_default()
+    );
+    assert!(
+        wait_for_file(&shared.join("scope"), Duration::from_secs(60)),
+        "the provider did not report its start"
+    );
+    assert_eq!(
+        fs::read_to_string(shared.join("scope")).unwrap(),
+        "present",
+        "the scope record of Claude's launch dialog was not written before the provider started"
     );
     // The provider, taken through the wrapper's own handle to it: a wrapper that has ended has no
     // handle table, and the duplication fails instead of naming another process.

@@ -1,4 +1,6 @@
-use super::launch_dialog::{DialogSurface, GuardedKey, LaunchDialog, complete_launch};
+use super::launch_dialog::{
+    DialogSurface, GuardedKey, LaunchDialog, complete_launch, launch_dialog_before_spawn,
+};
 use super::record::{SESSION_FILE, assess_with, observe, record, with_record};
 use super::store::{Trust, native_key};
 use super::tests::{Fixture, session, setup, trust_pi};
@@ -55,7 +57,8 @@ impl Harness {
         let assessment = assess_with(root.path(), &workspace, &stores.env).unwrap();
         assert_eq!(assessment.state, "verified");
         record(&directory, &assessment).unwrap();
-        provider::claude::record_dialog_scope(&directory, &workspace).unwrap();
+        let manifest = Reader::open_unchecked(&directory).manifest().unwrap();
+        launch_dialog_before_spawn(&directory, FirstPartyCli::Claude, &manifest).unwrap();
         let surface = serde_json::from_value(serde_json::json!({
             "terminal": "windows-console", "session_id": "1",
             "managed_session_id": "session-trustwait"
@@ -528,7 +531,7 @@ fn launch_dialog_claim_and_original_expiry_reach_real_helper() {
             &assess_with(&root, &h.workspace, &h.stores.env).unwrap(),
         )
         .unwrap();
-        provider::claude::record_dialog_scope(&directory, &manifest.workspace).unwrap();
+        launch_dialog_before_spawn(&directory, FirstPartyCli::Claude, &manifest).unwrap();
         let surface = serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1", "managed_session_id":manifest.id})).unwrap();
         let start = Instant::now();
         let mut clock = FakeClock::new(start);

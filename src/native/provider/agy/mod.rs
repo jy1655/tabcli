@@ -115,6 +115,12 @@ fn agy_trust_prompt_key(screen: &str, workspace: &Path) -> Option<terminal::Dial
 struct AgyLaunchDialog;
 
 impl crate::native::consent::LaunchDialogAnswerer for AgyLaunchDialog {
+    // The policy reads only the screen and the launch workspace at the dialog: nothing to record
+    // before spawn.
+    fn before_spawn(&self, _launch: crate::native::consent::LaunchFacts<'_>) -> Result<()> {
+        Ok(())
+    }
+
     fn policy<'a>(
         &'a self,
         launch: crate::native::consent::LaunchFacts<'a>,

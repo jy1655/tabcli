@@ -139,7 +139,6 @@ pub(super) struct LaunchPlan {
 pub(super) struct ResumeContext<'a> {
     pub(super) bridge_executable: &'a Path,
     pub(super) directory: &'a Path,
-    pub(super) workspace: &'a Path,
     pub(super) provider_session_id: &'a str,
     pub(super) yolo: bool,
     pub(super) model: Option<&'a str>,
@@ -192,8 +191,8 @@ pub(super) trait ActiveWatcher {
     fn stop(self: Box<Self>) -> Result<()>;
 }
 
-// The watcher of a provider whose turn completion the hook reports by itself (Codex and
-// Claude): starting and stopping it does nothing.
+// The watcher of a provider whose turn completion the hook reports by itself (Claude):
+// starting and stopping it does nothing.
 #[derive(Debug)]
 pub(super) struct NoWatcher;
 
