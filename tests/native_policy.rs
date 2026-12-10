@@ -537,6 +537,91 @@ fn release_downloads_only_named_release_artifacts() {
     assert!(!scoped_downloads(&mutated));
 }
 
+const WINDOWS_TEXT_STEP: &str = "      - name: Verify the Windows archive's text members\n";
+
+/// The step that starts with `marker`, up to the next step of the same job.
+fn release_step<'a>(job: &'a str, marker: &str) -> Option<&'a str> {
+    let start = job.find(marker)?;
+    let end = job[start + 1..]
+        .find("\n      - ")
+        .map_or(job.len(), |end| start + end + 2);
+    Some(&job[start..end])
+}
+
+fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
+    let publish = release_workflow_job(workflow, "publish");
+    let (Some(members), Some(text), Some(publication)) = (
+        publish.find("      - name: Verify downloaded release assets\n"),
+        publish.find(WINDOWS_TEXT_STEP),
+        publish.find("      - name: Publish verified release assets\n"),
+    ) else {
+        return false;
+    };
+    let step = release_step(publish, WINDOWS_TEXT_STEP).unwrap();
+    let verifier = "scripts/verify_windows_archive_text.py";
+    let checkouts = publish
+        .split("\n      - ")
+        .filter(|step| step.contains("uses: actions/checkout@"))
+        .collect::<Vec<_>>();
+    // Only the verifier comes from the workflow's commit, beside the validated checkout.
+    let verifier_checkouts = checkouts
+        .iter()
+        .filter(|checkout| {
+            checkout.contains("\n          ref: ${{ github.sha }}\n")
+                && checkout.contains("\n          path: workflow-source\n")
+                && checkout.contains(&format!("\n          sparse-checkout: {verifier}\n"))
+                && checkout.contains("\n          sparse-checkout-cone-mode: false\n")
+                && checkout.contains("\n          persist-credentials: false")
+        })
+        .count();
+    members < text
+        && text < publication
+        && step.contains("\n          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}\n")
+        && workflow_step_script(step, WINDOWS_TEXT_STEP).contains(&format!(
+            "python3 -I workflow-source/{verifier} \"$RELEASE_COMMIT\" \"$windows\""
+        ))
+        && checkouts.len() == 2
+        && verifier_checkouts == 1
+}
+
+#[test]
+fn release_checks_the_windows_text_members_before_publication() {
+    let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
+    assert!(release_checks_windows_text_before_publication(&workflow));
+
+    let publish = release_workflow_job(&workflow, "publish");
+    let step = release_step(publish, WINDOWS_TEXT_STEP).unwrap();
+    let without_step = mutate_release_job(&workflow, "publish", step, "");
+    assert!(!release_checks_windows_text_before_publication(
+        &without_step
+    ));
+    let publication =
+        release_step(publish, "      - name: Publish verified release assets\n").unwrap();
+    let after_publication = mutate_release_job(
+        &without_step,
+        "publish",
+        publication,
+        &format!("{publication}{step}"),
+    );
+    assert!(!release_checks_windows_text_before_publication(
+        &after_publication
+    ));
+    for (old, new) in [
+        (
+            "RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}",
+            "RELEASE_COMMIT: ${{ github.sha }}",
+        ),
+        ("          path: workflow-source\n", ""),
+        ("          sparse-checkout-cone-mode: false\n", ""),
+    ] {
+        let mutated = mutate_release_job(&workflow, "publish", old, new);
+        assert!(
+            !release_checks_windows_text_before_publication(&mutated),
+            "{old:?}"
+        );
+    }
+}
+
 #[test]
 fn release_rehearsal_never_publishes() {
     let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
@@ -1160,6 +1245,68 @@ esac
                 !run().status.success(),
                 "accepted a Linux archive without its checksum"
             );
+        }
+    }
+
+    #[test]
+    fn windows_text_members_must_be_the_validated_text_with_crlf() {
+        let verifier =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/verify_windows_archive_text.py");
+        for package in ["tabcli", "agent-bridge"] {
+            let fixture = package_fixture(package, package == "tabcli");
+            let scripts = fixture.repository.join("workflow-source/scripts");
+            fs::create_dir_all(&scripts).unwrap();
+            fs::copy(&verifier, scripts.join("verify_windows_archive_text.py")).unwrap();
+            // The package fixture commits these texts with LF.
+            let mut text = vec![("LICENSE", "license\n")];
+            if package == "tabcli" {
+                text.push(("THIRD_PARTY_NOTICES.md", "notices\n"));
+            }
+            let stage = fixture._root.path().join("windows-stage");
+            let dist = fixture.repository.join("dist");
+            fs::create_dir_all(&stage).unwrap();
+            fs::create_dir_all(&dist).unwrap();
+            let run = |line_ending: &str| {
+                let archive = dist.join(format!("{package}-1.2.3-x86_64-pc-windows-msvc.zip"));
+                let _ = fs::remove_file(&archive);
+                let executable = format!("{package}.exe");
+                fs::write(stage.join(&executable), "MZ").unwrap();
+                let mut members = vec![executable];
+                for (member, content) in &text {
+                    fs::write(stage.join(member), content.replace('\n', line_ending)).unwrap();
+                    members.push((*member).to_owned());
+                }
+                let zip = Command::new("zip")
+                    .arg("-q")
+                    .arg(&archive)
+                    .args(&members)
+                    .current_dir(&stage)
+                    .output()
+                    .unwrap();
+                assert!(zip.status.success(), "{zip:?}");
+                fixture.run(
+                    &step_script(super::WINDOWS_TEXT_STEP),
+                    &[
+                        ("PACKAGE", package),
+                        ("RELEASE_VERSION", "1.2.3"),
+                        ("RELEASE_COMMIT", &fixture.main_commit),
+                    ],
+                )
+            };
+
+            let accepted = run("\r\n");
+            assert!(accepted.status.success(), "{package}: {accepted:?}");
+            assert!(stdout(&accepted).contains("with LF converted to CRLF"));
+
+            let rejected = run("\n");
+            assert!(!rejected.status.success(), "{package}: accepted LF text");
+            let stderr = String::from_utf8_lossy(&rejected.stderr);
+            for (member, _) in &text {
+                assert!(
+                    stderr.contains(&format!("{member}: differs from")),
+                    "{package}: {stderr}"
+                );
+            }
         }
     }
 

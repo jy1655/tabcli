@@ -94,23 +94,17 @@ The contents of each tar (macOS and Linux) must be exactly `tabcli`, `LICENSE`, 
 contents must be exactly `tabcli.exe`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
 Check archive paths and file types before extracting into a new directory.
 Compare the two text members in each tar byte-for-byte with the Git blobs at
-`$release_commit`. For the Windows ZIP, the checkout uses CRLF for those two files.
-From the repository root, check the expected checkout bytes directly:
+`$release_commit`. The Windows ZIP is packaged from a checkout that converts LF to CRLF, so
+its two text members must equal those blobs with LF converted to CRLF, not the LF blobs.
+From the root of a main checkout that contains `$release_commit`, run the check that the
+Release workflow runs on the archive it builds (Python 3.9 or newer):
 
 ```bash
-python3 - "$release_commit" "$release_dir/windows/tabcli-${release_tag#v}-x86_64-pc-windows-msvc.zip" <<'PY'
-import subprocess
-import sys
-import zipfile
-
-commit, archive = sys.argv[1:]
-with zipfile.ZipFile(archive) as bundle:
-    for member in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
-        blob = subprocess.check_output(["git", "show", f"{commit}:{member}"])
-        if bundle.read(member) != blob.replace(b"\n", b"\r\n"):
-            raise SystemExit(f"Windows archive differs from the tagged text: {member}")
-PY
+python3 scripts/verify_windows_archive_text.py "$release_commit" \
+  "$release_dir/windows/tabcli-${release_tag#v}-x86_64-pc-windows-msvc.zip"
 ```
+
+It exits nonzero and names each member that differs, is missing or appears more than once.
 
 Keep every comparison between a downloaded asset and its workflow artifact byte-exact,
 including the Windows ZIP and its checksum. Each platform's binary
