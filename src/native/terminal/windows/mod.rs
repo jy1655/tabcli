@@ -1255,8 +1255,7 @@ fn console_process_list() -> Result<Vec<u32>> {
 // when its PID was in the first listing and the process it holds is in the console at the second.
 // Every other handle is closed here and its process is not ended. The two listings show no more:
 // a process that left the console and attached again between them is kept, and so is one that
-// took a listed PID before the open and attached by the second listing. A process that attaches
-// after the first listing is not held. A test gives the listings
+// took a listed PID before the open and attached by the second listing. A test gives the listings
 // (`tests::a_listed_pid_that_names_a_process_outside_the_console_is_closed_without_being_ended`).
 fn attached_console_processes_from(
     mut list: impl FnMut() -> Result<Vec<u32>>,

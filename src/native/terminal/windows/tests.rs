@@ -2424,8 +2424,8 @@ fn open_handles() -> u32 {
 #[test]
 fn a_listed_pid_that_names_a_process_outside_the_console_is_closed_without_being_ended() {
     use windows_sys::Win32::Foundation::{CompareObjectHandles, WAIT_TIMEOUT};
-    // A process that ends on its own within half a minute, so that none outlives a test run that
-    // is stopped before `HeldChild` has ended it through its creation handle.
+    // `HeldChild` ends it through its creation handle; if the test runner is stopped before
+    // `HeldChild` drops, `ping` exits on its own within half a minute.
     let running = || {
         HeldChild::spawn(
             std::process::Command::new("ping")
