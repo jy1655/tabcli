@@ -7,7 +7,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     fs,
-    io::Write,
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::PermissionsExt,
@@ -35,7 +35,7 @@ impl Drop for PtyChild {
         }
     }
 }
-fn spawn(program: &[String], home: &Path) -> PtyChild {
+fn spawn(program: &[String], home: &Path, stderr: Stdio) -> PtyChild {
     let mut master = -1;
     let mut slave = -1;
     assert_eq!(
@@ -68,7 +68,7 @@ fn spawn(program: &[String], home: &Path) -> PtyChild {
         .env("WEZTERM_UNIX_SOCKET", "/fixture/socket")
         .stdin(slave.try_clone().unwrap())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -189,7 +189,7 @@ fn pty_regression(kind: TerminalKind) {
         crate::native::terminal::shell_quote(directory.path().join("launch.sh").as_os_str())
     );
     let program = bootstrap(&executable(root.path()), directory.path(), &command, kind);
-    let mut child = spawn(&program, directory.path());
+    let mut child = spawn(&program, directory.path(), Stdio::null());
     let reached = wait_file(
         &directory.path().join("host-reached"),
         Duration::from_secs(2),
@@ -264,6 +264,79 @@ fn iterm2_production_bootstrap_bypasses_startup_key_read_and_flushes_capture_inp
 #[test]
 fn wezterm_production_bootstrap_bypasses_startup_key_read_and_flushes_capture_input() {
     pty_regression(TerminalKind::WezTerm);
+}
+
+#[test]
+fn iterm2_production_host_records_capture_exit_before_handoff() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, store, token) =
+        launch::test_support::pending_launch("session-", root.path(), Duration::from_secs(10));
+    let kind = TerminalKind::Iterm2;
+    host::initialize(&store, &token, kind).unwrap();
+    fs::write(directory.path().join(".zshrc"), b"exit 3\n").unwrap();
+    let sentinel = directory.path().join("handoff");
+    let command = format!(
+        "printf reached > {}",
+        crate::native::terminal::shell_quote(sentinel.as_os_str())
+    );
+    let program = bootstrap(
+        &crate::native::tests::package_binary(),
+        directory.path(),
+        &command,
+        kind,
+    );
+    // The production host requires a controlling TTY to establish its identity.
+    let mut child = spawn(&program, directory.path(), Stdio::piped());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            panic!("launch host did not exit after shell capture failed");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut stderr = String::new();
+    child
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+
+    assert!(!status.success());
+    assert!(!sentinel.exists());
+    assert!(
+        stderr
+            .lines()
+            .any(|line| { line == "Error: iTerm2 launch host refused: capture_exit_nonzero" }),
+        "{stderr}"
+    );
+    let record = host_record(&store);
+    assert_eq!(record.stage, host::Stage::EnvironmentPreparing);
+    assert_eq!(
+        record.failure,
+        Some(host::Failure {
+            reason: host::FailureReason::CaptureExitNonzero,
+            exit_code: Some(3),
+            signal: None,
+        })
+    );
+    let log = launch_log(&store);
+    assert!(
+        log.contains(&format!(
+            " shell_environment_failed reason=capture_exit_nonzero elapsed_ms={} budget_ms={} exit_code=3\n",
+            record.capture_elapsed_ms.unwrap(),
+            record.capture_budget_ms
+        )),
+        "{log}"
+    );
+    assert!(
+        log.ends_with(" iterm2_host_refused reason=capture_exit_nonzero\n"),
+        "{log}"
+    );
 }
 
 // The host's step decision on a scripted clock: the capture and the binding answer from a
