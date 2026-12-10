@@ -280,7 +280,8 @@ it against the exact console screen, which Herdr cannot do (the
 lift this), so use `--terminal windows-console` for it; inside an hc terminal the automatic
 choice already gives it the managed console. The returned `attach_command` is a
 PowerShell line that sets `HC_SOCKET` for `hc attach` only and then restores it. For close, see
-[Closing a Herdr session](#closing-a-herdr-session). Only Pi has been run live on Windows Herdr.
+[Closing a Herdr session](#closing-a-herdr-session). Only Pi has completed a live TAB-managed run on
+Windows Herdr.
 In a run on 2026-12-09 (hc 0.1.23, Herdr app 0.1.21, Pi 1.8.0), a Pi session launched from a
 Herdr tab was listed under that tab and nothing was typed into the tab; after the tab closed the
 session, which had no pane, stayed live, listed in no tab, and `close-session` then removed it.
