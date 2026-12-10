@@ -934,6 +934,7 @@ fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> 
     }
     // The pid cannot be given to another process while `watched` is open, so this is
     // the same process.
+    // allow-end-by-pid: `watched` holds this PID and `is_host` matched its recorded identity.
     let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, *pid) };
     if handle.is_null() {
         return Err(std::io::Error::last_os_error()).with_context(|| {
@@ -1241,6 +1242,7 @@ fn attached_console_processes() -> Result<Vec<ConsoleProcess>> {
                 .filter(|pid| *pid != current_pid)
                 .filter_map(|pid| {
                     let handle = unsafe {
+                        // allow-end-by-pid: no identity check after GetConsoleProcessList; tracked in #508.
                         OpenProcess(
                             PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
                             0,
