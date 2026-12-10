@@ -1242,6 +1242,7 @@ fn attached_console_processes() -> Result<Vec<ConsoleProcess>> {
                 .filter(|pid| *pid != current_pid)
                 .filter_map(|pid| {
                     let handle = unsafe {
+                        // allow-end-by-pid: no identity check after GetConsoleProcessList; tracked in #508.
                         OpenProcess(
                             PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
                             0,

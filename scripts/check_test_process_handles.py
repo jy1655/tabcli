@@ -16,7 +16,8 @@ code alike, and reports the file and line where each of these starts:
 
 A finding is exempted by a comment `// allow-end-by-pid: <reason>` at the end of the line where
 it starts, or alone on the line directly above it. A marker without a reason fails the check,
-and so does a marker that exempts nothing.
+and so does a marker that exempts nothing. The reason must be true: it names the identity check
+the line relies on or, where there is none yet, the issue that tracks one.
 
 The check also fails when the root is not the top of a Git work tree, Git fails, no `.rs` file
 is tracked, or a tracked `.rs` path is a symbolic link or lies under one, is not a regular file,

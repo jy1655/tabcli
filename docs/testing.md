@@ -270,7 +270,8 @@ these rules when you write or change a test:
   once the last handle to the process that had it is closed;
   `scripts/check_test_process_handles.py`, which CI runs, rejects in any tracked Rust file an
   `OpenProcess` call with the right to end the process, and `taskkill` or `Stop-Process`, unless
-  the line carries `// allow-end-by-pid: <reason>`.
+  the line carries `// allow-end-by-pid: <reason>`. The reason must be true: it names the identity
+  check the line relies on or, where there is none yet, the issue that tracks one.
 - Before you push a change that can affect tests compiled on macOS, run the whole suite on a Mac
   with `--no-fail-fast`:
 

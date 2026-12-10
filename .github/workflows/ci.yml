@@ -48,6 +48,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Test host integration packages
+        # Also scans every tracked Rust file (scripts/check_test_process_handles.py); a hang fails
+        # here instead of at the 6-hour job limit. This step normally takes under a minute.
+        timeout-minutes: 10
         run: python -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Check English source text
         run: python scripts/check_language.py
