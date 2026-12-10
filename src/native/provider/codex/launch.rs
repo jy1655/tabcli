@@ -150,12 +150,14 @@ fn initial_readiness_with(
 }
 
 fn check_composer_claim(claim: InputClaim<'_>) -> Result<()> {
-    match claim.check()? {
-        Err(StaleClaim::State(state)) => anyhow::bail!(
-            "the session is {state} and no longer waits for the Codex composer; no initial console input was sent"
-        ),
-        verdict => require_codex_claim(verdict),
-    }
+    let state = match claim.check()? {
+        Err(StaleClaim::State(state)) => state,
+        Err(StaleClaim::Tombstone) => crate::native::session::SessionState::Closed,
+        verdict => return require_codex_claim(verdict),
+    };
+    anyhow::bail!(
+        "the session is {state} and no longer waits for the Codex composer; no initial console input was sent"
+    )
 }
 
 fn check_input_claim(claim: InputClaim<'_>) -> Result<()> {
