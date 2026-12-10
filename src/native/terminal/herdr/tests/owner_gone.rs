@@ -306,6 +306,19 @@ impl Fixture {
         pid_alive: bool,
         cause: CloseCause,
     ) -> Result<CloseOutcome> {
+        self.close_after(|_| {}, observe, pid_alive, cause)
+    }
+
+    /// The close through the transaction and the production close adapter of this OS, which the
+    /// transaction hands its Owner reading. At the closer's entry `replace` writes what a writer
+    /// that ignores the lifecycle lock would.
+    fn close_after(
+        &self,
+        replace: impl Fn(&Store),
+        observe: Observe,
+        pid_alive: bool,
+        cause: CloseCause,
+    ) -> Result<CloseOutcome> {
         let deadline = session::close::budget::close_deadline();
         let attest = |_: &NativeSessionOwner| observe();
         #[cfg(unix)]
@@ -313,14 +326,15 @@ impl Fixture {
             use crate::native::terminal::close_authority::Production;
             let pid_is_alive = move |_| pid_alive;
             let adapters = Adapter::with_core(self.core.clone());
-            session::close::close_with_attestation(
+            session::close::close_for_cause(
                 &self.store(),
                 None,
+                cause,
                 deadline,
                 attest,
-                |surface| {
-                    Production::new(&self.directory, SESSION, surface, deadline)
-                        .for_cause(cause)
+                |surface, reading| {
+                    replace(&self.store());
+                    Production::closing(&self.directory, SESSION, surface, cause, deadline, reading)
                         .with_posix_dead_owner_observations(&adapters, &attest, &pid_is_alive)
                         .close_posix_surface()
                 },
@@ -328,35 +342,34 @@ impl Fixture {
         }
         #[cfg(windows)]
         {
-            use crate::native::terminal::close_authority::{
-                close_windows_owned_surface_with, decide, test_support::TestObservation,
-            };
+            use crate::native::terminal::close_authority::test_support::TestObservation;
             let _ = pid_alive;
             let dispatch = crate::native::terminal::windows_dispatch::Dispatch::new(
                 Adapter::with_core(self.console.clone()),
                 Adapter::with_core(self.core.clone()),
             );
-            session::close::close_with_attestation(
+            session::close::close_for_cause(
                 &self.store(),
                 None,
+                cause,
                 deadline,
                 attest,
-                |surface| {
-                    let observation =
-                        TestObservation::on_records(&self.directory, SESSION, surface, deadline)
-                            .with_cause(cause)
-                            .with_owner_record(move |_| observe())
-                            .with_presence(|| panic!("a gone owner's close asks no presence"))
-                            // The installed proof refuses an owner that is not live; a gone
-                            // owner's close never asks for it.
-                            .with_proof(|| Err(anyhow!("the owner is not proven live (scripted)")));
-                    close_windows_owned_surface_with(
-                        || decide(&observation, SESSION, surface, deadline),
-                        &dispatch,
+                |surface, reading| {
+                    replace(&self.store());
+                    TestObservation::on_close(
                         &self.directory,
+                        SESSION,
                         surface,
+                        cause,
                         deadline,
+                        reading,
                     )
+                    .with_owner_record(move |_| observe())
+                    .with_presence(|| panic!("a gone owner's close asks no presence"))
+                    // The installed proof refuses an owner that is not live; a gone
+                    // owner's close never asks for it.
+                    .with_proof(|| Err(anyhow!("the owner is not proven live (scripted)")))
+                    .close_windows(&dispatch)
                 },
             )
         }
@@ -2590,6 +2603,48 @@ fn owners_read(
 fn shown(owner: &NativeSessionOwner) -> String {
     use crate::native::terminal::close_authority::test_support::Show;
     owner.show()
+}
+
+// The exited owner of a session whose terminal the core reports absent, through the production
+// close of each OS: its record is bound to another session after the transaction read it. The
+// decision judges the record it was handed (the owner gone), finds the record changed, and
+// decides again over the replacement, which names no owner of this session: the absent terminal
+// settles by its creation record without the ended owner's diagnosis.
+#[test]
+fn a_production_close_decides_again_over_an_owner_record_changed_after_the_read() {
+    let foreign = NativeSessionOwner {
+        managed_session_id: Some("session-foreign".into()),
+        ..complete_owner()
+    };
+    let fixture = Fixture::new("ready", &complete_owner());
+    fixture.remove();
+    let result = fixture.close_after(
+        |store| store.write_owner(&foreign).unwrap(),
+        exited,
+        false,
+        CloseCause::Explicit,
+    );
+    assert_eq!(result.unwrap(), CloseOutcome::Missing);
+    fixture.assert_closed("replaced exited owner");
+    assert_eq!(
+        fixture.store().closed_if_present().unwrap().unwrap().error,
+        None
+    );
+
+    // Unchanged, the closed record carries the ended owner's diagnosis.
+    let fixture = Fixture::new("ready", &complete_owner());
+    fixture.remove();
+    assert_eq!(fixture.close(exited, false).unwrap(), CloseOutcome::Missing);
+    assert_eq!(
+        fixture
+            .store()
+            .closed_if_present()
+            .unwrap()
+            .unwrap()
+            .error
+            .as_deref(),
+        Some("native session process 4242 is no longer running")
+    );
 }
 
 // The live owner A of a session whose terminal the core reports absent is replaced, after the

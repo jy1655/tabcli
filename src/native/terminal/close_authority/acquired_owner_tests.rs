@@ -371,6 +371,45 @@ fn an_exact_close_intent_whose_owner_record_changed_after_the_read_is_decided_on
     assert_eq!(owners_read(&trace), [owner().show(), foreign().show()]);
 }
 
+// A close that replays its teardown intent, which names the owner whose record the transaction
+// read: that record is bound to another session after the read. The second decision validates
+// the intent against the replacement, which the intent does not name.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_teardown_intent_whose_owner_record_changed_after_the_read_is_judged_on_the_replacement() {
+    let (_root, directory, surface) = session(kind(), &owner(), SessionState::Ready, None);
+    let store = Store::open_unchecked(&directory);
+    crate::native::session::close::record_terminal_teardown_intent(
+        &store,
+        ID,
+        &surface,
+        &owner(),
+        4242,
+        "owner teardown",
+    )
+    .unwrap();
+    let handle = store.record(CoreRecord::Terminal).bytes().unwrap();
+    let trace = RefCell::new(Vec::new());
+    let actions = Actions::default();
+    let result = close(
+        &directory,
+        CloseCause::Explicit,
+        |store| store.write_owner(&foreign()).unwrap(),
+        |_| exited(),
+        &trace,
+        &actions,
+    );
+    assert_refused(
+        &directory,
+        &handle,
+        result,
+        "terminal teardown intent does not match the attested owner and exact handle",
+        &actions,
+        "teardown intent",
+    );
+    assert_eq!(owners_read(&trace), [owner().show(), foreign().show()]);
+}
+
 // The live owner A of a Terminal.app session whose app incarnation has ended is replaced by
 // another valid, live owner B bound to the same session. The decision judges A (its ended app
 // proves the surface absent) and selects the owner teardown, then finds the record changed and
