@@ -129,6 +129,18 @@
 - An owned close ends the console processes it found when it attached. A process that the
   session starts while it is being closed can survive the close if it is outside the session's
   job; this holds for both surfaces.
+- No record names the console's processes, so the console's own list is the evidence that a
+  handle names one of them. The close opens each PID the console lists, then lists the console
+  again while it holds every handle. A held handle keeps its PID from being given to another
+  process, so the close keeps an opened handle when its PID was in the first list and the
+  process it holds is in the console at the second listing; that is all the two listings
+  establish. A listed process that exits before it is opened can leave its PID to a process
+  outside the console, which the open would then hold (#508); the second listing omits it, and
+  the close closes that handle without ending the process. A process that leaves the console
+  between the listings is not ended by this close either. One that leaves and attaches again
+  between them is kept, and so is one that took a listed PID before the open and attached by the
+  second listing. A process the close does not keep can still end with the session's job or
+  when the tab is torn down.
 - While the root runs, an owned close attaches by the root as it always has. The owner lookup
   there only orders the termination requests: an owner record that cannot be read, or an owner
   that cannot be verified, only loses its place in that order.
@@ -149,7 +161,7 @@
 - The close posts the window close message as a best effort, when the console has a window; a
   delivered close event can make clients exit before the termination requests, and the
   wrapper handles no console control event, so a wrapper can end before its provider. The
-  close then ends every listed process that still runs, through the handle opened by its
+  close then ends every process it keeps that still runs, through the handle opened by its
   listed PID, whether or not the process it attached by still runs, and waits for that process
   to exit. It requests termination of the console's other processes before the verified live
   owner's, and the owner's before the root's; the recorded root ranks only while the close
