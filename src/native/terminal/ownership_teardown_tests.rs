@@ -86,7 +86,10 @@ fn r3_teardown_records_intent_before_signal_and_settles_every_kind() {
                         assert_eq!(attestations.get(), 2);
                         assert_eq!(group, 4242);
                         let intent =
-                            session::close::terminal_teardown_intent(&store, &surface)?.unwrap();
+                            session::close::terminal_teardown_intent(&store, &surface, &|| {
+                                store.owner()
+                            })?
+                            .unwrap();
                         assert_eq!(intent.process_group, group);
                         assert_eq!(intent.reason, OWNER_TEARDOWN_REASON);
                         Ok(())
@@ -222,9 +225,8 @@ fn decision(
         } else {
             terminal::close_evidence(surface.kind)
         })
-        .with_owner_record(|_| panic!("spawn recovery must not run"))
         .with_pid_alive(move |_| pid_alive)
-        .with_posix_owner_live(move |_| test_owner_attestation(live))
+        .with_owner_record(move |_| test_owner_attestation(live))
         .with_proof(|| bail!("restored iTerm2: did not match exactly one session"))
         .with_attest(|| Ok(()))
         .with_group_gone(group_gone)
@@ -304,10 +306,8 @@ fn r3_terminal_incarnation_changes_or_old_window_in_new_app_refuse() {
             TestObservation::on_records(dir.path(), "session-owner123", &surface, deadline)
                 .with_presence(|| Ok(case == "old-id-in-new-app"))
                 .with_evidence(&apple)
-                .with_owner_record(|_| panic!("not startup"))
                 .with_pid_alive(|_| true)
-                .with_posix_owner_live(|_| test_owner_attestation(true))
-                .with_resumable(|| Ok(false))
+                .with_owner_record(|_| test_owner_attestation(true))
                 .with_proof(|| bail!("original proof mismatch"))
                 .with_attest(|| panic!("unproven absence must not attest or signal"))
                 .with_group_gone(|_| panic!("not a replay"))
@@ -351,13 +351,11 @@ fn r3_owner_dying_during_live_intent_retry_cannot_bypass_group_check() {
     let result = TestObservation::on_records(dir.path(), "session-owner123", &surface, deadline)
         .with_presence(|| Ok(false))
         .with_evidence(terminal::close_evidence(surface.kind))
-        .with_owner_record(|_| panic!("not startup"))
         .with_pid_alive(|_| false)
-        .with_posix_owner_live(|_| {
+        .with_owner_record(|_| {
             live_reads.set(live_reads.get() + 1);
             test_owner_attestation(live_reads.get() == 1)
         })
-        .with_resumable(|| Ok(false))
         .with_proof(|| bail!("owner ended during retry"))
         .with_attest(|| bail!("owner is now dead"))
         .with_group_gone(|_| Ok(false))
@@ -441,17 +439,8 @@ fn damaged_teardown_refuses(path: &str) {
             TestObservation::on_records(dir.path(), "session-owner123", &surface, deadline)
                 .with_presence(|| Ok(false))
                 .with_evidence(terminal::close_evidence(surface.kind))
-                .with_owner_record(|_| test_owner_attestation(false))
                 .with_pid_alive(|_| false)
-                .with_posix_owner_live(|_| test_owner_attestation(false))
-                .with_resumable(|| {
-                    Ok(session::close::terminal_close_intent_owner(
-                        &store,
-                        &surface,
-                        terminal::surface_outlives_owner(&surface),
-                    )?
-                    .is_some())
-                })
+                .with_owner_record(|_| test_owner_attestation(false))
                 .with_proof(|| panic!("dead owner"))
                 .with_attest(|| panic!("dead owner"))
                 .with_group_gone(|_| Ok(false))
@@ -502,7 +491,9 @@ fn r3_damaged_teardown_never_reads_as_legacy_intent() {
             !matches!(ordinary, Ok(Some(_))),
             "{payload}: read as legacy"
         );
-        assert!(session::close::terminal_teardown_intent(&store, &surface).is_err());
+        assert!(
+            session::close::terminal_teardown_intent(&store, &surface, &|| store.owner()).is_err()
+        );
         assert!(!matches!(
             session::close::terminal_close_resumable(&store, &surface, true),
             Ok(true)
@@ -612,10 +603,8 @@ fn close_deadline_shared_observations_policy_adapter_and_retry() {
                     Ok(false)
                 })
                 .with_evidence(terminal::close_evidence(surface.kind))
-                .with_owner_record(|_| panic!("not startup"))
                 .with_pid_alive(|_| true)
-                .with_posix_owner_live(|_| test_owner_attestation(true))
-                .with_resumable(|| Ok(false))
+                .with_owner_record(|_| test_owner_attestation(true))
                 .with_proof(|| {
                     proof_calls.set(proof_calls.get() + 1);
                     expire("proof");
@@ -789,9 +778,8 @@ fn changed_live_control_refuses_and_reused_owner_requires_surface_absence() {
         let result =
             TestObservation::on_records(dir.path(), "session-owner123", &surface, deadline)
                 .with_presence(|| panic!("control failure must not probe surface"))
-                .with_owner_record(|_| panic!("not startup"))
                 .with_pid_alive(|_| true)
-                .with_posix_owner_live(|_| OwnerAttestation {
+                .with_owner_record(|_| OwnerAttestation {
                     process: ProcessObservation::Live(Attested::Incarnation),
                     control: match &control {
                         ControlAttestation::Changed(r) => ControlAttestation::Changed(r.clone()),
@@ -800,7 +788,6 @@ fn changed_live_control_refuses_and_reused_owner_requires_surface_absence() {
                     },
                     pid_alive: Some(true),
                 })
-                .with_resumable(|| Ok(false))
                 .with_proof(|| panic!("failed initial control"))
                 .with_attest(|| panic!("failed initial control"))
                 .with_group_gone(|_| panic!("not teardown"))
@@ -811,14 +798,12 @@ fn changed_live_control_refuses_and_reused_owner_requires_surface_absence() {
     let deadline = crate::native::session::close::budget::close_deadline();
     let result = TestObservation::on_records(dir.path(), "session-owner123", &surface, deadline)
         .with_presence(|| Ok(false))
-        .with_owner_record(|_| panic!("not startup"))
         .with_pid_alive(|_| false)
-        .with_posix_owner_live(|_| OwnerAttestation {
+        .with_owner_record(|_| OwnerAttestation {
             process: ProcessObservation::Gone(Gone::Reused("birth".into())),
             control: ControlAttestation::NotRecorded,
             pid_alive: Some(false),
         })
-        .with_resumable(|| Ok(false))
         .with_proof(|| panic!("reused"))
         .with_attest(|| panic!("reused"))
         .with_group_gone(|_| panic!("reused"))
@@ -863,12 +848,8 @@ fn r1_c8_reused_birth_resumes_only_through_exact_intent_at_authority_seam() {
                     assert!(!intent);
                     Ok(false)
                 })
-                .with_owner_record(|_| panic!("not startup"))
                 .with_pid_alive(|_| true)
-                .with_posix_owner_live(observe)
-                .with_resumable(|| {
-                    session::close::terminal_close_resumable_with(&store, &surface, true, observe)
-                })
+                .with_owner_record(observe)
                 .with_proof(|| panic!("not live owner"))
                 .with_attest(|| panic!("not live owner"))
                 .with_group_gone(|_| panic!("not teardown"))
@@ -910,7 +891,7 @@ fn teardown_deadline_expiry_at_each_check() {
             },
             deadline,
         );
-        let intent = session::close::terminal_teardown_intent(&store, &surface)
+        let intent = session::close::terminal_teardown_intent(&store, &surface, &|| store.owner())
             .unwrap()
             .is_some();
         // (expired, attestations, intent recorded, stops)
@@ -1061,7 +1042,7 @@ fn fixture_shell(live: NativeProcessIdentity) -> NativeProcessIdentity {
 // What the intent record says when the stop runs: none, a close intent, or a teardown
 // intent with its group.
 fn recorded_intent(store: &Store, surface: &TerminalSession) -> String {
-    match session::close::terminal_teardown_intent(store, surface).unwrap() {
+    match session::close::terminal_teardown_intent(store, surface, &|| store.owner()).unwrap() {
         Some(teardown) => format!("teardown intent {}", teardown.process_group),
         None if store
             .record(CoreRecord::TerminalCloseIntent)

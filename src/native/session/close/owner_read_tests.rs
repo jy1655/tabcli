@@ -165,8 +165,9 @@ fn teardown_intent_reads_a_linked_owner_record() {
     let handle = attested_session_with_intent(directory.path(), true);
     let owner = Reader::open_unchecked(directory.path()).owner().unwrap();
     write_damaged_owner(directory.path(), &owner, Damaged::Linked);
+    let reader = Reader::open_unchecked(directory.path());
     let observed = outcome(
-        terminal_teardown_intent(&Reader::open_unchecked(directory.path()), &handle)
+        terminal_teardown_intent(&reader, &handle, &|| reader.owner())
             .map(|t| t.map(|t| t.process_group)),
     );
     assert_eq!(
@@ -201,19 +202,24 @@ fn close_intent_owner_read_answers_for_each_damaged_shape() {
     }
 }
 
-// The close authority's presence check, read before the launch record and status.
+// The Owner reading the close authority judges: absent, or the read policy's error.
 #[cfg(target_os = "macos")]
 #[test]
-fn close_authority_owner_presence_answers_for_each_damaged_shape() {
-    use crate::native::terminal::close_authority::{CloseObservation, Production};
+fn close_authority_owner_reading_answers_for_each_damaged_shape() {
+    use crate::native::terminal::close_authority::{CloseObservation, OwnerReading, Production};
     let directory = tempfile::tempdir().unwrap();
     let handle = attested_session_with_intent(directory.path(), false);
     let deadline = budget::close_deadline();
-    let present = |directory: &Path| {
-        outcome(Production::new(directory, "session-owner123", &handle, deadline).owner_present())
-    };
+    let present =
+        |directory: &Path| match Production::new(directory, "session-owner123", &handle, deadline)
+            .read_owner()
+        {
+            OwnerReading::Absent(_) => "absent".to_owned(),
+            OwnerReading::Unreadable(error) => format!("error {error:#}"),
+            other => format!("{other:?}"),
+        };
     fs::remove_file(owner_path(directory.path())).unwrap();
-    assert_eq!(present(directory.path()), "ok false");
+    assert_eq!(present(directory.path()), "absent");
     for &damaged in DAMAGED {
         let path = owner_path(directory.path());
         let _ = fs::remove_dir(&path);
