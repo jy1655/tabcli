@@ -163,6 +163,7 @@ impl InProcessHelper {
             stdout.extend_from_slice(screen_output(&self.screen)?.as_bytes());
             return Ok(());
         }
+        assert_ne!(self.phase, 0, "expired input reached the console helper");
         self.calls += 1;
         let stale = self.calls == self.phase;
         let store = Store::open_unchecked(&self.directory);
