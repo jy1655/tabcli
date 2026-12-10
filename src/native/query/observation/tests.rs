@@ -104,7 +104,7 @@ fn partial_observation_keeps_lock_failures_local_and_tombstone_reads_lazy() {
                 judgment::Hold::Unreadable("lock attempt 2".into())
             );
         }
-        assert!(!observed.evidence.owner.unreadable());
+        assert!(!observed.evidence.owner.record.unreadable());
         assert!(!matches!(
             observed.surface,
             judgment::Surface::Unreadable { .. }
@@ -226,7 +226,7 @@ fn damage_keeps_inspect_and_doctor_failure_scopes() {
                     assert_eq!(inspect["latest_result"]["request_state"], "completed");
                 }
                 "owner" => {
-                    assert!(observation.evidence.owner.unreadable());
+                    assert!(observation.evidence.owner.record.unreadable());
                     assert!(inspect.is_ok());
                     assert_eq!(reason(&checks, "owner"), "owner_unreadable");
                 }

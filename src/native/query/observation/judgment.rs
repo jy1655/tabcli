@@ -11,6 +11,7 @@ use crate::native::session::owner::{
 use crate::native::session::snapshot::Snapshot;
 use crate::native::session::{self, OwnerObservation, SessionState, SessionStatus, launch};
 use crate::native::terminal::TerminalKind;
+use crate::native::terminal::foreign::OwnerEvidence;
 use crate::native::terminal::ownership::{NativeSessionOwner, OwnerBinding};
 use anyhow::Result;
 use serde_json::Value;
@@ -70,8 +71,29 @@ impl Observers<'static> {
     };
 }
 
-/// Judges one observation of the Owner record. Reads no record and takes no lock.
-pub(in crate::native) fn owner(record: &OwnerRecord, observers: &Observers<'_>) -> OwnerJudgment {
+/// Judges one read of the Owner record. A Copy's record keeps its binding; its process is not
+/// looked up: its attestation is Unknown with the Copy's refusal and no PID observation, so no
+/// renderer concludes a liveness or a death from it. Reads no record and takes no lock.
+pub(in crate::native) fn owner(
+    evidence: &OwnerEvidence,
+    observers: &Observers<'_>,
+) -> OwnerJudgment {
+    match evidence.copy {
+        Some(copy) => owner_record(
+            &evidence.record,
+            &Observers {
+                attest: &|_| OwnerAttestation {
+                    process: ProcessObservation::Unknown(copy.observation_refusal().to_string()),
+                    control: ControlAttestation::NotRecorded,
+                    pid_alive: None,
+                },
+            },
+        ),
+        None => owner_record(&evidence.record, observers),
+    }
+}
+
+fn owner_record(record: &OwnerRecord, observers: &Observers<'_>) -> OwnerJudgment {
     match record {
         OwnerRecord::Absent => OwnerJudgment::Absent,
         OwnerRecord::Unreadable(error) => OwnerJudgment::Unreadable(format!("{error:#}")),
@@ -509,7 +531,7 @@ impl Judgments {
         let surface = self::surface(&evidence.surface, session);
         let unreadable = unreadable_parts(
             &evidence.held,
-            &evidence.owner,
+            &evidence.owner.record,
             &surface,
             resumed_from,
             request_index.as_ref(),
@@ -657,8 +679,10 @@ pub(in crate::native) mod tests {
     /// Evidence with every auxiliary record readable and absent.
     pub(in crate::native) fn evidence() -> SessionEvidence {
         SessionEvidence {
-            copy: None,
-            owner: OwnerRecord::Absent,
+            owner: OwnerEvidence {
+                record: OwnerRecord::Absent,
+                copy: None,
+            },
             held: Ok(false),
             close_tombstone: None,
             surface: SurfaceRecord::Active(Ok(None)),
@@ -773,7 +797,10 @@ pub(in crate::native) mod tests {
         ];
         for (index, (make, verdict, expected, gone)) in rows.into_iter().enumerate() {
             let judgment = owner(
-                &record(Some(SESSION)),
+                &OwnerEvidence {
+                    record: record(Some(SESSION)),
+                    copy: None,
+                },
                 &Observers {
                     attest: &|_| make(),
                 },
@@ -851,7 +878,10 @@ pub(in crate::native) mod tests {
             for binding in [None, Some("session-other")] {
                 let attested = std::cell::Cell::new(0);
                 let judgment = owner(
-                    &record(binding),
+                    &OwnerEvidence {
+                        record: record(binding),
+                        copy: None,
+                    },
                     &Observers {
                         attest: &|owner| {
                             assert_eq!(owner.managed_session_id.as_deref(), binding);
@@ -900,10 +930,14 @@ pub(in crate::native) mod tests {
                 ]),
             ),
         ] {
+            let read = OwnerEvidence {
+                record: read,
+                copy: None,
+            };
             let judgment = owner(&read, &unobserved);
             assert!(
                 matches!(
-                    (&read, &judgment),
+                    (&read.record, &judgment),
                     (OwnerRecord::Absent, OwnerJudgment::Absent)
                         | (
                             OwnerRecord::Unreadable(_) | OwnerRecord::Malformed { .. },
@@ -1424,7 +1458,14 @@ pub(in crate::native) mod tests {
         let readable = evidence();
         let surface = Surface::Missing;
         assert!(
-            unreadable_parts(&readable.held, &readable.owner, &surface, &Ok(None), None).is_empty()
+            unreadable_parts(
+                &readable.held,
+                &readable.owner.record,
+                &surface,
+                &Ok(None),
+                None
+            )
+            .is_empty()
         );
         let unreadable_owner = OwnerRecord::Unreadable(error("owner"));
         let resumed: Result<Option<ResumedFrom>> = Err(error("resumed_from"));
@@ -1436,7 +1477,7 @@ pub(in crate::native) mod tests {
             (
                 "hold",
                 &Err(error("hold")),
-                &readable.owner,
+                &readable.owner.record,
                 &surface,
                 &Ok(None),
                 None,
@@ -1454,7 +1495,7 @@ pub(in crate::native) mod tests {
             (
                 "surface record",
                 &readable.held,
-                &readable.owner,
+                &readable.owner.record,
                 &Surface::Unreadable {
                     source: SurfaceSource::ActiveHandle,
                     reason: "x".into(),
@@ -1466,7 +1507,7 @@ pub(in crate::native) mod tests {
             (
                 "unconsumed tombstone",
                 &readable.held,
-                &readable.owner,
+                &readable.owner.record,
                 &Surface::Closed { consumed: false },
                 &Ok(None),
                 None,
@@ -1475,7 +1516,7 @@ pub(in crate::native) mod tests {
             (
                 "consumed tombstone is readable",
                 &readable.held,
-                &readable.owner,
+                &readable.owner.record,
                 &Surface::Closed { consumed: true },
                 &Ok(None),
                 None,
@@ -1484,7 +1525,7 @@ pub(in crate::native) mod tests {
             (
                 "resumed_from",
                 &readable.held,
-                &readable.owner,
+                &readable.owner.record,
                 &surface,
                 &resumed,
                 None,
@@ -1493,7 +1534,7 @@ pub(in crate::native) mod tests {
             (
                 "request index",
                 &readable.held,
-                &readable.owner,
+                &readable.owner.record,
                 &surface,
                 &Ok(None),
                 Some(&index),

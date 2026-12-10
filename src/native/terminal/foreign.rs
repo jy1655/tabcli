@@ -128,6 +128,29 @@ pub(in crate::native) struct SurfaceRecords {
     pub(in crate::native) marker: Result<Option<record::ConsumptionMarker>>,
 }
 
+/// One read of a Session's Owner record and of the records that can show a Copy (CONTEXT.md
+/// Copy). A Copy has no local owner liveness: no reader attests its recorded process here,
+/// whatever the Owner record holds.
+pub(in crate::native) struct OwnerEvidence {
+    pub(in crate::native) record: OwnerRecord,
+    pub(in crate::native) copy: Option<CopyEvidence>,
+}
+
+impl OwnerEvidence {
+    /// Reads the Owner record, then the active handle and the consumption marker, once each.
+    pub(in crate::native) fn read(reader: &Reader) -> Self {
+        Self::read_with_surfaces(reader).0
+    }
+
+    /// `read`, also returning the surface records it judged, for a caller that renders them.
+    pub(in crate::native) fn read_with_surfaces(reader: &Reader) -> (Self, SurfaceRecords) {
+        let record = owner::observe(reader);
+        let surfaces = SurfaceRecords::read(reader);
+        let copy = surfaces.evidence(reader, &record);
+        (Self { record, copy }, surfaces)
+    }
+}
+
 fn read_marker(reader: &Reader) -> Result<Option<record::ConsumptionMarker>> {
     reader
         .record(CoreRecord::TerminalClosed)

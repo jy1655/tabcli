@@ -4,7 +4,6 @@ use super::*;
 use crate::native::args::{option_value, parse_timeout, set_flag_once, set_once};
 use crate::native::clock::{Clock, SystemClock};
 use crate::native::failure_kind::FailureKind;
-use crate::native::session;
 use crate::native::session::primitives::valid_session_id;
 use observation::judgment;
 
@@ -165,11 +164,8 @@ pub(super) fn pending_owner(
     reader: &Reader,
     observers: &judgment::Observers<'_>,
 ) -> judgment::OwnerJudgment {
-    let owner = session::owner::observe(reader);
-    if crate::native::terminal::foreign::SurfaceRecords::read(reader)
-        .evidence(reader, &owner)
-        .is_some()
-    {
+    let owner = crate::native::terminal::foreign::OwnerEvidence::read(reader);
+    if owner.copy.is_some() {
         return judgment::OwnerJudgment::Absent;
     }
     judgment::owner(&owner, observers)

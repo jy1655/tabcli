@@ -54,14 +54,14 @@ impl PartialObservation {
 /// Hold, Owner and Surface records are separate observations from the four lifecycle records.
 /// They remain readable when the lifecycle records cannot form a consistent Observation.
 pub(in crate::native) struct SessionEvidence {
-    /// The Owner record judged against the session whose directory was read.
-    pub(in crate::native) owner: session::owner::OwnerRecord,
+    /// The Owner record judged against the session whose directory was read, with the
+    /// records that can show a Copy.
+    pub(in crate::native) owner: terminal::foreign::OwnerEvidence,
     pub(in crate::native) held: Result<bool>,
     /// The session close tombstone, read for a held session only: the hold release gate
     /// is its one reader. None when it was not read.
     pub(in crate::native) close_tombstone: Option<Result<Option<SessionStatus>>>,
     pub(in crate::native) surface: SurfaceRecord,
-    pub(in crate::native) copy: Option<terminal::foreign::CopyEvidence>,
     /// Made on the first request and kept for this Observation (D21).
     pub(in crate::native) owner_judgment: OnceCell<OwnerJudgment>,
     /// Judged on the first request and kept for this Observation (D21).
@@ -106,14 +106,11 @@ pub(in crate::native) type SurfaceProbe<'a> =
 
 impl SessionEvidence {
     pub(in crate::native) fn read(reader: &Reader, held: Result<bool>) -> Self {
-        let owner = session::owner::observe(reader);
-        let records = terminal::foreign::SurfaceRecords::read(reader);
-        let copy = records.evidence(reader, &owner);
+        let (owner, records) = terminal::foreign::OwnerEvidence::read_with_surfaces(reader);
         let surface = SurfaceRecord::from_records(reader, records);
         // An interrupted close can have its tombstone before status.json catches up.
         let close_tombstone = matches!(held, Ok(true)).then(|| reader.closed_if_present());
         Self {
-            copy,
             close_tombstone,
             held,
             owner,
@@ -183,7 +180,8 @@ impl SessionEvidence {
         &self,
         observers: &judgment::Observers<'_>,
     ) -> Option<&OwnerJudgment> {
-        self.copy
+        self.owner
+            .copy
             .is_none()
             .then(|| self.judge_owner_with(observers))
     }
@@ -192,21 +190,8 @@ impl SessionEvidence {
         &self,
         observers: &judgment::Observers<'_>,
     ) -> &OwnerJudgment {
-        self.owner_judgment.get_or_init(|| match self.copy {
-            Some(copy) => judgment::owner(
-                &self.owner,
-                &judgment::Observers {
-                    attest: &|_| session::owner::OwnerAttestation {
-                        process: crate::native::process_identity::ProcessObservation::Unknown(
-                            copy.observation_refusal().to_string(),
-                        ),
-                        control: session::owner::ControlAttestation::NotRecorded,
-                        pid_alive: None,
-                    },
-                },
-            ),
-            None => judgment::owner(&self.owner, observers),
-        })
+        self.owner_judgment
+            .get_or_init(|| judgment::owner(&self.owner, observers))
     }
 }
 
