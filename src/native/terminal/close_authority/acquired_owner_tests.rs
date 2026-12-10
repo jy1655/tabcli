@@ -501,11 +501,13 @@ fn a_teardown_stops_no_owner_when_the_owner_record_changed_after_the_read() {
             )
         },
     );
-    assert_eq!(
-        result.map_err(|error| format!("{error:#}")),
-        Err(CHANGED.to_owned())
+    let result = result.map_err(|error| format!("{error:#}"));
+    assert!(
+        stops.borrow().is_empty(),
+        "stopped {:?}: {result:?}",
+        stops.borrow()
     );
-    assert!(stops.borrow().is_empty());
+    assert_eq!(result, Err(CHANGED.to_owned()));
     assert!(
         store
             .record(CoreRecord::TerminalCloseIntent)
