@@ -730,7 +730,7 @@ fn failed_start_shortcut_refuses_an_unbound_owner() {
     row.owner.as_mut().unwrap().managed_session_id = None;
     row.check(
         Ok(TerminalCloseAuthority::Absent),
-        &with(&FAILED_START[..5], &["presence"]),
+        &with(&FAILED_START[..4], &["presence"]),
     );
 }
 

@@ -811,11 +811,13 @@ fn changed_live_control_refuses_and_reused_owner_requires_surface_absence() {
     assert_eq!(result.unwrap(), TerminalCloseAuthority::Absent);
 }
 
+// A Ghostty surface outlives its owner, so a close intent can resume its close; an iTerm2 one
+// does not, and never resumes (`iterm_recorded_close_intent_does_not_resume`).
 #[test]
 fn r1_c8_reused_birth_resumes_only_through_exact_intent_at_authority_seam() {
     use crate::native::session::owner::{OwnerObservers, attest_owner_with};
     for intent in [false, true] {
-        let (dir, owner, surface, _) = fixture(terminal::TerminalKind::Iterm2);
+        let (dir, owner, surface, _) = fixture(terminal::TerminalKind::Ghostty);
         let store = Store::open_unchecked(dir.path());
         if intent {
             session::close::record_terminal_close_intent(
