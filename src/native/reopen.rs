@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+mod cleanup_tests;
 mod gate;
 mod reservation;
 use gate::reopen_refusal;

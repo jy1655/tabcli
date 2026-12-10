@@ -108,6 +108,15 @@ impl ScriptedHerdrCore {
         surface
     }
 
+    /// Forgets the launch's terminal, as its removal by someone else would: the core then
+    /// answers `not_found` for its address.
+    pub(in crate::native) fn remove_launch(&self) {
+        self.terminals
+            .lock()
+            .unwrap()
+            .retain(|terminal| terminal["address"] != ADDRESS);
+    }
+
     /// Whether this core still holds the launch's terminal.
     pub(in crate::native) fn holds_launch(&self) -> bool {
         self.terminals
