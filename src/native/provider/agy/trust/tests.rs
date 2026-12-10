@@ -571,7 +571,14 @@ fn the_session_only_setting_stands_for_the_store_entry_but_not_for_the_log_line(
         &serde_json::json!({"state": "verified", "applied": APPLIED_MARKER}),
     )
     .unwrap();
-    let outcome = gate().0.unwrap_err();
+    let mut clock = FakeClock::new(start);
+    let outcome =
+        wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, &mut || {
+            workspace_trust_missing(&workspace, &env, &directory)
+        })
+        .unwrap_err()
+        .to_string();
+    assert_eq!(clock.slept, wait);
     assert!(
         outcome.contains("Agy's trust evidence could not be read"),
         "{outcome}"

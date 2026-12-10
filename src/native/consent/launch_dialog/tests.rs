@@ -725,6 +725,109 @@ fn older_agy(yolo: bool) -> Consented {
     c
 }
 
+#[test]
+fn agy_session_consent_applied_states_keep_the_schema_one_bytes() {
+    use super::super::record::{apply_option, option_unavailable};
+    use super::super::store::{Evidence, Identity, identity};
+    use serde::Serialize;
+    use serde_json::{Value, json};
+
+    #[derive(Serialize)]
+    struct LegacyAssessment<'a> {
+        schema: u32,
+        identity: &'a Identity,
+        source: Evidence,
+        state: &'static str,
+        detail: &'static str,
+        applied: Option<&'a str>,
+    }
+
+    let assert_record = |c: &Consented, applied| {
+        let expected = LegacyAssessment {
+            schema: 1,
+            identity: &identity(&c.workspace).unwrap(),
+            source: Evidence {
+                provider: "pi".into(),
+                store: c.stores.pi.clone(),
+                key: native_key(&c.workspace).unwrap(),
+            },
+            state: "verified",
+            detail: "Exact provider trust and canonical directory identity verified. Tool permissions are unchanged.",
+            applied,
+        };
+        let bytes = fs::read(c.directory.join(SESSION_FILE)).unwrap();
+        let mut parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["identity"], json!(expected.identity));
+        assert_eq!(parsed["source"], json!(expected.source));
+        assert_eq!(bytes, serde_json::to_vec_pretty(&expected).unwrap());
+        parsed["identity"] = json!("fixture-identity");
+        parsed["source"]["store"] = json!("fixture-store");
+        parsed["source"]["key"] = json!("fixture-key");
+        assert_eq!(
+            parsed,
+            json!({
+                "schema": 1,
+                "identity": "fixture-identity",
+                "source": {"provider": "pi", "store": "fixture-store", "key": "fixture-key"},
+                "state": "verified",
+                "detail": "Exact provider trust and canonical directory identity verified. Tool permissions are unchanged.",
+                "applied": applied
+            })
+        );
+    };
+
+    let target = FirstPartyCli::Agy;
+    let c = consented(target, false);
+    assert_record(&c, None);
+    let settings = c.directory.join("agy-session-trust-fixture.json");
+    let key = native_key(&c.workspace).unwrap();
+    let setting = serde_json::to_vec(&json!({"trustedWorkspaces": [key]})).unwrap();
+    write_private(&settings, &setting).unwrap();
+    apply_option(
+        &c.directory,
+        target,
+        "agy-settings-override",
+        &c.workspace,
+        Some((&settings, &setting)),
+    )
+    .unwrap();
+    assert_record(&c, Some("agy-settings-override"));
+
+    for sent in [true, false] {
+        let c = consented(target, false);
+        option_unavailable(&c.directory).unwrap();
+        assert_record(&c, Some("launch-option-unavailable"));
+        let outcome = c.complete(
+            target,
+            provider::launch_dialog(target),
+            &mut FakeClock::new(Instant::now()),
+            &mut scripted(
+                GuardedKey::Taken,
+                || Ok(agy_dialog(&c.workspace)),
+                || {
+                    assert_record(&c, Some("workspace-dialog-response-pending"));
+                    if sent {
+                        write_json_atomic(
+                            &c.stores.agy,
+                            &json!({"trustedWorkspaces": [native_key(&c.workspace).unwrap()]}),
+                        )?;
+                        Ok(true)
+                    } else {
+                        Err(anyhow::Error::new(terminal::StaleDialogClaim))
+                    }
+                },
+            ),
+        );
+        if sent {
+            outcome.unwrap();
+            assert_record(&c, Some("provider-workspace-dialog"));
+        } else {
+            assert!(format!("{:#}", outcome.unwrap_err()).ends_with("no response sent"));
+            assert_record(&c, Some("launch-option-unavailable"));
+        }
+    }
+}
+
 // An Agy launch that did not apply its setting and did not record
 // it as unavailable (an inconclusive version, a refused or unreadable check) never falls back
 // to the guarded key, on any surface. Only a positively older Agy takes it.

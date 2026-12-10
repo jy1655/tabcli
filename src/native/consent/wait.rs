@@ -151,156 +151,171 @@ fn wait_for_native_trust_authorized_with(
 
 #[cfg(test)]
 mod tests {
-    use super::super::authority::{Consented, Refusal};
-    use super::super::record::SESSION_FILE;
-    use super::super::tests::{session, setup, trust_pi};
+    use super::super::record::{SESSION_FILE, apply_option, assess_with, record};
+    use super::super::store::native_key;
+    use super::super::tests::{Fixture, session, setup, trust_pi};
     use super::*;
-
-    // An authority result with `applied` recorded and a yes or a refusal.
-    fn found(applied: &str, consented: bool) -> Authority {
-        Authority {
-            applied: Some(applied.to_owned()),
-            verdict: if consented {
-                Ok(Consented::Exact)
-            } else {
-                Err(Refusal {
-                    reason: "refused".into(),
-                    unreadable: false,
-                })
-            },
-        }
-    }
     use crate::native::clock::FakeClock;
-    use crate::native::session::primitives::write_json_atomic;
+    use crate::native::session::primitives::{write_json_atomic, write_private};
     use std::fs;
 
-    #[test]
-    fn native_trust_rejects_absent_and_unregistered_markers() {
-        let (_temp, workspace, fixture) = setup();
-        let (_root, directory) = session(&workspace, "awaiting-initial-input");
-        for applied in [
-            serde_json::Value::Null,
-            serde_json::json!("unregistered"),
-            serde_json::json!(42),
-        ] {
-            write_json_atomic(
-                &directory.join(SESSION_FILE),
-                &serde_json::json!({"applied": applied}),
-            )
-            .unwrap();
-            for target in [
-                FirstPartyCli::Codex,
-                FirstPartyCli::Claude,
-                FirstPartyCli::Agy,
-                FirstPartyCli::Pi,
-            ] {
-                let mut asked = false;
-                let error = wait_for_native_trust_authorized_with(
-                    &directory,
-                    target,
-                    Instant::now(),
-                    &fixture.env,
-                    &mut || {
-                        asked = true;
-                        false
-                    },
-                    &mut || panic!("unregistered marker cannot authorize"),
-                )
-                .unwrap_err();
-                assert!(asked);
-                assert_eq!(error.to_string(), NATIVE_TRUST_TIMEOUT);
-            }
-        }
+    const CODEX: FirstPartyCli = FirstPartyCli::Codex;
+    const CODEX_MARKER: &str = "codex-config-override";
+
+    fn recorded_option(
+        directory: &Path,
+        workspace: &Path,
+        fixture: &Fixture,
+        target: FirstPartyCli,
+        marker: &'static str,
+    ) {
+        let assessed = assess_with(directory.parent().unwrap(), workspace, &fixture.env).unwrap();
+        assert_eq!(assessed.state, "verified");
+        record(directory, &assessed).unwrap();
+        apply_option(directory, target, marker, workspace, None).unwrap();
     }
-    // Only the target's own marker, confirmed in the one typed
-    // authority result together with its yes, opens the gate; another adapter's marker is
-    // not asked about and opens nothing.
+
+    fn trust_codex(fixture: &Fixture, workspace: &Path) {
+        let key = serde_json::to_string(&native_key(workspace).unwrap()).unwrap();
+        write_private(
+            &fixture.codex,
+            format!("[projects.{key}]\ntrust_level = \"trusted\"\n").as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            provider::workspace_trust(CODEX, workspace, &fixture.env, None),
+            Ok(Trust::Trusted(_))
+        ));
+    }
+
     #[test]
-    fn native_trust_accepts_only_the_targets_own_marker_with_its_authority() {
+    fn native_trust_leaves_independent_evidence_available_without_its_marker() {
         let (_temp, workspace, fixture) = setup();
         let (_root, directory) = session(&workspace, "awaiting-initial-input");
-        for marker in [
-            "codex-config-override",
+        trust_pi(&fixture, &workspace);
+        let wait = |ready: &mut dyn FnMut() -> bool| {
+            wait_for_native_trust_with(&directory, CODEX, Instant::now(), &fixture.env, ready)
+        };
+        wait(&mut || true).unwrap();
+        recorded_option(
+            &directory,
+            &workspace,
+            &fixture,
+            FirstPartyCli::Pi,
             "pi-approve-once",
-            "agy-settings-override",
-        ] {
-            write_json_atomic(
-                &directory.join(SESSION_FILE),
-                &serde_json::json!({"applied": marker}),
-            )
-            .unwrap();
-            for target in [
-                FirstPartyCli::Codex,
-                FirstPartyCli::Claude,
-                FirstPartyCli::Agy,
-                FirstPartyCli::Pi,
-            ] {
-                let label = format!("{marker} {target:?}");
-                let wait =
-                    |ready: &mut dyn FnMut() -> bool,
-                     authority: &mut dyn FnMut() -> Result<Authority>| {
-                        wait_for_native_trust_authorized_with(
-                            &directory,
-                            target,
-                            Instant::now(),
-                            &fixture.env,
-                            ready,
-                            authority,
-                        )
-                    };
-                if provider::applied_marker(target) != Some(marker) {
-                    let mut asked = false;
-                    let error = wait(
-                        &mut || {
-                            asked = true;
-                            false
-                        },
-                        &mut || panic!("{label}: another adapter's marker is not asked about"),
-                    )
-                    .unwrap_err();
-                    assert!(asked, "{label}");
-                    assert_eq!(error.to_string(), NATIVE_TRUST_TIMEOUT, "{label}");
-                    continue;
-                }
-                let mut authorizations = 0;
-                wait(
-                    &mut || panic!("{label}: the authorized marker short circuits"),
-                    &mut || {
-                        authorizations += 1;
-                        Ok(found(marker, true))
-                    },
-                )
-                .unwrap();
-                assert_eq!(authorizations, 1, "{label}");
-                for refused in [found(marker, false), found("another-marker", true)] {
-                    let error = wait(&mut || false, &mut || Ok(refused.clone())).unwrap_err();
-                    assert_eq!(error.to_string(), NATIVE_TRUST_TIMEOUT, "{label}");
-                    // A refusal still permits the adapter's independent readiness evidence.
-                    wait(&mut || true, &mut || Ok(refused.clone())).unwrap();
-                }
-                let error = wait(
-                    &mut || panic!("{label}: an authority error precedes ready"),
-                    &mut || bail!("authority error"),
-                )
-                .unwrap_err();
-                assert_eq!(error.to_string(), "authority error", "{label}");
+        );
+        assert_eq!(
+            wait(&mut || false).unwrap_err().to_string(),
+            NATIVE_TRUST_TIMEOUT
+        );
+        wait(&mut || true).unwrap();
+        for applied in [serde_json::json!("unregistered"), serde_json::json!(42)] {
+            let path = directory.join(SESSION_FILE);
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            value["applied"] = applied;
+            write_json_atomic(&path, &value).unwrap();
+            assert_eq!(
+                wait(&mut || false).unwrap_err().to_string(),
+                NATIVE_TRUST_TIMEOUT
+            );
+            wait(&mut || true).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_trust_requires_current_consent_for_its_recorded_option() {
+        let (_temp, workspace, fixture) = setup();
+        let (_root, directory) = session(&workspace, "awaiting-initial-input");
+        trust_pi(&fixture, &workspace);
+        recorded_option(&directory, &workspace, &fixture, CODEX, CODEX_MARKER);
+        let wait = |ready: &mut dyn FnMut() -> bool| {
+            wait_for_native_trust_with(&directory, CODEX, Instant::now(), &fixture.env, ready)
+        };
+        wait(&mut || panic!("consented option precedes composer")).unwrap();
+        fs::remove_file(&fixture.pi).unwrap();
+        assert_eq!(
+            wait(&mut || false).unwrap_err().to_string(),
+            NATIVE_TRUST_TIMEOUT
+        );
+        wait(&mut || true).unwrap();
+        trust_codex(&fixture, &workspace);
+        wait(&mut || panic!("exact store trust precedes composer and deadline")).unwrap();
+    }
+
+    #[test]
+    fn native_trust_rechecks_the_marker_with_the_authority_verdict() {
+        let (_temp, workspace, fixture) = setup();
+        trust_pi(&fixture, &workspace);
+        for composer_ready in [false, true] {
+            let (_root, directory) = session(&workspace, "awaiting-initial-input");
+            recorded_option(&directory, &workspace, &fixture, CODEX, CODEX_MARKER);
+            let mut composer_calls = 0;
+            let outcome = wait_for_native_trust_authorized_with(
+                &directory,
+                CODEX,
+                Instant::now(),
+                &fixture.env,
+                &mut || {
+                    composer_calls += 1;
+                    composer_ready
+                },
+                &mut || {
+                    apply_option(
+                        &directory,
+                        FirstPartyCli::Pi,
+                        "pi-approve-once",
+                        &workspace,
+                        None,
+                    )?;
+                    let found = authority(&directory, CODEX, &fixture.env)?;
+                    assert!(found.verdict.is_ok());
+                    Ok(found)
+                },
+            );
+            assert_eq!(composer_calls, 1);
+            if composer_ready {
+                outcome.unwrap();
+            } else {
+                assert_eq!(outcome.unwrap_err().to_string(), NATIVE_TRUST_TIMEOUT);
             }
         }
     }
+
+    #[test]
+    fn native_trust_propagates_partial_own_marker_before_store_or_composer() {
+        let (_temp, workspace, fixture) = setup();
+        let (_root, directory) = session(&workspace, "awaiting-initial-input");
+        trust_codex(&fixture, &workspace);
+        write_json_atomic(
+            &directory.join(SESSION_FILE),
+            &serde_json::json!({"applied": CODEX_MARKER}),
+        )
+        .unwrap();
+        let error = wait_for_native_trust_with(
+            &directory,
+            CODEX,
+            Instant::now(),
+            &fixture.env,
+            &mut || panic!("decode error precedes composer"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "missing field `schema` at line 3 column 1"
+        );
+    }
+
     #[test]
     fn native_trust_ended_status_precedes_marker_store_and_ready() {
         let (_temp, workspace, fixture) = setup();
-        trust_pi(&fixture, &workspace);
+        trust_codex(&fixture, &workspace);
         for state in ["closed", "failed", "exited"] {
             let (_root, directory) = session(&workspace, state);
-            write_json_atomic(
-                &directory.join(SESSION_FILE),
-                &serde_json::json!({"applied": "pi-approve-once"}),
-            )
-            .unwrap();
+            recorded_option(&directory, &workspace, &fixture, CODEX, CODEX_MARKER);
             let error = wait_for_native_trust_authorized_with(
                 &directory,
-                FirstPartyCli::Pi,
+                CODEX,
                 Instant::now(),
                 &fixture.env,
                 &mut || panic!("ready after ended"),
@@ -315,77 +330,7 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn native_trust_checks_store_then_ready_before_expired_deadline() {
-        let (_temp, workspace, fixture) = setup();
-        let (_root, directory) = session(&workspace, "awaiting-initial-input");
-        let mut ready_calls = 0;
-        wait_for_native_trust_authorized_with(
-            &directory,
-            FirstPartyCli::Pi,
-            Instant::now(),
-            &fixture.env,
-            &mut || {
-                ready_calls += 1;
-                true
-            },
-            &mut || panic!("no marker"),
-        )
-        .unwrap();
-        assert_eq!(ready_calls, 1);
-        trust_pi(&fixture, &workspace);
-        wait_for_native_trust_authorized_with(
-            &directory,
-            FirstPartyCli::Pi,
-            Instant::now(),
-            &fixture.env,
-            &mut || panic!("trusted store precedes ready and deadline"),
-            &mut || panic!("no marker"),
-        )
-        .unwrap();
-        // The target's own marker still requires the authority before the already trusted
-        // store.
-        write_json_atomic(
-            &directory.join(SESSION_FILE),
-            &serde_json::json!({"applied": "pi-approve-once"}),
-        )
-        .unwrap();
-        let error = wait_for_native_trust_authorized_with(
-            &directory,
-            FirstPartyCli::Pi,
-            Instant::now(),
-            &fixture.env,
-            &mut || panic!("authorization error precedes ready"),
-            &mut || bail!("authorization before trusted store"),
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "authorization before trusted store");
-        wait_for_native_trust_authorized_with(
-            &directory,
-            FirstPartyCli::Pi,
-            Instant::now(),
-            &fixture.env,
-            &mut || panic!("trusted store precedes ready"),
-            &mut || Ok(found("pi-approve-once", false)),
-        )
-        .unwrap();
-        write_json_atomic(&directory.join(SESSION_FILE), &serde_json::json!({})).unwrap();
-        write_json_atomic(&fixture.pi, &serde_json::json!({})).unwrap();
-        let error = wait_for_native_trust_authorized_with(
-            &directory,
-            FirstPartyCli::Pi,
-            Instant::now(),
-            &fixture.env,
-            &mut || {
-                ready_calls += 1;
-                false
-            },
-            &mut || panic!("no marker"),
-        )
-        .unwrap_err();
-        assert_eq!(ready_calls, 2);
-        assert_eq!(error.to_string(), NATIVE_TRUST_TIMEOUT);
-    }
+
     // Issue #60. The store never lists a workspace whose trust the provider takes from
     // elsewhere, and a launcher went on waiting for a session that had been closed.
     #[test]
