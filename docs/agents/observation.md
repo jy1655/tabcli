@@ -34,9 +34,11 @@
   `AGENT_BRIDGE_NATIVE_SESSION_DIR` removed besides the adapter's removals). A
   provider whose choice does not depend on the version gets no version wording. The report
   keeps its row order.
-- A copied session has unknown local owner liveness in inspect and doctor. Its surface cannot
-  be verified by a doctor probe or either screen binding check. Its launch configuration remains
-  historical evidence and doctor omits local installation, provider-adapter and shell diagnostics.
+- A copied session has unknown local owner liveness in status, inspect, doctor, `wait` and
+  `result --wait`: each renders the Observation's owner Judgment (a wait makes it afresh at each
+  poll), which looks up no process for a copy. Its surface cannot be verified by a doctor probe
+  or either screen binding check. Its launch configuration remains historical evidence and
+  doctor omits local installation, provider-adapter and shell diagnostics.
 - The Windows managed-console presence probe observes the recorded root process. A matching
   creation time and ASCII-case-insensitive executable path prove presence. A confirmed exit or a
   different creation time proves the recorded root is gone. An invalid record, an inspection

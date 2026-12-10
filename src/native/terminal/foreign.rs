@@ -128,6 +128,46 @@ pub(in crate::native) struct SurfaceRecords {
     pub(in crate::native) marker: Result<Option<record::ConsumptionMarker>>,
 }
 
+/// One read of a Session's Owner record and of the records that can show a Copy (CONTEXT.md
+/// Copy). A Copy has no local owner liveness: no reader attests its recorded process here,
+/// whatever the Owner record holds.
+pub(in crate::native) struct OwnerEvidence {
+    pub(in crate::native) record: OwnerRecord,
+    pub(in crate::native) copy: Option<CopyEvidence>,
+}
+
+/// What this machine may look up of a Session's recorded owner.
+#[allow(clippy::large_enum_variant)] // Hands the decoded record on by value, as `OwnerRecord` keeps it.
+pub(in crate::native) enum LocalOwner {
+    /// The records show a Copy: its Owner record is not attested here.
+    Copy,
+    /// The Owner record of a Session whose records show no Copy.
+    Native(OwnerRecord),
+}
+
+impl OwnerEvidence {
+    /// The Copy decision first: a lifecycle caller reaches the record only for a non-Copy.
+    pub(in crate::native) fn local(self) -> LocalOwner {
+        match self.copy {
+            Some(_) => LocalOwner::Copy,
+            None => LocalOwner::Native(self.record),
+        }
+    }
+
+    /// Reads the Owner record, then the active handle and the consumption marker, once each.
+    pub(in crate::native) fn read(reader: &Reader) -> Self {
+        Self::read_with_surfaces(reader).0
+    }
+
+    /// `read`, also returning the surface records it judged, for a caller that renders them.
+    pub(in crate::native) fn read_with_surfaces(reader: &Reader) -> (Self, SurfaceRecords) {
+        let record = owner::observe(reader);
+        let surfaces = SurfaceRecords::read(reader);
+        let copy = surfaces.evidence(reader, &record);
+        (Self { record, copy }, surfaces)
+    }
+}
+
 fn read_marker(reader: &Reader) -> Result<Option<record::ConsumptionMarker>> {
     reader
         .record(CoreRecord::TerminalClosed)

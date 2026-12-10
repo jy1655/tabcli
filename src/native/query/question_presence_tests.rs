@@ -161,6 +161,46 @@ fn a_pending_poll_without_questions_reads_no_question_record() {
     );
 }
 
+// A question wake of a pending copied Request carries the owner object inspect reports.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_question_wake_of_a_copy_carries_the_owner_inspect_reports() {
+    use crate::native::terminal::{TerminalKind, TerminalSession};
+    let root = tempfile::tempdir().unwrap();
+    let (directory, claim) = session(root.path());
+    let receipt = claim.receipt().clone();
+    claim.retain();
+    record(&directory, &receipt, false);
+    let store = Store::open_unchecked(&directory);
+    store
+        .write_terminal(
+            &TerminalSession::new(TerminalKind::Herdr, "bound".into())
+                .with_binding(Some(SESSION.into())),
+        )
+        .unwrap();
+    store
+        .write_owner(&crate::native::session::test_support::copied_owner(SESSION))
+        .unwrap();
+    let address = format!("{SESSION}/{}", receipt.request_id);
+    let before = tree(root.path());
+    let woke = wait::test_value_in(
+        root.path(),
+        &[&address, "--questions"],
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let inspected = inspect_value(&Reader::open_unchecked(&directory), SESSION).unwrap();
+    assert_eq!(tree(root.path()), before, "queries must not write");
+    assert!(woke["ended"].is_null());
+    assert_eq!(woke["question"]["request_state"], "pending");
+    let origin = if cfg!(windows) { "macOS" } else { "Windows" };
+    let owner = json!({"process_alive": null, "identity_matches": null, "error": format!(
+        "This session was recorded on {origin}. Its processes and terminal cannot be verified on this system."
+    )});
+    assert_eq!(woke["question"]["owner"], owner);
+    assert_eq!(inspected["owner"], owner);
+}
+
 #[test]
 fn status_counts_the_focus_request_and_closed_sessions_keep_no_attention() {
     let has_attention = |session: &Value| {

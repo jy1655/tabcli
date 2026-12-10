@@ -104,7 +104,7 @@ fn partial_observation_keeps_lock_failures_local_and_tombstone_reads_lazy() {
                 judgment::Hold::Unreadable("lock attempt 2".into())
             );
         }
-        assert!(!observed.evidence.owner.unreadable());
+        assert!(!observed.evidence.owner.record.unreadable());
         assert!(!matches!(
             observed.surface,
             judgment::Surface::Unreadable { .. }
@@ -226,7 +226,7 @@ fn damage_keeps_inspect_and_doctor_failure_scopes() {
                     assert_eq!(inspect["latest_result"]["request_state"], "completed");
                 }
                 "owner" => {
-                    assert!(observation.evidence.owner.unreadable());
+                    assert!(observation.evidence.owner.record.unreadable());
                     assert!(inspect.is_ok());
                     assert_eq!(reason(&checks, "owner"), "owner_unreadable");
                 }
@@ -799,4 +799,142 @@ fn a_copied_ready_session_refuses_predicted_and_actual_delivery_on_a_native_kind
         Some(crate::native::failure_kind::FailureKind::Unsupported)
     );
     assert_eq!(entries(&fixture.directory), before);
+}
+
+// status, inspect and the waits render the Observation's one owner Judgment of a copy,
+// whatever its Owner record holds: `result --wait` at its timeout while the session is open,
+// and `result --wait` and `wait`'s `ended` when the ended session leaves the request
+// unresolved. doctor keeps its diagnosis of the record's binding. Every renderer is compared
+// before the first mismatch is reported, so one run names each one that differs.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn every_renderer_maps_one_owner_judgment_of_a_copy() {
+    use crate::native::terminal::foreign::CopyEvidence;
+    use crate::native::terminal::ownership::NativeSessionOwner;
+    let id = "session-fault";
+    let foreign_kind = if cfg!(windows) {
+        terminal::TerminalKind::Tmux
+    } else {
+        terminal::TerminalKind::WindowsConsole
+    };
+    let origin = if cfg!(windows) { "macOS" } else { "Windows" };
+    let pid_only = |binding: Option<&str>| NativeSessionOwner {
+        pid: 4242,
+        managed_session_id: binding.map(str::to_owned),
+        ..Default::default()
+    };
+    let mut mismatches = Vec::new();
+    for (shape, doctor_reason, ended) in [
+        ("copied owner", "owner_unverified"),
+        ("no owner record", "owner_unverified"),
+        ("unbound", "owner_unbound_legacy"),
+        ("another session", "owner_session_mismatch"),
+        ("unreadable", "owner_unreadable"),
+    ]
+    .into_iter()
+    .flat_map(|(shape, reason)| [(shape, reason, false), (shape, reason, true)])
+    {
+        let case = format!("{shape}, {}", if ended { "ended" } else { "open" });
+        let fixture = seed_close_fixture(JournaledEventState::Absent);
+        let directory = &fixture.directory;
+        fs::remove_file(directory.join("turn.completion.json")).unwrap();
+        let store = Store::open_unchecked(directory);
+        // The copied owner is the only evidence beside a handle of a kind this OS runs.
+        let kind = if shape == "copied owner" {
+            terminal::TerminalKind::Herdr
+        } else {
+            foreign_kind
+        };
+        store
+            .write_terminal(
+                &terminal::TerminalSession::new(kind, "bound".into()).with_binding(Some(id.into())),
+            )
+            .unwrap();
+        let kind_refusal = || {
+            json!(
+                CopyEvidence::Kind(foreign_kind)
+                    .observation_refusal()
+                    .to_string()
+            )
+        };
+        let error = match shape {
+            "copied owner" => {
+                store
+                    .write_owner(&session::test_support::copied_owner(id))
+                    .unwrap();
+                json!(format!(
+                    "This session was recorded on {origin}. Its processes and terminal cannot be verified on this system."
+                ))
+            }
+            "no owner record" => Value::Null,
+            "unbound" => {
+                store.write_owner(&pid_only(None)).unwrap();
+                kind_refusal()
+            }
+            "another session" => {
+                store.write_owner(&pid_only(Some("session-other"))).unwrap();
+                kind_refusal()
+            }
+            _ => {
+                fs::create_dir(store.record(CoreRecord::Owner).path()).unwrap();
+                let session::owner::OwnerRecord::Unreadable(error) =
+                    session::owner::observe(&store)
+                else {
+                    panic!("a directory is an unreadable Owner record");
+                };
+                json!(format!("{error:#}"))
+            }
+        };
+        if ended {
+            session::update_status(directory, SessionState::Exited, None, None).unwrap();
+        }
+        let reader = Reader::open_unchecked(directory);
+        let root = directory.parent().unwrap();
+        let request = reader.snapshot().unwrap().receipts[0].request_id.clone();
+        let address = format!("{id}/{request}");
+        let before = entries(directory);
+        let inspected = super::super::inspect_value(&reader, id).unwrap();
+        // `result --wait` and `wait`: an open session times out, an ended one returns at once.
+        let result_wait = super::super::wait::one(root, id, &request, Duration::ZERO).unwrap();
+        let wait = super::super::wait::test_value_in(root, &[&address], Duration::ZERO).unwrap();
+        let status = super::super::status::test_value_in(root)["sessions"][0].clone();
+        let (checks, _) = doctor_records(&reader);
+        assert_eq!(entries(directory), before, "{case}");
+        let owner = json!({"process_alive": null, "identity_matches": null, "error": error});
+        let mut renderers = vec![
+            ("inspect", &inspected["owner"]),
+            ("result --wait", &result_wait["owner"]),
+            ("status", &status["owner"]),
+        ];
+        if ended {
+            assert_eq!(result_wait["request_state"], "unresolved", "{case}");
+            assert!(result_wait["timed_out"].is_null(), "{case}");
+            assert_eq!(wait["ended"]["request_state"], "unresolved", "{case}");
+            renderers.push(("wait ended", &wait["ended"]["owner"]));
+        } else {
+            assert_eq!(result_wait["request_state"], "pending", "{case}");
+            assert_eq!(result_wait["timed_out"], true, "{case}");
+            // The multi-address timeout carries no owner object.
+            assert!(
+                wait["ended"].is_null() && wait.get("owner").is_none(),
+                "{case}"
+            );
+        }
+        for (renderer, value) in renderers {
+            if *value != owner {
+                mismatches.push(format!("{case}: {renderer} {value}, expected {owner}"));
+            }
+        }
+        assert!(inspected["owner_process_alive"].is_null(), "{case}");
+        assert!(result_wait["owner_process_alive"].is_null(), "{case}");
+        assert!(
+            status["attention"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("owner_unverified")),
+            "{case}"
+        );
+        assert_eq!(reason(&checks, "owner"), doctor_reason, "{case}");
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

@@ -521,7 +521,7 @@ fn assemble_checks(request: &DoctorRequest, deadline: Instant) -> Result<Diagnos
                 &mut checks,
             );
         }
-        copied_session = evidence.copy.is_some()
+        copied_session = evidence.owner.copy.is_some()
             || evidence
                 .surface_presence
                 .get()
@@ -785,7 +785,7 @@ pub(super) fn record_checks(
                 surface_kind(&observation.evidence),
                 shell_startup::LaterEvidence {
                     owner_recorded: matches!(
-                        observation.evidence.owner,
+                        observation.evidence.owner.record,
                         crate::native::session::owner::OwnerRecord::Recorded(_)
                     ),
                 },

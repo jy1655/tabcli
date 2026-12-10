@@ -145,8 +145,8 @@ pub(super) fn owner_flag(owner: &OwnerJudgment) -> Option<AttentionFlag> {
     }
 }
 
-/// Status's `owner` object: the attestation's projection for a bound record, otherwise
-/// null facts with the reason it carries no attestation of this session's owner.
+/// Status's `owner` object of a native session: the attestation's projection for a bound
+/// record, otherwise null facts with the reason it carries no attestation of this session's owner.
 fn owner_value(owner: &OwnerJudgment) -> OwnerObservation {
     let reason = match owner {
         OwnerJudgment::Bound(_) => return owner.observation(),
@@ -244,18 +244,14 @@ fn result_command(candidate: ResultCandidate, id: &str) -> Option<String> {
 }
 
 fn entry(observed: StatusObservation, id: &str, origin: OriginObservation) -> Value {
-    let local = observed
-        .observation
-        .evidence
-        .repair_owner_with(&judgment::Observers::SYSTEM);
-    let judgment = local.unwrap_or(&OwnerJudgment::Absent);
-    let owner = local.map_or_else(
-        || OwnerObservation {
-            error: Some("session recorded on another operating system".into()),
-            ..OwnerObservation::default()
-        },
-        owner_value,
-    );
+    let evidence = &observed.observation.evidence;
+    let judgment = evidence.judge_owner();
+    // A copy's owner object is the one inspect reports.
+    let owner = if evidence.owner.copy.is_some() {
+        judgment.observation()
+    } else {
+        owner_value(judgment)
+    };
     let flags = attention(&observed, judgment, &origin);
     let observation = &observed.observation;
     let records = &observation.records;

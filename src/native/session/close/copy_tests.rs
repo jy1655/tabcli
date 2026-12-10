@@ -1,6 +1,7 @@
 use super::*;
 use crate::native::session::primitives::{with_fault_at, with_step_at};
 use crate::native::session::test_support::lifecycle::seed_event_written_completion;
+use crate::native::terminal::foreign::SurfaceRecords;
 use crate::native::terminal::{TerminalKind, TerminalSession};
 use serde_json::{Value, json};
 
@@ -602,6 +603,101 @@ fn copy_launch_uses_only_the_recorded_deadline() {
             assert_eq!(snapshot(&store), before);
         }
     }
+}
+
+// Copy evidence of each kind withholds the Owner record; without any, the record is read as is.
+#[test]
+fn the_local_owner_is_withheld_only_for_copy_evidence() {
+    for evidence in ["marker", "owner", "active"] {
+        let (_root, store) = fixture(SessionState::Exited);
+        match evidence {
+            "marker" => store
+                .write_terminal_closed(&json!({"consumed":true,"terminal":foreign_kind()}))
+                .unwrap(),
+            "owner" => store.write_owner(&foreign_owner(ID)).unwrap(),
+            _ => store.write_terminal(&handle(foreign_kind())).unwrap(),
+        }
+        assert!(
+            matches!(OwnerEvidence::read(&store).local(), LocalOwner::Copy),
+            "{evidence}"
+        );
+    }
+    for shape in ["absent", "bound", "unbound", "unreadable"] {
+        let (_root, store) = fixture(SessionState::Exited);
+        let owner = |binding: Option<&str>| NativeSessionOwner {
+            pid: std::process::id(),
+            managed_session_id: binding.map(str::to_owned),
+            ..Default::default()
+        };
+        match shape {
+            "bound" => store.write_owner(&owner(Some(ID))).unwrap(),
+            "unbound" => store.write_owner(&owner(None)).unwrap(),
+            "unreadable" => fs::create_dir(store.record(CoreRecord::Owner).path()).unwrap(),
+            _ => (),
+        }
+        let local = OwnerEvidence::read(&store).local();
+        assert!(
+            matches!(
+                (shape, &local),
+                ("absent", LocalOwner::Native(OwnerRecord::Absent))
+                    | (
+                        "bound" | "unbound",
+                        LocalOwner::Native(OwnerRecord::Recorded(_))
+                    )
+                    | ("unreadable", LocalOwner::Native(OwnerRecord::Unreadable(_)))
+            ),
+            "{shape}"
+        );
+    }
+}
+
+// The copy decision precedes the Owner record: a copy whose record cannot be read blocks no
+// prune, and startup Repair settles a launching copy by its deadline alone.
+#[test]
+fn an_unreadable_owner_record_of_a_copy_blocks_neither_prune_nor_startup_repair() {
+    let (_root, store) = fixture(SessionState::Closed);
+    fs::create_dir(store.record(CoreRecord::Owner).path()).unwrap();
+    store
+        .write_terminal_closed(&json!({"consumed":true,"terminal":foreign_kind()}))
+        .unwrap();
+    assert!(!store.native_owner_blocks_prune().unwrap());
+    // Without the copy's marker the same record blocks.
+    store.record(CoreRecord::TerminalClosed).remove().unwrap();
+    assert!(store.native_owner_blocks_prune().unwrap());
+
+    let (wall, dir, store, _) = launch::test_support::fixed_pending_launch(
+        "session-copy-",
+        &std::env::temp_dir(),
+        Duration::from_secs(60),
+    );
+    let id = dir.path().file_name().unwrap().to_str().unwrap();
+    fs::create_dir(store.record(CoreRecord::Owner).path()).unwrap();
+    let records = |store: &Store| {
+        (
+            snapshot(store),
+            store.record(CoreRecord::Launch).bytes().unwrap(),
+        )
+    };
+    // Without a copy's active handle the record is the launch's error.
+    let before = records(&store);
+    assert!(launch::repair(&store).is_err());
+    assert_eq!(records(&store), before);
+    store
+        .write_terminal(
+            &TerminalSession::new(foreign_kind(), "surface".into()).with_binding(Some(id.into())),
+        )
+        .unwrap();
+    let before = records(&store);
+    assert!(launch::repair(&store).unwrap());
+    assert_eq!(records(&store), before);
+    wall.advance(60_000);
+    assert!(launch::repair(&store).unwrap());
+    let status = store.status().unwrap();
+    assert_eq!(status.state, SessionState::Failed);
+    assert_eq!(
+        status.error.as_deref(),
+        Some("provider launch timed out before startup was confirmed")
+    );
 }
 
 #[test]

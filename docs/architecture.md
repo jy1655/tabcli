@@ -427,6 +427,9 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   The close authority and surface-ownership probe require a bound owner for owner control.
   Origin uses the same owner decoder within its 128 KiB read bound.
   Every consumer relies on the copy's records alone for process and surface liveness.
+  `terminal::foreign::OwnerEvidence` reads the Owner record with the records that can show a
+  copy; the Observation, the `wait` poll, prune and the standalone launch repair read it there,
+  and none of them attests a copy's recorded process.
   Owner attestation separates incarnation birth from recorded TTY/process-group control,
   preserves inspection errors, and projects the
   public OwnerObservation. It takes only an owner value and OS observations, never a Store
