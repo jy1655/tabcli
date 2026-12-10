@@ -927,15 +927,9 @@ fn repair_with_owner(
     repair_locked_with_owner(
         store,
         || store.status(),
-        || {
-            let owner = super::owner::observe(store);
-            if terminal::foreign::SurfaceRecords::read(store)
-                .evidence(store, &owner)
-                .is_some()
-            {
-                return Ok(None);
-            }
-            observe(owner)
+        || match terminal::foreign::OwnerEvidence::read(store).local() {
+            terminal::foreign::LocalOwner::Copy => Ok(None),
+            terminal::foreign::LocalOwner::Native(owner) => observe(owner),
         },
     )
 }

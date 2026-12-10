@@ -24,7 +24,7 @@ use crate::native::terminal::ownership::NativeSessionOwner;
 use crate::native::terminal::ownership::OwnerBinding;
 use terminal::{
     close_authority::CloseCause,
-    foreign::{CopyEvidence, SurfaceRecords},
+    foreign::{CopyEvidence, LocalOwner, OwnerEvidence},
 };
 
 use anyhow::{Context, Result, bail};
@@ -366,14 +366,12 @@ impl Reader {
     /// For a native session prune attests the recorded process whatever Session the record names; a record that
     /// cannot be read or decoded blocks it.
     pub(in crate::native) fn native_owner_blocks_prune(&self) -> Result<bool> {
-        let owner = super::owner::observe(self);
-        if SurfaceRecords::read(self).evidence(self, &owner).is_some() {
-            return Ok(false);
-        }
-        Ok(match owner {
-            OwnerRecord::Absent => false,
-            OwnerRecord::Unreadable(_) | OwnerRecord::Malformed { .. } => true,
-            OwnerRecord::Recorded(recorded) => prune_blocked_by(&attest_owner(&recorded.owner)),
+        Ok(match OwnerEvidence::read(self).local() {
+            LocalOwner::Copy | LocalOwner::Native(OwnerRecord::Absent) => false,
+            LocalOwner::Native(OwnerRecord::Unreadable(_) | OwnerRecord::Malformed { .. }) => true,
+            LocalOwner::Native(OwnerRecord::Recorded(recorded)) => {
+                prune_blocked_by(&attest_owner(&recorded.owner))
+            }
         })
     }
 }
