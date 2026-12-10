@@ -14,15 +14,17 @@ behavior changes". The document states the rule; this description points to it.
 Name each behavior test added or updated, or explain why none are needed. Complete the
 applicable items; mark the others "not applicable".
 
-- For a lifecycle or concurrency fix, name the deterministic test that reproduces it.
+- For a lifecycle or concurrency fix, name the deterministic test that reproduced it before
+  the fix.
 - For a provider change, name its adapter tests and explain why other adapters need no changes.
 
 ## Before and after
 
-Give the same test sequence as run on the code before the change and on the code after it:
-the command, the commit of each run and each result. For a timing mechanism (a wait, a
-timeout, a retry, a delay), add the table of variants: each single change that defeats the
-mechanism and the test that fails on it.
+Give the test sequence as run on the code before the change and on the code after it: the
+command, the commit of each run and each result. For a timing mechanism, add the variant
+table that the
+[Review Standard](https://github.com/jy1655/tabcli/blob/main/docs/agents/review.md#regression-tests)
+describes. If the change has no regression test, write "not applicable" and why.
 
 ## Checks
 
