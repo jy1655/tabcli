@@ -177,7 +177,13 @@ fn the_launch_record_is_history_and_never_authority() {
     let session = launched(&git.worktree, &fixture);
     applied(&session.directory, "agy-settings-override").unwrap();
     let found = authority(&session.directory, FirstPartyCli::Agy, &fixture.env).unwrap();
-    assert_eq!(found.applied.as_deref(), Some("agy-settings-override"));
+    assert_eq!(
+        found.applied(),
+        Applied::LaunchOption {
+            provider: FirstPartyCli::Agy,
+            marker: "agy-settings-override",
+        }
+    );
     assert_eq!(found.verdict, Ok(Consented::Inherited));
 
     // The main working tree's consent revoked in the session's own state root.
@@ -188,7 +194,13 @@ fn the_launch_record_is_history_and_never_authority() {
     })
     .unwrap();
     let found = authority(&session.directory, FirstPartyCli::Agy, &fixture.env).unwrap();
-    assert_eq!(found.applied.as_deref(), Some("agy-settings-override"));
+    assert_eq!(
+        found.applied(),
+        Applied::LaunchOption {
+            provider: FirstPartyCli::Agy,
+            marker: "agy-settings-override",
+        }
+    );
     assert!(found.verdict.unwrap_err().reason.contains("source-reset"));
 
     // A withdrawn source, on a fresh session.

@@ -571,7 +571,14 @@ fn the_session_only_setting_stands_for_the_store_entry_but_not_for_the_log_line(
         &serde_json::json!({"state": "verified", "applied": APPLIED_MARKER}),
     )
     .unwrap();
-    let outcome = gate().0.unwrap_err();
+    let mut clock = FakeClock::new(start);
+    let outcome =
+        wait_for_workspace_trust_evidence(&directory, start + wait, &mut clock, &mut || {
+            workspace_trust_missing(&workspace, &env, &directory)
+        })
+        .unwrap_err()
+        .to_string();
+    assert_eq!(clock.slept, wait);
     assert!(
         outcome.contains("Agy's trust evidence could not be read"),
         "{outcome}"
@@ -592,6 +599,33 @@ fn the_session_only_setting_stands_for_the_store_entry_but_not_for_the_log_line(
             .unwrap()
             .contains("Repair or restore"),
     );
+}
+
+#[test]
+fn a_replaced_session_setting_withholds_the_agy_paste_even_with_current_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (workspace, directory) = consented_session(&root);
+    let env = consent::Environment::at_home(&root);
+    consent::applied(&directory, super::super::APPLIED_MARKER).unwrap();
+
+    let route = told_to_trust_with(&workspace, &env, || {
+        let checked = consent::check_recorded_launch_option_with(
+            &directory,
+            FirstPartyCli::Agy,
+            LaunchOptionRead::Assessment,
+            || {
+                consent::applied(&directory, "pi-approve-once")?;
+                let found = consent::authority(&directory, FirstPartyCli::Agy, &env)?;
+                assert!(found.verdict.is_ok());
+                Ok(found)
+            },
+        )?;
+        assert_eq!(checked, LaunchOptionCheck::Changed);
+        Ok(checked)
+    })
+    .unwrap();
+    assert_eq!(route, Err(TRUST_SETTING_WITHOUT_CONSENT));
 }
 
 // The doctor row of a session whose launch configured the setting lists

@@ -1,5 +1,8 @@
 use super::authority::{Authority, Consented, authority};
-use super::record::{self, LAUNCH_OPTION_UNAVAILABLE, Restore, transition};
+use super::record::{
+    Applied, DialogResponseBase, LAUNCH_OPTION_UNAVAILABLE, Restore, begin_dialog_response,
+    confirm_dialog_response, restore_dialog_response,
+};
 use super::store::{Environment, Trust, user_home};
 use crate::native::clock::{Clock, SystemClock};
 use crate::native::delivery::verify_terminal_surface_ownership_until;
@@ -85,10 +88,6 @@ pub(super) enum GuardedKey {
     },
 }
 
-// The session record's applied values that the dialog step writes or reads as its own.
-const RESPONSE_PENDING: &str = "workspace-dialog-response-pending";
-const RESPONSE_CONFIRMED: &str = "provider-workspace-dialog";
-
 // The one guarded response. The pending transition is written only while the record still
 // holds the applied value the step assessed (`assessed`), never over a pending value, and under
 // the record's lock taken by the step's deadline; the dispatch callback
@@ -96,7 +95,7 @@ const RESPONSE_CONFIRMED: &str = "provider-workspace-dialog";
 fn respond_to_workspace_dialog(
     directory: &Path,
     guarded_key: GuardedKey,
-    assessed: Option<&str>,
+    assessed: DialogResponseBase,
     deadline: Instant,
     input: &terminal::GuardedDialogInput,
     dispatch: impl FnOnce(&terminal::GuardedDialogInput) -> Result<bool>,
@@ -106,15 +105,7 @@ fn respond_to_workspace_dialog(
             "the workspace trust dialog cannot be answered with a guarded key in {surface}; no key was sent; use the provider's own workspace trust prompt, then launch again"
         );
     }
-    if assessed == Some(RESPONSE_PENDING)
-        || !transition(
-            directory,
-            assessed,
-            Some(RESPONSE_PENDING),
-            deadline,
-            Instant::now,
-        )?
-    {
+    if !begin_dialog_response(directory, assessed, deadline, Instant::now)? {
         bail!("workspace consent changed before trust dialog response");
     }
     dispatch(input)
@@ -261,7 +252,7 @@ impl LaunchDialog<'_> {
         match dialog_consent(&authority, target)
             .map_err(|error| launch_dialog_error(error, false))?
         {
-            DialogConsent::Answerable => {}
+            DialogConsent::Answerable(_) => {}
             DialogConsent::NoKey => return Ok(()),
         }
         let manifest = Reader::open_unchecked(directory).manifest()?;
@@ -358,13 +349,7 @@ impl LaunchDialog<'_> {
                             "provider trust was observed confirmed after the step's deadline; the TAB applied marker was not recorded; no input was retried"
                         );
                     }
-                    transition(
-                        directory,
-                        Some(RESPONSE_PENDING),
-                        Some(RESPONSE_CONFIRMED),
-                        deadline,
-                        || clock.now(),
-                    )
+                    confirm_dialog_response(directory, deadline, || clock.now())
                     .and_then(|recorded| {
                         ensure!(
                             recorded,
@@ -436,12 +421,7 @@ impl LaunchDialog<'_> {
                     // unsent key; the pending value then refuses any later
                     // attempt.
                     // A value another writer put there is kept, and the step stops.
-                    let restore = || match record::restore(
-                        directory,
-                        RESPONSE_PENDING,
-                        assessed.as_deref(),
-                        deadline,
-                    ) {
+                    let restore = || match restore_dialog_response(directory, assessed, deadline) {
                         Ok(Restore::Restored | Restore::Assessed) => None,
                         Ok(Restore::ChangedBy(value)) => Some(format!(
                             "the key was not sent, and the pending response marker was changed by another writer (now {})",
@@ -458,7 +438,7 @@ impl LaunchDialog<'_> {
                     responded = respond_to_workspace_dialog(
                         directory,
                         guarded_key,
-                        assessed.as_deref(),
+                        assessed,
                         deadline,
                         &terminal::GuardedDialogInput {
                             screen,
@@ -479,7 +459,7 @@ impl LaunchDialog<'_> {
                             // still qualifies under the provider's workspace scope rules.
                             let now = authority(directory, target, env).map_err(unsent)?;
                             if now.verdict != Ok(Consented::Exact)
-                                || now.applied.as_deref() != Some(RESPONSE_PENDING)
+                                || now.applied() != Applied::DialogPending
                                 || policy.dialog_key(&input.screen) != Some(key)
                             {
                                 return Err(unsent(anyhow::anyhow!(
@@ -531,7 +511,7 @@ impl LaunchDialog<'_> {
 // Whether the launch dialog step may answer the dialog with a key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DialogConsent {
-    Answerable,
+    Answerable(DialogResponseBase),
     NoKey,
 }
 
@@ -548,41 +528,48 @@ fn dialog_consent(authority: &Authority, target: FirstPartyCli) -> Result<Dialog
     let Ok(consented) = authority.verdict else {
         return Ok(DialogConsent::NoKey);
     };
-    let own = provider::applied_marker(target);
-    let applied = authority.applied.as_deref();
-    let legacy = match applied {
-        Some(marker) if own == Some(marker) => return Ok(DialogConsent::NoKey),
-        Some(marker) if provider::launch_trust_markers().any(|known| known == marker) => {
+    let has_option = provider::applied_marker(target).is_some();
+    let base = match authority.applied() {
+        Applied::LaunchOption { provider, .. } if provider == target => {
+            return Ok(DialogConsent::NoKey);
+        }
+        Applied::LaunchOption { marker, .. } => {
             bail!("the session's consent record names another provider's launch option ({marker})")
         }
-        Some(RESPONSE_CONFIRMED) => return Ok(DialogConsent::NoKey),
-        Some(RESPONSE_PENDING) => bail!(
+        Applied::DialogConfirmed => return Ok(DialogConsent::NoKey),
+        Applied::DialogPending => bail!(
             "a trust dialog response is already pending for this session (another attempt owns it, or its key may have been sent)"
         ),
-        None => false,
-        Some(LAUNCH_OPTION_UNAVAILABLE) if own.is_some() => true,
-        Some(other) => {
-            bail!("the session's consent record holds an unknown launch value ({other})")
+        Applied::Absent if has_option => return Ok(DialogConsent::NoKey),
+        Applied::Absent => DialogResponseBase::Absent,
+        Applied::OptionUnavailable if has_option => DialogResponseBase::OptionUnavailable,
+        Applied::OptionUnavailable => bail!(
+            "the session's consent record holds an unknown launch value ({LAUNCH_OPTION_UNAVAILABLE})"
+        ),
+        Applied::Unknown(marker) => {
+            bail!("the session's consent record holds an unknown launch value ({marker})")
         }
     };
-    if consented != Consented::Exact || (own.is_some() && !legacy) {
+    if consented != Consented::Exact {
         return Ok(DialogConsent::NoKey);
     }
-    Ok(DialogConsent::Answerable)
+    Ok(DialogConsent::Answerable(base))
 }
 
 impl LaunchDialog<'_> {
     // Before reading the screen and again before the pending write: the authority still finds
     // exact consent that the step may answer. Returns the applied value it assessed.
-    fn require_answerable(&self, env: &Environment) -> Result<Option<String>> {
+    fn require_answerable(&self, env: &Environment) -> Result<DialogResponseBase> {
         let authority = authority(self.directory, self.target, env)
             .map_err(|error| launch_dialog_error(error, false))?;
         let consent = dialog_consent(&authority, self.target)
             .map_err(|error| launch_dialog_error(error, false))?;
-        if consent != DialogConsent::Answerable {
-            bail!("workspace consent changed before trust dialog response; no response sent");
+        match consent {
+            DialogConsent::Answerable(base) => Ok(base),
+            DialogConsent::NoKey => {
+                bail!("workspace consent changed before trust dialog response; no response sent")
+            }
         }
-        Ok(authority.applied)
     }
 }
 

@@ -8,11 +8,11 @@ use super::trust::{
 };
 use super::turn::read_pending_turn;
 use super::{
-    AGY_LOG_FILE, APPLIED_MARKER, FULL_TRANSCRIPT_FILE, TRANSCRIPT_FILE, TRUST_RECOVERY,
-    TRUST_STORE_MISSING,
+    AGY_LOG_FILE, FULL_TRANSCRIPT_FILE, TRANSCRIPT_FILE, TRUST_RECOVERY, TRUST_STORE_MISSING,
 };
 use crate::native::diagnostics::vocabulary::{CheckId, Reason};
 use crate::native::session::{Reader, SessionState};
+use agent_bridge::FirstPartyCli;
 use anyhow::Result;
 use std::path::Path;
 
@@ -50,7 +50,7 @@ pub(super) fn workspace_trust_check(
     // Whether the session's record says its launch configured the session-only setting: for
     // the row's wording and evidence only, never the evidence that Agy took it.
     let configured =
-        super::super::super::consent::observe(directory).applied_marker() == Some(APPLIED_MARKER);
+        super::super::super::consent::observe(directory).records_launch_option(FirstPartyCli::Agy);
     let (availability, reason, detail) = match evidence {
         Ok(Ok(TrustRoute::Setting)) => (
             Available,

@@ -1,11 +1,11 @@
 use super::delivery::read_log_bytes;
 use super::log::{complete_log_lines, glog_timestamp};
 use super::{
-    ADAPTER, AGY_LOG_FILE, APPLIED_MARKER, HOOKS_LOADED_SOURCE, STARTUP_POLL_INTERVAL,
-    TRUST_RECOVERY, TRUST_STORE_MISSING,
+    ADAPTER, AGY_LOG_FILE, HOOKS_LOADED_SOURCE, STARTUP_POLL_INTERVAL, TRUST_RECOVERY,
+    TRUST_STORE_MISSING,
 };
 use crate::native::clock::Clock;
-use crate::native::consent::{self, TrustReadiness};
+use crate::native::consent::{self, LaunchOptionCheck, LaunchOptionRead, TrustReadiness};
 use crate::native::provider::NativeProviderAdapter;
 use crate::native::session::Reader;
 use agent_bridge::FirstPartyCli;
@@ -100,28 +100,36 @@ pub(super) fn told_to_trust(
     env: &consent::Environment,
     directory: &Path,
 ) -> Result<std::result::Result<TrustRoute, &'static str>> {
+    told_to_trust_with(workspace, env, || {
+        consent::check_recorded_launch_option(
+            directory,
+            FirstPartyCli::Agy,
+            env,
+            LaunchOptionRead::Assessment,
+        )
+    })
+}
+
+fn told_to_trust_with(
+    workspace: &Path,
+    env: &consent::Environment,
+    check_option: impl FnOnce() -> Result<LaunchOptionCheck>,
+) -> Result<std::result::Result<TrustRoute, &'static str>> {
     use consent::Trust;
     let store = match ADAPTER.workspace_trust(workspace, env, None) {
         Ok(Trust::Trusted(_)) => return Ok(Ok(TrustRoute::Store)),
         store => store,
     };
-    // A present record is decoded as the typed assessment: valid JSON of
-    // another shape is unreadable evidence, never an absent marker.
-    let applied = consent::session_applied(directory).map_err(|error| {
-        anyhow::anyhow!("this session's workspace consent record could not be read: {error:#}")
-    })?;
-    if applied.as_deref() != Some(APPLIED_MARKER) {
-        store?;
-        return Ok(Err(TRUST_STORE_MISSING));
-    }
-    let authority = consent::authority(directory, FirstPartyCli::Agy, env)?;
-    if authority.applied.as_deref() != Some(APPLIED_MARKER) {
-        return Ok(Err(TRUST_SETTING_WITHOUT_CONSENT));
-    }
-    match authority.verdict {
-        Ok(_) => Ok(Ok(TrustRoute::Setting)),
-        Err(refusal) if refusal.unreadable => bail!("{}", refusal.reason),
-        Err(_) => Ok(Err(TRUST_SETTING_WITHOUT_CONSENT)),
+    match check_option()? {
+        LaunchOptionCheck::NotRecorded => {
+            store?;
+            Ok(Err(TRUST_STORE_MISSING))
+        }
+        LaunchOptionCheck::Consented => Ok(Ok(TrustRoute::Setting)),
+        LaunchOptionCheck::Refused(refusal) if refusal.unreadable => bail!("{}", refusal.reason),
+        LaunchOptionCheck::Changed | LaunchOptionCheck::Refused(_) => {
+            Ok(Err(TRUST_SETTING_WITHOUT_CONSENT))
+        }
     }
 }
 

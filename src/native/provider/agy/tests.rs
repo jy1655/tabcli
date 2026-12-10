@@ -416,20 +416,14 @@ fn launch_plan_watcher_starts_the_transcript_monitor_only_when_started() {
 }
 
 fn refused() -> crate::native::consent::Authority {
-    crate::native::consent::Authority {
-        applied: None,
-        verdict: Err(crate::native::consent::Refusal {
-            reason: "no consent".into(),
-            unreadable: false,
-        }),
-    }
+    crate::native::consent::Authority::with_test_verdict(Err(crate::native::consent::Refusal {
+        reason: "no consent".into(),
+        unreadable: false,
+    }))
 }
 
 fn consented(kind: crate::native::consent::Consented) -> crate::native::consent::Authority {
-    crate::native::consent::Authority {
-        applied: None,
-        verdict: Ok(kind),
-    }
+    crate::native::consent::Authority::with_test_verdict(Ok(kind))
 }
 
 // A session directory with its manifest, claim and consent record, in a state root of its

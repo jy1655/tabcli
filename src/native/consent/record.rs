@@ -36,7 +36,7 @@ pub(in crate::native) struct Assessment {
     pub(in crate::native) source: Option<Evidence>,
     pub(in crate::native) state: String,
     pub(in crate::native) detail: String,
-    pub(in crate::native) applied: Option<String>,
+    pub(super) applied: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::native) repository_root: Option<Identity>,
 }
@@ -45,6 +45,42 @@ const EXACT_DETAIL: &str = "Exact provider trust and canonical directory identit
 const INHERITED_DETAIL: &str = "The workspace is a verified linked git worktree, and its repository's main working tree has exact provider trust; the canonical identities of both are verified. Tool permissions are unchanged.";
 
 pub(super) const SESSION_FILE: &str = "workspace-consent.json";
+
+pub(super) const LAUNCH_OPTION_UNAVAILABLE: &str = "launch-option-unavailable";
+pub(super) const RESPONSE_PENDING: &str = "workspace-dialog-response-pending";
+pub(super) const RESPONSE_CONFIRMED: &str = "provider-workspace-dialog";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Applied<'a> {
+    Absent,
+    LaunchOption {
+        provider: FirstPartyCli,
+        marker: &'a str,
+    },
+    OptionUnavailable,
+    DialogPending,
+    DialogConfirmed,
+    Unknown(&'a str),
+}
+
+impl<'a> Applied<'a> {
+    pub(super) fn from_marker(marker: Option<&'a str>) -> Self {
+        match marker {
+            None => Self::Absent,
+            Some(LAUNCH_OPTION_UNAVAILABLE) => Self::OptionUnavailable,
+            Some(RESPONSE_PENDING) => Self::DialogPending,
+            Some(RESPONSE_CONFIRMED) => Self::DialogConfirmed,
+            Some(marker) => match provider::launch_option_provider(marker) {
+                Some(provider) => Self::LaunchOption { provider, marker },
+                None => Self::Unknown(marker),
+            },
+        }
+    }
+
+    pub(super) fn is_launch_option_for(self, target: FirstPartyCli) -> bool {
+        matches!(self, Self::LaunchOption { provider, .. } if provider == target)
+    }
+}
 
 #[derive(Debug, Default)]
 pub(in crate::native) struct SessionConsentObservation {
@@ -74,7 +110,16 @@ impl SessionConsentObservation {
         }
     }
 
+    pub(in crate::native) fn records_launch_option(&self, target: FirstPartyCli) -> bool {
+        Applied::from_marker(self.marker()).is_launch_option_for(target)
+    }
+
+    #[cfg(test)]
     pub(in crate::native) fn applied_marker(&self) -> Option<&str> {
+        self.marker()
+    }
+
+    fn marker(&self) -> Option<&str> {
         self.value.get("applied").and_then(|marker| marker.as_str())
     }
 
@@ -753,16 +798,54 @@ impl std::fmt::Display for RecordDeadlinePassed {
 
 impl std::error::Error for RecordDeadlinePassed {}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DialogResponseBase {
+    Absent,
+    OptionUnavailable,
+}
+
+impl DialogResponseBase {
+    fn marker(self) -> Option<&'static str> {
+        match self {
+            Self::Absent => None,
+            Self::OptionUnavailable => Some(LAUNCH_OPTION_UNAVAILABLE),
+        }
+    }
+}
+
+pub(super) fn begin_dialog_response(
+    directory: &Path,
+    base: DialogResponseBase,
+    deadline: Instant,
+    now: impl FnMut() -> Instant,
+) -> Result<bool> {
+    transition(directory, base.marker(), RESPONSE_PENDING, deadline, now)
+}
+
+pub(super) fn confirm_dialog_response(
+    directory: &Path,
+    deadline: Instant,
+    now: impl FnMut() -> Instant,
+) -> Result<bool> {
+    transition(
+        directory,
+        Some(RESPONSE_PENDING),
+        RESPONSE_CONFIRMED,
+        deadline,
+        now,
+    )
+}
+
 /// Changes the session record's applied marker from `from` to `to` only while it still is
 /// `from`, under the record's lock taken by `deadline`, and only while `deadline` has not passed
 /// once the lock is held; whether it did. A lock that stays held until then is
 /// `SessionRecordBusy`, a deadline reached is `RecordDeadlinePassed`, and the record is unchanged.
 /// `now` is the caller's clock, and the deadline is reached at it, as in the caller's own check
 /// before the call.
-pub(in crate::native) fn transition(
+fn transition(
     directory: &Path,
     from: Option<&str>,
-    to: Option<&str>,
+    to: &str,
     deadline: Instant,
     mut now: impl FnMut() -> Instant,
 ) -> Result<bool> {
@@ -773,7 +856,7 @@ pub(in crate::native) fn transition(
         if assessment.applied.as_deref() != from {
             return Ok(false);
         }
-        assessment.applied = to.map(str::to_owned);
+        assessment.applied = Some(to.to_owned());
         RecordStore::at(path).write_json(&assessment)?;
         Ok(true)
     })
@@ -781,7 +864,7 @@ pub(in crate::native) fn transition(
 
 /// What a restore found in the session record's applied value.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::native) enum Restore {
+pub(super) enum Restore {
     /// It held `pending`, and now holds the assessed value.
     Restored,
     /// It already held the assessed value.
@@ -790,21 +873,21 @@ pub(in crate::native) enum Restore {
     ChangedBy(Option<String>),
 }
 
-/// Returns the applied value from `pending` to `assessed`, under the record's lock taken by
+/// Returns the pending response to the marker for `base`, under the record's lock taken by
 /// `deadline` (at least one attempt, also after the deadline: a cleanup, not a commit), and says
 /// what it found.
-pub(in crate::native) fn restore(
+pub(super) fn restore_dialog_response(
     directory: &Path,
-    pending: &str,
-    assessed: Option<&str>,
+    base: DialogResponseBase,
     deadline: Instant,
 ) -> Result<Restore> {
+    let assessed = base.marker();
     with_session_record(directory, Some(deadline), |path, mut assessment| {
         let found = assessment.applied.clone();
         if found.as_deref() == assessed {
             return Ok(Restore::Assessed);
         }
-        if found.as_deref() != Some(pending) {
+        if found.as_deref() != Some(RESPONSE_PENDING) {
             return Ok(Restore::ChangedBy(found));
         }
         assessment.applied = assessed.map(str::to_owned);
@@ -813,12 +896,7 @@ pub(in crate::native) fn restore(
     })
 }
 
-/// The applied value of a launch that positively could not apply its adapter's launch option,
-/// because the provider was identified as older than the option: only such a launch may still
-/// take the guarded dialog answer for exact consent.
-pub(in crate::native) const LAUNCH_OPTION_UNAVAILABLE: &str = "launch-option-unavailable";
-
-/// Records `LAUNCH_OPTION_UNAVAILABLE` for a session that has a consent record.
+/// Records the positive identification of a provider older than its launch option.
 pub(in crate::native) fn option_unavailable(directory: &Path) -> Result<()> {
     let path = Reader::open_unchecked(directory)
         .private(SESSION_FILE)
@@ -830,18 +908,13 @@ pub(in crate::native) fn option_unavailable(directory: &Path) -> Result<()> {
     }
 }
 
-/// The applied value in the session's consent record, read as its typed record: none without a
-/// record, and an error for a record that cannot be read or is not a whole assessment. Agy's
-/// setting gate reads it here; the Codex wait keeps its existing `observe` reading, which only
-/// selects whether to ask the typed authority, so its independent routes stay as they were.
-pub(in crate::native) fn session_applied(directory: &Path) -> Result<Option<String>> {
-    let Some(text) = Reader::open_unchecked(directory)
+/// A missing Record is absent. A read or decode failure is an error.
+pub(super) fn read_assessment(reader: &Reader) -> Result<Option<Assessment>> {
+    Ok(reader
         .private(SESSION_FILE)
         .text()?
-    else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_str::<Assessment>(&text)?.applied)
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?)
 }
 
 pub(in crate::native) fn observe(directory: &Path) -> SessionConsentObservation {
@@ -923,6 +996,33 @@ mod tests {
     use super::*;
     use crate::native::session::primitives::{write_json_atomic, write_private};
     use std::thread;
+    #[test]
+    fn applied_projects_registered_options_and_preserves_unknown_markers() {
+        assert_eq!(Applied::from_marker(None), Applied::Absent);
+        for (provider, marker) in [
+            (FirstPartyCli::Codex, "codex-config-override"),
+            (FirstPartyCli::Pi, "pi-approve-once"),
+            (FirstPartyCli::Agy, "agy-settings-override"),
+        ] {
+            assert_eq!(
+                Applied::from_marker(Some(marker)),
+                Applied::LaunchOption { provider, marker }
+            );
+        }
+        for (marker, applied) in [
+            ("launch-option-unavailable", Applied::OptionUnavailable),
+            ("workspace-dialog-response-pending", Applied::DialogPending),
+            ("provider-workspace-dialog", Applied::DialogConfirmed),
+            (
+                "Codex-config-override",
+                Applied::Unknown("Codex-config-override"),
+            ),
+            ("future-option", Applied::Unknown("future-option")),
+        ] {
+            assert_eq!(Applied::from_marker(Some(marker)), applied);
+        }
+    }
+
     #[test]
     fn session_consent_observation_preserves_permissive_json_and_read_failures() {
         let temp = tempfile::tempdir().unwrap();

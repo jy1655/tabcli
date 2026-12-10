@@ -8,17 +8,18 @@ mod wait;
 mod worktree;
 
 pub(in crate::native) use authority::{
-    Authority, LaunchGrant, admit_launch, authority, authorized,
+    Authority, LaunchGrant, LaunchOptionCheck, LaunchOptionRead, admit_launch, authority,
+    authorized, check_recorded_launch_option,
 };
 #[cfg(test)]
-pub(in crate::native) use authority::{Consented, Refusal};
+pub(in crate::native) use authority::{Consented, Refusal, check_recorded_launch_option_with};
 pub(in crate::native) use launch_dialog::{
     Bypass, BypassStart, LaunchDialogAnswerer, LaunchDialogPolicy, LaunchDialogSupport,
     LaunchFacts, ProviderStart, complete_launch,
 };
 pub(in crate::native) use record::{
     Assessment, ConsentState, SessionConsentObservation, apply_option, assess,
-    check_command_workspace, observe, option_unavailable, record, run, session_applied,
+    check_command_workspace, observe, option_unavailable, record, run,
 };
 #[cfg(test)]
 pub(in crate::native) use record::{after_main_identified, applied, prepare, prepare_at_home};

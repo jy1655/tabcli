@@ -6,7 +6,7 @@
 //! spawn fence for a launch option, the dispatch of a guarded key, and the dispatch of an Agy
 //! paste. A trust-bearing launch option is asked about as the command that will start, carried
 //! from its plan (`LaunchGrant`). See AGENTS.md, Trust Store Boundary.
-use super::record::{Assessment, EvidenceUnreadable, SESSION_FILE, assess_current};
+use super::record::{Applied, EvidenceUnreadable, assess_current, observe, read_assessment};
 use super::store::{Environment, Identity, Trust, identity, user_home};
 use crate::native::provider;
 use crate::native::session::Reader;
@@ -31,7 +31,7 @@ pub(in crate::native) enum Consented {
 pub(in crate::native) struct Authority {
     /// The launch option that the session's record says its launch applied: configuration,
     /// never authority.
-    pub(in crate::native) applied: Option<String>,
+    applied: Option<String>,
     /// Consented now, and how; or why not.
     pub(in crate::native) verdict: std::result::Result<Consented, Refusal>,
 }
@@ -44,6 +44,18 @@ pub(in crate::native) struct Refusal {
 }
 
 impl Authority {
+    pub(super) fn applied(&self) -> Applied<'_> {
+        Applied::from_marker(self.applied.as_deref())
+    }
+
+    #[cfg(test)]
+    pub(in crate::native) fn with_test_verdict(verdict: Result<Consented, Refusal>) -> Self {
+        Self {
+            applied: None,
+            verdict,
+        }
+    }
+
     fn refused(applied: Option<String>, reason: impl Into<String>) -> Self {
         Self {
             applied,
@@ -71,6 +83,64 @@ pub(in crate::native) fn authority(
     Ok(authority_for(directory, target, env)?.0)
 }
 
+/// How the caller probes for evidence that the launch recorded its own option.
+#[derive(Clone, Copy)]
+pub(in crate::native) enum LaunchOptionRead {
+    Observed,
+    Assessment,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(in crate::native) enum LaunchOptionCheck {
+    NotRecorded,
+    Changed,
+    Refused(Refusal),
+    Consented,
+}
+
+pub(in crate::native) fn check_recorded_launch_option(
+    directory: &Path,
+    target: FirstPartyCli,
+    env: &Environment,
+    read: LaunchOptionRead,
+) -> Result<LaunchOptionCheck> {
+    check_recorded_launch_option_with(directory, target, read, || {
+        authority(directory, target, env)
+    })
+}
+
+pub(in crate::native) fn check_recorded_launch_option_with(
+    directory: &Path,
+    target: FirstPartyCli,
+    read: LaunchOptionRead,
+    recheck: impl FnOnce() -> Result<Authority>,
+) -> Result<LaunchOptionCheck> {
+    let recorded = match read {
+        LaunchOptionRead::Observed => observe(directory).records_launch_option(target),
+        LaunchOptionRead::Assessment => read_assessment(&Reader::open_unchecked(directory))
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "this session's workspace consent record could not be read: {error:#}"
+                )
+            })?
+            .is_some_and(|assessment| {
+                Applied::from_marker(assessment.applied.as_deref()).is_launch_option_for(target)
+            }),
+    };
+    if !recorded {
+        return Ok(LaunchOptionCheck::NotRecorded);
+    }
+    // Compare the marker from the same fresh Record that supplied the verdict.
+    let found = recheck()?;
+    if !found.applied().is_launch_option_for(target) {
+        return Ok(LaunchOptionCheck::Changed);
+    }
+    Ok(match found.verdict {
+        Ok(_) => LaunchOptionCheck::Consented,
+        Err(refusal) => LaunchOptionCheck::Refused(refusal),
+    })
+}
+
 // The authority, and the identity of the workspace it found consented (none with a refusal).
 fn authority_for(
     directory: &Path,
@@ -78,13 +148,12 @@ fn authority_for(
     env: &Environment,
 ) -> Result<(Authority, Option<Identity>)> {
     let reader = Reader::open_unchecked(directory);
-    let Some(text) = reader.private(SESSION_FILE).text()? else {
+    let Some(assessment) = read_assessment(&reader)? else {
         return Ok((
             Authority::refused(None, "the session has no workspace consent record"),
             None,
         ));
     };
-    let assessment: Assessment = serde_json::from_str(&text)?;
     let applied = assessment.applied.clone();
     if assessment.schema != 1 || assessment.state != "verified" {
         return Ok((

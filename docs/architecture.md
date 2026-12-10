@@ -510,7 +510,8 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   root unless isolation is requested; it is not called implicitly by another command.
 - `src/native/consent.rs` preserves the public consent path and exposes the [workspace consent rules](agents/trust.md):
   `consent/store.rs` owns the exact-workspace trust-store reader used by provider adapters;
-  `consent/record.rs` owns TAB's consent Record and command;
+  `consent/record.rs` owns TAB's consent Record and command and the interpretation and
+  transitions of the Record's `applied` field;
   `consent/authority.rs` answers the consent question for trust-dependent acts;
   `consent/worktree.rs` verifies linked worktree registration; `consent/launch_dialog.rs` owns
   a launch's workspace dialog step in one entry, from the decision whether to wait for the
@@ -525,8 +526,8 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   for a recheck; it knows no provider path. Provider stores are still read through consent's
   store reader and never written by TAB. The wait checks the ended-session rule first and
   serves the Codex paste gate and the Agy delivery gate with their own readiness and messages.
-  Its `SessionConsentObservation` preserves the raw diagnostic JSON while exposing known state
-  and applied-marker accessors. Unknown or damaged diagnostic records are not authorization; the
+  The Session consent observation exposes known consent states and preserves raw diagnostic JSON,
+  including unrecognized applied values. Unknown or damaged diagnostic records are not authorization; the
   strict consent record and current-source revalidation remain separate. Doctor retains its
   later normal-path consent reread.
 - `src/native/settings.rs` owns user preferences for surface creation and one launch admission

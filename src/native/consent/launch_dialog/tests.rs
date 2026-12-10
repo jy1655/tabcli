@@ -1,4 +1,6 @@
-use super::super::record::{SESSION_FILE, assess_with, observe, record};
+use super::super::record::{
+    RESPONSE_CONFIRMED, RESPONSE_PENDING, SESSION_FILE, assess_with, observe, record,
+};
 use super::super::store::native_key;
 use super::super::tests::{Fixture, session, setup, trust_pi};
 use super::*;
@@ -246,7 +248,7 @@ fn unsupported_dialog_response_preserves_consent_without_pending_input() {
                 session: &session,
             }
             .guarded_key(),
-            None,
+            DialogResponseBase::Absent,
             Instant::now() + Duration::from_secs(3),
             &terminal::GuardedDialogInput {
                 expected_claim: None,
@@ -275,7 +277,7 @@ fn the_unguarded_refusal_names_the_surface_and_records_nothing() {
         let error = respond_to_workspace_dialog(
             &c.directory,
             guarded_key_of(kind),
-            None,
+            DialogResponseBase::Absent,
             Instant::now() + Duration::from_secs(3),
             &terminal::GuardedDialogInput {
                 expected_claim: None,
@@ -725,6 +727,133 @@ fn older_agy(yolo: bool) -> Consented {
     c
 }
 
+#[test]
+fn agy_session_consent_applied_states_keep_the_schema_one_bytes() {
+    use super::super::record::{apply_option, option_unavailable};
+    use super::super::store::identity;
+    use serde::Serialize;
+    use serde_json::{Value, json};
+
+    #[derive(Serialize)]
+    struct LegacyIdentity<'a> {
+        path: &'a Path,
+        volume: u64,
+        file: u64,
+        created: u128,
+        owner: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct LegacySource<'a> {
+        provider: &'static str,
+        store: &'a Path,
+        key: String,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyAssessment<'a> {
+        schema: u32,
+        identity: LegacyIdentity<'a>,
+        source: LegacySource<'a>,
+        state: &'static str,
+        detail: &'static str,
+        applied: Option<&'a str>,
+    }
+
+    let assert_record = |c: &Consented, applied| {
+        let identity = identity(&c.workspace).unwrap();
+        let (volume, file, created) = identity.filesystem_ids();
+        let expected = LegacyAssessment {
+            schema: 1,
+            identity: LegacyIdentity {
+                path: &identity.path,
+                volume,
+                file,
+                created,
+                owner: &identity.owner,
+            },
+            source: LegacySource {
+                provider: "pi",
+                store: &c.stores.pi,
+                key: native_key(&c.workspace).unwrap(),
+            },
+            state: "verified",
+            detail: "Exact provider trust and canonical directory identity verified. Tool permissions are unchanged.",
+            applied,
+        };
+        let bytes = fs::read(c.directory.join(SESSION_FILE)).unwrap();
+        let mut parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["identity"], json!(expected.identity));
+        assert_eq!(parsed["source"], json!(expected.source));
+        assert_eq!(bytes, serde_json::to_vec_pretty(&expected).unwrap());
+        parsed["identity"] = json!("fixture-identity");
+        parsed["source"]["store"] = json!("fixture-store");
+        parsed["source"]["key"] = json!("fixture-key");
+        assert_eq!(
+            parsed,
+            json!({
+                "schema": 1,
+                "identity": "fixture-identity",
+                "source": {"provider": "pi", "store": "fixture-store", "key": "fixture-key"},
+                "state": "verified",
+                "detail": "Exact provider trust and canonical directory identity verified. Tool permissions are unchanged.",
+                "applied": applied
+            })
+        );
+    };
+
+    let target = FirstPartyCli::Agy;
+    let c = consented(target, false);
+    assert_record(&c, None);
+    let settings = c.directory.join("agy-session-trust-fixture.json");
+    let key = native_key(&c.workspace).unwrap();
+    let setting = serde_json::to_vec(&json!({"trustedWorkspaces": [key]})).unwrap();
+    write_private(&settings, &setting).unwrap();
+    apply_option(
+        &c.directory,
+        target,
+        "agy-settings-override",
+        &c.workspace,
+        Some((&settings, &setting)),
+    )
+    .unwrap();
+    assert_record(&c, Some("agy-settings-override"));
+
+    for sent in [true, false] {
+        let c = consented(target, false);
+        option_unavailable(&c.directory).unwrap();
+        assert_record(&c, Some("launch-option-unavailable"));
+        let outcome = c.complete(
+            target,
+            provider::launch_dialog(target),
+            &mut FakeClock::new(Instant::now()),
+            &mut scripted(
+                GuardedKey::Taken,
+                || Ok(agy_dialog(&c.workspace)),
+                || {
+                    assert_record(&c, Some("workspace-dialog-response-pending"));
+                    if sent {
+                        write_json_atomic(
+                            &c.stores.agy,
+                            &json!({"trustedWorkspaces": [native_key(&c.workspace).unwrap()]}),
+                        )?;
+                        Ok(true)
+                    } else {
+                        Err(anyhow::Error::new(terminal::StaleDialogClaim))
+                    }
+                },
+            ),
+        );
+        if sent {
+            outcome.unwrap();
+            assert_record(&c, Some("provider-workspace-dialog"));
+        } else {
+            assert!(format!("{:#}", outcome.unwrap_err()).ends_with("no response sent"));
+            assert_record(&c, Some("launch-option-unavailable"));
+        }
+    }
+}
+
 // An Agy launch that did not apply its setting and did not record
 // it as unavailable (an inconclusive version, a refused or unreadable check) never falls back
 // to the guarded key, on any surface. Only a positively older Agy takes it.
@@ -746,9 +875,13 @@ fn an_inconclusive_agy_launch_never_falls_back_to_the_key() {
 // A value the step does not know refuses the step.
 #[test]
 fn an_unknown_launch_value_refuses_the_step() {
-    for target in [FirstPartyCli::Claude, FirstPartyCli::Agy] {
+    for (target, marker) in [
+        (FirstPartyCli::Claude, "some-future-option"),
+        (FirstPartyCli::Agy, "some-future-option"),
+        (FirstPartyCli::Claude, "launch-option-unavailable"),
+    ] {
         let c = consented(target, false);
-        super::super::record::applied(&c.directory, "some-future-option").unwrap();
+        super::super::record::applied(&c.directory, marker).unwrap();
         let error = c
             .complete(
                 target,
@@ -759,7 +892,9 @@ fn an_unknown_launch_value_refuses_the_step() {
             .unwrap_err();
         assert_eq!(
             format!("{error:#}"),
-            "the session's consent record holds an unknown launch value (some-future-option); no response sent"
+            format!(
+                "the session's consent record holds an unknown launch value ({marker}); no response sent"
+            )
         );
     }
 }
