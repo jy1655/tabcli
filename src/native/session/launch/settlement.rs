@@ -1,6 +1,6 @@
 //! Failure settlement for an addressed launch. Each route establishes its authority
 //! under the lifecycle lock before publishing status and retiring the Claim.
-#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(test)]
 use super::START_TIMEOUT;
 use super::{
     Phase, RESIDUAL_SURFACE_MARKER, Record, SURFACE_FINISHED, WAIT_POLL, confirmed,
