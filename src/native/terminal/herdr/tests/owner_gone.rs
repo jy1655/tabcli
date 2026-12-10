@@ -2376,10 +2376,8 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
             Adapter::with_core(fixture.console.clone()),
             Adapter::with_core(fixture.core.clone()),
         );
-        use crate::native::terminal::{
-            close_authority::windows_live_herdr_teardown, windows_dispatch,
-        };
-        let projected = windows_live_herdr_teardown(
+        use crate::native::terminal::{close_authority::live_owner_teardown, windows_dispatch};
+        let projected = live_owner_teardown(
             windows_dispatch::verify_surface(&dispatch, &surface, None),
             CloseCause::Explicit,
             || {
@@ -2389,6 +2387,7 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
                     &surface,
                     Duration::from_secs(60),
                 )
+                .map(|present| !present)
             },
         );
         match label {
@@ -2422,8 +2421,10 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
     }
 }
 
+// Only an explicit close ends a live attested owner whose terminal is proven absent, on every
+// OS; the cleanup after a refused reopen keeps the proof's error and the handle.
 #[test]
-fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
+fn cleanup_of_an_absent_live_herdr_terminal_never_ends_its_owner() {
     use crate::native::terminal::{close_authority, windows_dispatch};
     let fixture = Fixture::new("ready", &complete_owner());
     fixture.remove();
@@ -2435,8 +2436,7 @@ fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
     let proof = || windows_dispatch::verify_surface(&dispatch, &surface, None);
     let presence = || panic!("cleanup cannot request presence for teardown");
     let error =
-        close_authority::windows_live_herdr_teardown(proof(), CloseCause::Cleanup, presence)
-            .unwrap_err();
+        close_authority::live_owner_teardown(proof(), CloseCause::Cleanup, presence).unwrap_err();
     assert_eq!(error.to_string(), "Herdr terminal t7 no longer exists");
     #[cfg(windows)]
     {
@@ -2458,14 +2458,13 @@ fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
 }
 
 // The macOS and Linux decision for the cleanup after a refused reopen, with a live attested
-// owner whose terminal the verified core reports absent. No command reaches it there today:
-// reopen is Claude's alone, and Claude admits it only on native Windows.
+// owner whose terminal the verified core reports absent: as on Windows, the cleanup keeps the
+// ownership proof's error, asks no presence and ends nothing. No command reaches it there
+// today: reopen is Claude's alone, and Claude admits it only on native Windows.
 #[cfg(unix)]
 #[test]
-fn posix_cleanup_of_an_absent_live_herdr_terminal_ends_the_owner() {
-    use crate::native::terminal::close_authority::{
-        TerminalCloseAuthority, decide, test_support::TestObservation,
-    };
+fn posix_cleanup_of_an_absent_live_herdr_terminal_keeps_its_owner() {
+    use crate::native::terminal::close_authority::{decide, test_support::TestObservation};
     use crate::native::terminal::posix;
     let fixture = Fixture::new("ready", &complete_owner());
     fixture.remove();
@@ -2488,9 +2487,17 @@ fn posix_cleanup_of_an_absent_live_herdr_terminal_ends_the_owner() {
             )
         })
         .with_attest(|| Ok(()));
+    let result = decide(&observation, SESSION, &surface, deadline);
     assert_eq!(
-        decide(&observation, SESSION, &surface, deadline).unwrap(),
-        TerminalCloseAuthority::OwnerTeardown
+        result.map_err(|error| error_text(&error)),
+        Err("Herdr terminal t7 no longer exists".to_owned()),
+        "{:?}",
+        observation.calls()
+    );
+    let calls = observation.calls();
+    assert!(
+        !calls.contains(&"presence") && !calls.contains(&"attest"),
+        "{calls:?}"
     );
     assert_eq!(fixture.mutations(), (0, 0));
 }

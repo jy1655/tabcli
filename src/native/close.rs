@@ -358,8 +358,8 @@ impl StartedFromClose {
 
 // Closes a native surface through the terminal-close authority checks or settles an eligible
 // copy from its records. `cause` says why: only an explicit close
-// acts on a gone owner's terminal by its creation record; a cleanup after another command
-// keeps the earlier authorities. `reason` is kept in the closed status when the close itself
+// acts on a gone owner's terminal by its creation record or ends a live owner whose surface is
+// proven absent; a cleanup after another command keeps the earlier authorities. `reason` is kept in the closed status when the close itself
 // reports nothing, so a session closed because of a detected conflict still says why.
 pub(super) fn close_session_surface(
     directory: &Path,

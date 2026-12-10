@@ -105,8 +105,9 @@ impl From<crate::native::session::owner::Reading> for OwnerReading {
 }
 
 /// Why a close runs. Only `close-session --explicit` (and the sessions it lists with
-/// `--with-started-from`) may act on a gone owner's terminal by its creation record; a close
-/// that cleans up after another command keeps the earlier authorities only.
+/// `--with-started-from`) may act on a gone owner's terminal by its creation record or end a live
+/// attested owner whose surface is proven absent; a close that cleans up after another command
+/// keeps the earlier authorities only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::native) enum CloseCause {
     Explicit,
@@ -438,15 +439,18 @@ fn unowned_close(
     )
 }
 
-#[cfg(any(windows, all(test, any(target_os = "macos", target_os = "linux"))))]
-pub(in crate::native::terminal) fn windows_live_herdr_teardown(
+/// A live attested owner whose ownership proof failed: whether the close may end it because its
+/// surface is proven absent. Only an explicit close may, on every OS; any other close keeps the
+/// proof's error, and `absent` is not asked.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(in crate::native::terminal) fn live_owner_teardown(
     proof: Result<()>,
     cause: CloseCause,
-    present: impl FnOnce() -> Result<bool>,
+    absent: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
     match proof {
         Ok(()) => Ok(false),
-        Err(_) if cause == CloseCause::Explicit && matches!(present(), Ok(false)) => Ok(true),
+        Err(_) if cause == CloseCause::Explicit && matches!(absent(), Ok(true)) => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -654,14 +658,14 @@ pub(in crate::native) fn decide(
                 } else {
                     ownership_proof()
                 };
-                if let Err(error) = proof {
+                if proof.is_err() {
                     close_remaining(deadline)?;
-                    let absent = observation
+                }
+                if live_owner_teardown(proof, observation.cause(), || {
+                    observation
                         .evidence()
-                        .surface_absent(Some(&owner), Box::new(surface_present));
-                    if !matches!(absent, Ok(true)) {
-                        return Err(error);
-                    }
+                        .surface_absent(Some(&owner), Box::new(surface_present))
+                })? {
                     observation.attest_owner()?;
                     return Ok(TerminalCloseAuthority::OwnerTeardown);
                 }
@@ -704,11 +708,9 @@ pub(in crate::native) fn decide(
                     && session.kind == terminal::TerminalKind::Herdr
                 {
                     return Ok(
-                        if windows_live_herdr_teardown(
-                            ownership_proof(),
-                            observation.cause(),
-                            surface_present,
-                        )? {
+                        if live_owner_teardown(ownership_proof(), observation.cause(), || {
+                            surface_present().map(|present| !present)
+                        })? {
                             TerminalCloseAuthority::WindowsHerdrTeardown(Box::new(owner))
                         } else {
                             TerminalCloseAuthority::LiveOwner
