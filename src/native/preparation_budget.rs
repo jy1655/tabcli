@@ -1,52 +1,64 @@
 //! The request deadline during synchronous start preparation.
-use std::{cell::Cell, fs, io, path::Path, time::Instant};
+use std::{
+    cell::RefCell,
+    fs, io,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use super::clock::{Clock, SystemClock};
+
+struct Budget {
+    end: Instant,
+    clock: Box<dyn Clock>,
+    writes: Vec<&'static str>,
+}
 
 thread_local! {
-    static WRITES: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
-    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static BUDGET: RefCell<Option<Budget>> = const { RefCell::new(None) };
 }
 
 pub(in crate::native) fn deadline() -> Option<Instant> {
-    DEADLINE.get()
+    BUDGET.with_borrow(|budget| budget.as_ref().map(|budget| budget.end))
 }
 
-pub(in crate::native) fn during<T>(deadline: Instant, prepare: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Instant>, Vec<&'static str>);
+pub(in crate::native) fn during<T>(end: Instant, prepare: impl FnOnce() -> T) -> T {
+    with_clock(end, SystemClock, prepare)
+}
+
+#[cfg(test)]
+pub(in crate::native) fn during_with_clock<T>(
+    end: Instant,
+    clock: impl Clock + 'static,
+    prepare: impl FnOnce() -> T,
+) -> T {
+    with_clock(end, clock, prepare)
+}
+
+fn with_clock<T>(end: Instant, clock: impl Clock + 'static, prepare: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Budget>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            DEADLINE.set(self.0);
-            WRITES.replace(std::mem::take(&mut self.1));
+            BUDGET.replace(self.0.take());
         }
     }
-    let _restore = Restore(DEADLINE.replace(Some(deadline)), WRITES.take());
+
+    let _restore = Restore(BUDGET.replace(Some(Budget {
+        end,
+        clock: Box::new(clock),
+        writes: Vec::new(),
+    })));
     prepare()
 }
 
-#[cfg(test)]
-thread_local! {
-    static EXPIRE_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(in crate::native) fn expire_at<T>(step: &'static str, prepare: impl FnOnce() -> T) -> T {
-    struct Restore(Option<&'static str>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            EXPIRE_AT.set(self.0);
-        }
-    }
-    let _restore = Restore(EXPIRE_AT.replace(Some(step)));
-    during(Instant::now() + std::time::Duration::from_secs(60), prepare)
-}
-
 pub(in crate::native) fn wrote(fact: &'static str) {
-    if deadline().is_some() {
-        WRITES.with_borrow_mut(|writes| {
-            if !writes.contains(&fact) {
-                writes.push(fact);
-            }
-        });
-    }
+    BUDGET.with_borrow_mut(|budget| {
+        if let Some(budget) = budget
+            && !budget.writes.contains(&fact)
+        {
+            budget.writes.push(fact);
+        }
+    });
 }
 
 /// Record creation only for the caller that won the exclusive create.
@@ -127,60 +139,148 @@ fn permissions(path: &Path) -> Option<Vec<u32>> {
 }
 
 pub(in crate::native) fn before(step: &'static str) -> anyhow::Result<()> {
-    let Some(deadline) = deadline() else {
-        return Ok(());
-    };
-    #[cfg(test)]
-    let now = if EXPIRE_AT.get() == Some(step) {
-        deadline
-    } else {
-        Instant::now()
-    };
-    #[cfg(not(test))]
-    let now = Instant::now();
-    if now >= deadline {
-        let earlier = WRITES.with_borrow(|writes| writes.join("; "));
+    BUDGET.with_borrow_mut(|budget| {
+        let Some(budget) = budget else {
+            return Ok(());
+        };
+        if budget.clock.now() < budget.end {
+            return Ok(());
+        }
         let mut message =
             format!("the request's deadline passed before {step}; no Session was created");
-        if !earlier.is_empty() {
+        for fact in &budget.writes {
             message.push_str("; ");
-            message.push_str(&earlier);
+            message.push_str(fact);
         }
-        anyhow::bail!(crate::native::failure_kind::TimedOut::new(message));
-    }
-    Ok(())
+        Err(crate::native::failure_kind::TimedOut::new(message).into())
+    })
 }
 
-pub(in crate::native) fn lock(
-    file: &std::fs::File,
-    end: Instant,
-    step: &'static str,
-) -> anyhow::Result<()> {
+pub(in crate::native) fn lock(file: &fs::File, step: &'static str) -> anyhow::Result<()> {
+    if deadline().is_none() {
+        return Ok(file.lock()?);
+    }
     loop {
         before(step)?;
         match file.try_lock() {
             Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                std::thread::sleep(
-                    end.saturating_duration_since(Instant::now())
-                        .min(std::time::Duration::from_millis(5)),
-                );
+            Err(fs::TryLockError::WouldBlock) => {
+                BUDGET.with_borrow_mut(|budget| {
+                    let budget = budget.as_mut().expect("active preparation budget");
+                    let remaining = budget.end.saturating_duration_since(budget.clock.now());
+                    budget.clock.sleep(remaining.min(Duration::from_millis(5)));
+                });
             }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
     }
 }
 
+// Run an uncontended fixture once to count its clock reads, then replay from
+// fresh state with expiry at each observed read.
 #[cfg(test)]
-pub(in crate::native) fn spend() {
-    DEADLINE.set(Some(Instant::now()));
+pub(in crate::native) fn sweep_expiry<T, Evidence>(
+    mut run: impl FnMut(super::clock::ExpiresAtRead, Instant) -> (anyhow::Result<T>, Evidence),
+) -> Vec<(anyhow::Error, Evidence)> {
+    use super::clock::ExpiresAtRead;
+
+    let start = Instant::now();
+    let end = start + Duration::from_secs(1);
+    let clock = ExpiresAtRead::new(start, end, usize::MAX);
+    let reads = clock.reads();
+    let (success, _) = run(clock, end);
+    assert!(
+        success.is_ok(),
+        "unexpired fixture failed: {:?}",
+        success.err()
+    );
+    (0..reads.get())
+        .map(|before_expiry| {
+            let (result, evidence) = run(ExpiresAtRead::new(start, end, before_expiry), end);
+            (
+                result.err().expect("fixture succeeded after expiry"),
+                evidence,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
-#[test]
-fn request_deadline_injected_expiry_is_restored_on_unwind() {
-    expire_at("outer", || {
-        let _ = std::panic::catch_unwind(|| expire_at("inner", || panic!("injected")));
-        assert!(before("outer").is_err(), "outer expiry was lost");
-    });
+mod tests {
+    use super::*;
+    use crate::native::clock::FakeClock;
+
+    #[test]
+    fn request_deadline_checks_before_trying_an_available_lock() {
+        let temp = tempfile::tempfile().unwrap();
+        let end = Instant::now();
+        let error =
+            during_with_clock(end, FakeClock::new(end), || lock(&temp, "test lock")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the request's deadline passed before test lock; no Session was created"
+        );
+        temp.try_lock().unwrap();
+    }
+
+    #[test]
+    fn request_deadline_restores_the_clock_and_write_facts_with_its_scope() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(1);
+        let clock = FakeClock::new(start);
+        let now = clock.shared();
+        wrote("unscoped fact");
+        during_with_clock(end, clock, || {
+            wrote("outer first");
+            wrote("outer second");
+            wrote("outer first");
+            assert_eq!(deadline(), Some(end));
+
+            let later = end + Duration::from_secs(1);
+            let inner_error = during_with_clock(later, FakeClock::new(later), || {
+                assert_eq!(deadline(), Some(later));
+                wrote("inner fact");
+                before("inner step")
+            })
+            .unwrap_err();
+            assert_eq!(
+                inner_error.to_string(),
+                "the request's deadline passed before inner step; no Session was created; inner fact"
+            );
+            let unwind = std::panic::catch_unwind(|| {
+                during_with_clock(later, FakeClock::new(later), || {
+                    wrote("unwound fact");
+                    panic!("fixture unwinds");
+                });
+            });
+            assert!(unwind.is_err());
+
+            assert_eq!(deadline(), Some(end));
+            before("outer step").unwrap();
+            std::thread::spawn(|| {
+                assert_eq!(deadline(), None);
+                wrote("worker fact");
+                before("worker step").unwrap();
+            })
+            .join()
+            .unwrap();
+
+            now.set(end);
+            let outer_error = before("outer step").unwrap_err();
+            assert_eq!(
+                outer_error.to_string(),
+                "the request's deadline passed before outer step; no Session was created; outer first; outer second"
+            );
+        });
+        assert_eq!(deadline(), None);
+        before("outside").unwrap();
+
+        let next_error =
+            during_with_clock(end, FakeClock::new(end), || before("next step")).unwrap_err();
+        assert_eq!(
+            next_error.to_string(),
+            "the request's deadline passed before next step; no Session was created"
+        );
+        assert_eq!(deadline(), None);
+    }
 }

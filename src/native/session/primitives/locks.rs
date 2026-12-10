@@ -105,8 +105,11 @@ impl Drop for TurnClaimLock {
 }
 
 impl TurnClaimLock {
-    pub(in crate::native) fn for_reopen(directory: &Path, end: std::time::Instant) -> Result<Self> {
+    pub(in crate::native) fn for_reopen(directory: &Path) -> Result<Self> {
         use crate::native::preparation_budget;
+        if preparation_budget::deadline().is_none() {
+            return lock_turn_claim(&directory.join(TURN_CLAIM_LOCK_FILE));
+        }
         const STEP: &str = "claiming the reopen source lock";
         preparation_budget::before(STEP)?;
         let mut options = OpenOptions::new();
@@ -120,7 +123,7 @@ impl TurnClaimLock {
             "the reopen source lock file was created",
         )
         .with_context(|| format!("failed to open {}", path.display()))?;
-        preparation_budget::lock(&file, end, STEP).map_err(|error| {
+        preparation_budget::lock(&file, STEP).map_err(|error| {
             if error.is::<crate::native::failure_kind::TimedOut>() {
                 error
             } else {

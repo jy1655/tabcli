@@ -286,10 +286,7 @@ fn with_record_under<T>(
         "workspace consent lock permissions were set",
         || RecordStore::set_file_private(&lock),
     )?;
-    match preparation_budget::deadline() {
-        Some(end) => preparation_budget::lock(&lock, end, "locking workspace consent")?,
-        None => lock.lock()?,
-    }
+    preparation_budget::lock(&lock, "locking workspace consent")?;
     let record = read_store(&path)?
         .map(|s| serde_json::from_str(&s))
         .transpose()?;
@@ -1419,57 +1416,156 @@ mod tests {
 }
 
 #[cfg(test)]
-#[test]
-fn request_deadline_consent_record_is_absent() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let canonical = workspace.path().canonicalize().unwrap();
-    let env = Environment::at_home(root.path());
-    let result = crate::native::preparation_budget::expire_at("writing workspace consent", || {
-        assess_with(root.path(), &canonical, &env)
-    });
-    assert!(
-        !record_path(root.path(), &canonical).exists(),
-        "consent record was written"
-    );
-    assert!(result.is_err());
-    let error = crate::native::preparation_budget::expire_at("writing workspace consent", || {
-        assess_with(root.path(), &canonical, &env)
-    })
-    .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "the request's deadline passed before writing workspace consent; no Session was created"
-    );
-}
+mod preparation_tests {
+    use super::*;
+    use crate::native::clock::{ExpiresAtRead, FakeClock};
+    use crate::native::preparation_budget::{during_with_clock, sweep_expiry};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
-#[cfg(test)]
-#[test]
-fn request_deadline_reports_a_state_root_created_during_consent() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("missing").join("state");
-    let workspace = temp.path().canonicalize().unwrap();
-    for created in [true, false] {
-        assert_eq!(root.exists(), !created);
-        let error = crate::native::preparation_budget::expire_at(
-            "opening the workspace consent lock",
-            || with_record(&root, &workspace, |_, _| Ok(())),
-        )
-        .unwrap_err();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&root).unwrap().permissions().mode() & 0o7777,
-                0o700
+    #[test]
+    fn request_deadline_consent_record_is_absent() {
+        const TIMEOUT: &str = "the request's deadline passed before writing workspace consent; no Session was created";
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = workspace.path().canonicalize().unwrap();
+        let assess = |root: &Path| assess_with(root, &canonical, &Environment::at_home(root));
+
+        let expiries = sweep_expiry(|clock, end| {
+            let root = tempfile::tempdir().unwrap();
+            let result = during_with_clock(end, clock, || assess(root.path()));
+            (result, record_path(root.path(), &canonical).exists())
+        });
+        assert!(expiries.iter().all(|(_, exists)| !exists));
+        let write = expiries
+            .iter()
+            .position(|(error, _)| error.to_string().starts_with(TIMEOUT))
+            .expect("expiry before the Record write");
+
+        let retries = sweep_expiry(|clock, end| {
+            let root = tempfile::tempdir().unwrap();
+            let initial = ExpiresAtRead::new(end - Duration::from_secs(1), end, write);
+            let error = during_with_clock(end, initial, || assess(root.path())).unwrap_err();
+            assert!(error.to_string().starts_with(TIMEOUT), "{error:#}");
+            assert!(!record_path(root.path(), &canonical).exists());
+            let result = during_with_clock(end, clock, || assess(root.path()));
+            (result, record_path(root.path(), &canonical).exists())
+        });
+        assert!(retries.iter().all(|(_, exists)| !exists));
+        assert!(
+            retries
+                .iter()
+                .any(|(error, _)| error.to_string() == TIMEOUT),
+            "{retries:?}"
+        );
+    }
+
+    #[test]
+    fn request_deadline_reports_a_state_root_created_during_consent() {
+        const OPEN: &str = "the request's deadline passed before opening the workspace consent lock; no Session was created";
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = workspace.path().canonicalize().unwrap();
+        let prepare = |root: &Path| with_record(root, &canonical, |_, _| Ok(()));
+        let missing_root = |temp: &tempfile::TempDir| temp.path().join("missing").join("state");
+        let has_only_directories = |root: &Path| {
+            if !root.join("workspace-consent").is_dir() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(root).unwrap().permissions().mode() & 0o7777,
+                    0o700
+                );
+            }
+            !root.join("state-root.durable").exists()
+                && !record_path(root, &canonical)
+                    .with_extension("lock")
+                    .exists()
+        };
+
+        let expiries = sweep_expiry(|clock, end| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = missing_root(&temp);
+            let result = during_with_clock(end, clock, || prepare(&root));
+            (result, has_only_directories(&root))
+        });
+        let open = expiries
+            .iter()
+            .position(|(error, prepared)| {
+                *prepared
+                    && error.to_string().starts_with(OPEN)
+                    && error.to_string().contains("the state root was created")
+            })
+            .expect("expiry after root creation and before the lock is opened");
+
+        let retries = sweep_expiry(|clock, end| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = missing_root(&temp);
+            let initial = ExpiresAtRead::new(end - Duration::from_secs(1), end, open);
+            let error = during_with_clock(end, initial, || prepare(&root)).unwrap_err();
+            assert!(
+                error.to_string().contains("the state root was created"),
+                "{error:#}"
             );
-        }
-        assert!(!root.join("state-root.durable").exists());
-        assert!(root.is_dir());
-        assert_eq!(
-            error.to_string().contains("the state root was created"),
-            created,
+            assert!(has_only_directories(&root));
+            let result = during_with_clock(end, clock, || prepare(&root));
+            (result, has_only_directories(&root))
+        });
+        assert!(
+            retries.iter().any(|(error, prepared)| {
+                *prepared
+                    && error.to_string().starts_with(OPEN)
+                    && !error.to_string().contains("the state root was created")
+            }),
+            "{retries:?}"
+        );
+    }
+
+    #[test]
+    fn request_deadline_contended_workspace_consent_preserves_the_record() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = workspace.path().canonicalize().unwrap();
+        assess_with(root.path(), &canonical, &Environment::at_home(root.path())).unwrap();
+        let path = record_path(root.path(), &canonical);
+        let bytes = fs::read(&path).unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        holder.lock().unwrap();
+
+        let worker_root = root.path().to_owned();
+        let (done, outcome) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let duration = Duration::from_millis(7);
+            let clock = FakeClock::new(start);
+            let now = clock.shared();
+            let result = during_with_clock(start + duration, clock, || {
+                with_record(&worker_root, &canonical, |_, _| {
+                    bail!("entered Record callback")
+                })
+            });
+            done.send((result, now.get() - start)).unwrap();
+        });
+        let refused = outcome.recv_timeout(Duration::from_secs(3));
+        drop(holder);
+        worker.join().unwrap();
+        let (result, elapsed): (Result<()>, _) = refused.expect("consent waited past its deadline");
+        let error = result.unwrap_err();
+        assert!(
+            error.is::<crate::native::failure_kind::TimedOut>(),
             "{error:#}"
         );
+        assert_eq!(
+            error.to_string(),
+            "the request's deadline passed before locking workspace consent; no Session was created"
+        );
+        assert_eq!(elapsed, Duration::from_millis(7));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }

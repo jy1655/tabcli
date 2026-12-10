@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::clock::FakeClock;
 use crate::native::reopen::*;
 use crate::native::session::close as session_close;
 use crate::native::session::launch;
@@ -64,7 +65,14 @@ const REOPEN_TEST_CONVERSATION: &str = "6928ca1c-1234-4abc-8def-0123456789ab";
 fn pre_creation_refusal_releases_the_marker_after_the_competing_holder() {
     use std::sync::mpsc;
 
-    let root = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(base.path()).unwrap();
+    let durable = [base.path().to_owned()];
+    assert_eq!(
+        session::primitives::create_state_root(root.path(), &durable).unwrap(),
+        None
+    );
+    let worker_root = root.path().to_owned();
     let id = "session-precreation";
     let directory = write_closed_reopen_source(
         root.path(),
@@ -75,10 +83,12 @@ fn pre_creation_refusal_releases_the_marker_after_the_competing_holder() {
     );
     let source = inspect_reopen_source(&directory, id).unwrap();
     let worker_directory = directory.clone();
-    let before = snapshot_directory(&directory);
+    let before = snapshot_directory(root.path());
+    let before_root = fs::read_dir(root.path()).unwrap().count();
     let (reserved, wait_reserved) = mpsc::channel();
     let (held, wait_held) = mpsc::channel();
     let (rolling_back, wait_rollback) = mpsc::channel();
+    let rendezvous = Duration::from_secs(3);
     let worker = thread::spawn(move || {
         use crate::native::session::primitives::close_io_test::{Point, during};
         during(
@@ -88,11 +98,16 @@ fn pre_creation_refusal_releases_the_marker_after_the_competing_holder() {
                 }
             },
             || {
-                preparation_budget::expire_at("creating the Session directory", || {
+                let start = Instant::now();
+                let end = start + Duration::from_secs(1);
+                let clock = FakeClock::new(start);
+                let now = clock.shared();
+                preparation_budget::during_with_clock(end, clock, || {
                     create_reopened_session(&worker_directory, id, &source, || {
                         reserved.send(()).unwrap();
-                        wait_held.recv().unwrap();
-                        preparation_budget::before("creating the Session directory")?;
+                        wait_held.recv_timeout(rendezvous).unwrap();
+                        now.set(end);
+                        Store::create_directory(&worker_root, &durable)?;
                         panic!("expired directory allocation")
                     })
                 })
@@ -102,20 +117,23 @@ fn pre_creation_refusal_releases_the_marker_after_the_competing_holder() {
         .unwrap()
     });
 
-    wait_reserved.recv().unwrap();
+    wait_reserved.recv_timeout(rendezvous).unwrap();
     let lock = Store::open_unchecked(&directory).lock().unwrap();
     held.send(()).unwrap();
-    wait_rollback.recv().unwrap();
+    let rollback = wait_rollback.recv_timeout(rendezvous);
     drop(lock);
     let error = worker.join().unwrap();
+    rollback.expect("expired rollback did not use the ordinary lock");
     assert!(
-        !error
-            .to_string()
-            .contains("the source was reserved for reopen"),
+        error.is::<crate::native::failure_kind::TimedOut>(),
         "{error:#}"
     );
-    assert_eq!(snapshot_directory(&directory), before);
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    assert_eq!(
+        error.to_string(),
+        "the request's deadline passed before creating the Session directory; no Session was created"
+    );
+    assert_eq!(snapshot_directory(root.path()), before);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), before_root);
     Reservation::claim(&directory, id, REOPEN_TEST_CONVERSATION).unwrap();
 }
 
@@ -136,28 +154,77 @@ fn request_deadline_contended_claim_returns_with_the_lock_still_held() {
     let worker_directory = directory.clone();
     let (done, outcome) = std::sync::mpsc::channel();
     let worker = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let result = preparation_budget::during(deadline, || {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(7);
+        let clock = FakeClock::new(start);
+        let now = clock.shared();
+        let result = preparation_budget::during_with_clock(deadline, clock, || {
             create_reopened_session(&worker_directory, id, &source, || bail!("entered creation"))
         });
-        done.send(result.err().unwrap()).unwrap();
+        done.send((result.err().unwrap(), now.get() - start))
+            .unwrap();
     });
     let refused = outcome.recv_timeout(Duration::from_secs(3));
     drop(lock);
     worker.join().unwrap();
     assert_eq!(snapshot_directory(&directory), before);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
-    let error = refused.expect("claim waited past its deadline");
+    let (error, elapsed) = refused.expect("claim waited past its deadline");
     assert_eq!(
         crate::native::failure_kind::classify(&error),
         Some(crate::native::failure_kind::FailureKind::TimedOut)
     );
+    assert_eq!(
+        error.to_string(),
+        "the request's deadline passed before claiming the reopen source lock; no Session was created"
+    );
+    assert_eq!(elapsed, Duration::from_millis(7));
+    let start = Instant::now();
+    preparation_budget::during_with_clock(
+        start + Duration::from_millis(7),
+        FakeClock::new(start),
+        || Reservation::claim(&directory, id, REOPEN_TEST_CONVERSATION),
+    )
+    .unwrap();
+    assert_eq!(snapshot_directory(&directory), before);
 }
 
 #[test]
 fn request_deadline_marker_is_absent() {
+    let expiries = preparation_budget::sweep_expiry(|clock, end| {
+        let root = tempfile::tempdir().unwrap();
+        let id = "session-expired-marker";
+        let directory = write_closed_reopen_source(
+            root.path(),
+            id,
+            "claude",
+            Some(REOPEN_TEST_CONVERSATION),
+            true,
+        );
+        let lock = directory.join(crate::native::session::test_support::TURN_CLAIM_LOCK_FILE);
+        fs::remove_file(&lock).unwrap();
+        let result = preparation_budget::during_with_clock(end, clock, || {
+            Reservation::claim(&directory, id, REOPEN_TEST_CONVERSATION)
+        });
+        let marker_exists = directory.join(REOPEN_MARKER_FILE).exists();
+        (result.map(drop), (lock.exists(), marker_exists))
+    });
+    assert!(expiries.iter().all(|(_, (_, marker))| !marker));
+    assert!(expiries.iter().any(|(error, (lock, _))| {
+        !lock && error.to_string() ==
+            "the request's deadline passed before claiming the reopen source lock; no Session was created"
+    }), "{expiries:?}");
+    assert!(expiries.iter().any(|(error, (lock, _))| {
+        *lock && error.to_string().starts_with(
+            "the request's deadline passed before writing the reopen marker; no Session was created; the reopen source lock file was created"
+        )
+    }), "{expiries:?}");
+}
+
+#[test]
+fn request_deadline_expired_after_creation_does_not_prevent_marker_finalization() {
     let root = tempfile::tempdir().unwrap();
-    let id = "session-expired-marker";
+    let id = "session-finalizing-source";
     let directory = write_closed_reopen_source(
         root.path(),
         id,
@@ -165,20 +232,20 @@ fn request_deadline_marker_is_absent() {
         Some(REOPEN_TEST_CONVERSATION),
         true,
     );
-    fs::remove_file(directory.join(crate::native::session::test_support::TURN_CLAIM_LOCK_FILE))
-        .unwrap();
-    let result = preparation_budget::expire_at("writing the reopen marker", || {
-        Reservation::claim(&directory, id, REOPEN_TEST_CONVERSATION)
+    let start = Instant::now();
+    let end = start + Duration::from_millis(7);
+    let clock = FakeClock::new(start);
+    let now = clock.shared();
+    preparation_budget::during_with_clock(end, clock, || {
+        let marker = Reservation::claim(&directory, id, REOPEN_TEST_CONVERSATION).unwrap();
+        now.set(end);
+        marker.finalize("session-created-child").unwrap();
     });
-    assert!(
-        !directory.join(REOPEN_MARKER_FILE).exists(),
-        "marker was written"
-    );
-    let error = result.unwrap_err();
-    assert!(
-        error.to_string().contains("source lock file was created"),
-        "{error:#}"
-    );
+    let marker: ReopenMarker = Reader::open_unchecked(&directory)
+        .record(CoreRecord::ReopenMarker)
+        .json()
+        .unwrap();
+    assert_eq!(marker.reopened_by.as_deref(), Some("session-created-child"));
 }
 
 #[test]

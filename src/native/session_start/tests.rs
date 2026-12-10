@@ -1955,12 +1955,16 @@ fn an_expired_request_refuses_at_the_workspace_and_writes_no_consent() {
         .unwrap();
         let request = ask(provider);
         let deadline = Instant::now();
-        let error = preparation_budget::during(deadline, || {
-            resolve(
-                fresh_resolution(&request, context::resolve(&[]).unwrap(), selection, caller),
-                deadline,
-            )
-        })
+        let error = preparation_budget::during_with_clock(
+            deadline,
+            crate::native::clock::FakeClock::new(deadline),
+            || {
+                resolve(
+                    fresh_resolution(&request, context::resolve(&[]).unwrap(), selection, caller),
+                    deadline,
+                )
+            },
+        )
         .err()
         .expect("the deadline ends the resolution");
         assert!(
@@ -2227,14 +2231,18 @@ fn request_deadline_consumed_by_caller_verification_is_a_timeout() {
         if cfg!(windows) && provider == Some(FirstPartyCli::Codex) {
             continue;
         }
-        let error = preparation_budget::during(Instant::now() + Duration::from_secs(60), || {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(1);
+        let clock = crate::native::clock::FakeClock::new(start);
+        let now = clock.shared();
+        let error = preparation_budget::during_with_clock(end, clock, || {
             check_caller(
                 terminal::Selection::Herdr {
                     fallback: platform_fallback(),
                 },
                 provider,
                 |_| {
-                    preparation_budget::spend();
+                    now.set(end);
                     bail!("Run inside Herdr")
                 },
             )

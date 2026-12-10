@@ -61,7 +61,7 @@ impl Clock for FakeClock {
 // A clock that answers `start` for a given number of reads and `expired` from then on: it
 // places the expiry of a budget at one exact read, so a table of cases can expire it at
 // each check of a sequence in turn. `reads` counts every read, the expired ones included.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(in crate::native) struct ExpiresAtRead {
     start: Instant,
     expired: Instant,
@@ -69,7 +69,7 @@ pub(in crate::native) struct ExpiresAtRead {
     reads: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 impl ExpiresAtRead {
     pub(in crate::native) fn new(start: Instant, expired: Instant, unexpired_reads: usize) -> Self {
         Self {
@@ -85,7 +85,7 @@ impl ExpiresAtRead {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 impl Clock for ExpiresAtRead {
     fn now(&mut self) -> Instant {
         let read = self.reads.get();

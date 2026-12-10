@@ -696,11 +696,7 @@ impl Reservation {
             .path()
             .to_owned();
         use crate::native::preparation_budget;
-        let store = Store::open_unchecked(directory);
-        let _lock = match preparation_budget::deadline() {
-            Some(end) => session::TurnClaimLock::for_reopen(directory, end)?,
-            None => store.lock()?,
-        };
+        let _lock = session::TurnClaimLock::for_reopen(directory)?;
         if let Some(stale) = verify_reopen_source_is_closed(directory, id)? {
             // The gate re-ran under the lock, so the stale marker still names a refused launch
             // whose cleanup is verified now; releasing it here is the reconciliation the

@@ -182,15 +182,14 @@ the process attester), the macOS launch binding wait, the macOS launch host's wa
 handoff (with its capture result and binding observation ports), the macOS shell environment
 capture's report wait, the launcher's wait for a
 confirmed launch (with its surface presence port), the Herdr Unix socket read (with its poll and
-receive steps), and the close scope. The close deadline stays an ambient scope by design, because record primitives and
-the AppleScript diagnostics read it without a parameter; the scope's clock is a field of that
-scope, set only by tests, and `close_now` reads it or the system clock. Some production code reads
+receive steps), the start preparation scope, and the close scope. The close deadline stays an
+ambient scope by design, because record primitives and the AppleScript diagnostics read it without
+a parameter; the scope's clock is a field of that scope, set only by tests, and `close_now` reads
+it or the system clock. Some production code reads
 time differently under `cfg(test)`. For example, `unix_ms()`, the wall clock in
 `src/native/session/primitives.rs`, returns the current thread's test pin when one is set
 (`FIXED_UNIX_MS`, which tests set, for example with `FixedWall` in
-`src/native/session/launch/test_support.rs`); a spawned thread does not inherit the pin. `before`
-in `src/native/session_start/deadline.rs` takes the request deadline as reached at the step a
-test names with `expire_at`.
+`src/native/session/launch/test_support.rs`); a spawned thread does not inherit the pin.
 
 Status shares one clock with its snapshot retries and Origin observations. Its budget tests
 keep real Readers and locks, advance the fake clock through the existing observation hooks,
