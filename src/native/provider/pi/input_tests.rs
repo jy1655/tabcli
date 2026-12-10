@@ -948,7 +948,9 @@ fn input_claim_pi_withholds_surface_handoff_after_replacement() {
         }
         fn send(&mut self, _: &TurnContext<'_>, _: &Path) -> terminal::TerminalSendResult {
             self.writes.set(self.writes.get() + 1);
-            Ok(())
+            Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
+                "the preflight let the frame reach the Surface"
+            )))
         }
     }
 
@@ -957,8 +959,8 @@ fn input_claim_pi_withholds_surface_handoff_after_replacement() {
     } else {
         ("tmux", "pane")
     };
-    for (kind, surface_id) in [native, ("herdr", "t7")] {
-        for initial in [true, false] {
+    for (kind, surface_id) in [("herdr", "t7"), native] {
+        for initial in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let pending = super::test_support::claim_pending_turn(directory.path());
             let store = Store::open_unchecked(directory.path());
@@ -997,6 +999,11 @@ fn input_claim_pi_withholds_surface_handoff_after_replacement() {
             record.remove().unwrap();
             record.write_private(b"successor").unwrap();
             let outcome = transport.send(&turn, &prepared, Some(&path));
+            assert_eq!(
+                writes.get(),
+                0,
+                "{kind}, initial={initial}: stale Claim reached the Surface"
+            );
             let Outcome::NotSent(error) = outcome else {
                 panic!("{outcome:?}")
             };
@@ -1006,7 +1013,6 @@ fn input_claim_pi_withholds_surface_handoff_after_replacement() {
                 "Pi turn claim retired or changed"
             };
             assert_eq!(error.to_string(), expected);
-            assert_eq!(writes.get(), 0);
             assert_eq!(fs::read(record.path()).unwrap(), b"successor");
         }
     }
