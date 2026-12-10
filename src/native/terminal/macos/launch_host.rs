@@ -73,124 +73,114 @@ pub(in crate::native::terminal) fn run(
             }
         }
         admit_host(&store, token, kind, identity)?;
-        // The host's estimate, which the preparing record and the launch log carry. The capture
-        // decides the budget it enforces when it starts, a little later, and the next record
-        // carries that one.
-        let budget_ms = capture_budget(clock.now(), deadline).as_millis() as u64;
-        host::advance(
-            &store,
-            token,
-            identity,
-            host::Stage::EnvironmentPreparing,
-            host::Progress {
-                elapsed_ms: recorder.elapsed(clock.now()).as_millis() as u64,
-                capture_budget_ms: budget_ms,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| recorder.report_expiry(error))?;
-        launch::log(
-            &store,
-            &format!("shell_environment_started budget_ms={budget_ms}"),
-        );
-        let base: Vec<_> = std::env::vars_os().collect();
-        let (send, receive) = mpsc::sync_channel(1);
-        // A failed binding returns promptly. The host exits on that failure; the
-        // capture supervisor's lifetime pipe then owns cleanup, without joining here.
-        std::thread::Builder::new()
-            .name("shell-environment".into())
-            .spawn(move || {
-                let _ = send.send(shell_environment::capture(base, deadline));
-            })
-            .map_err(|_| {
-                recorder.refuse(
-                    Refusal {
+        recorder.with_diagnosis(&mut clock, |clock| {
+            // The host's estimate, which the preparing record and the launch log carry. The capture
+            // decides the budget it enforces when it starts, a little later, and the next record
+            // carries that one.
+            let budget_ms = capture_budget(clock.now(), deadline).as_millis() as u64;
+            host::advance(
+                &store,
+                token,
+                identity,
+                host::Stage::EnvironmentPreparing,
+                host::Progress {
+                    elapsed_ms: recorder.elapsed(clock.now()).as_millis() as u64,
+                    capture_budget_ms: budget_ms,
+                    ..Default::default()
+                },
+            )?;
+            launch::log(
+                &store,
+                &format!("shell_environment_started budget_ms={budget_ms}"),
+            );
+            let base: Vec<_> = std::env::vars_os().collect();
+            let (send, receive) = mpsc::sync_channel(1);
+            // A failed binding returns promptly. The host exits on that failure; the
+            // capture supervisor's lifetime pipe then owns cleanup, without joining here.
+            std::thread::Builder::new()
+                .name("shell-environment".into())
+                .spawn(move || {
+                    let _ = send.send(shell_environment::capture(base, deadline));
+                })
+                .map_err(|_| {
+                    AdmittedFailure::Refused(Refusal {
                         reason: host::FailureReason::CaptureSpawnFailed,
                         exit_code: None,
                         signal: None,
                         capture_elapsed: Some(Duration::ZERO),
                         capture_budget: None,
-                    },
-                    clock.now(),
-                )
-            })?;
-        let captured = await_handoff(
-            &mut clock,
-            start,
-            deadline,
-            &mut ChannelCapture(receive),
-            &mut LockedBinding {
-                store: &store,
+                    })
+                })?;
+            let captured = recorder.wait_for_handoff(
+                clock,
+                deadline,
+                identity,
+                &mut ChannelCapture(receive),
+                &mut LockedBinding {
+                    store: &store,
+                    token,
+                    identity,
+                    session_id,
+                    kind,
+                },
+            )?;
+            let flushed = while_capture_eligible(
+                &store,
                 token,
                 identity,
-                session_id,
-                kind,
-            },
-            &mut |captured, now| recorder.ready(identity, captured, now),
-        )
-        .map_err(|error| recorder.report_expiry(error))?
-        .map_err(|refusal| recorder.refuse(refusal, clock.now()))?;
-        let flushed = while_capture_eligible(
-            &store,
-            token,
-            identity,
-            recorder.elapsed(clock.now()),
-            || Ok(flush_startup_input(name)),
-        )
-        .map_err(|error| recorder.report_expiry(error))?;
-        if flushed.is_err() {
-            return Err(recorder.refuse(
-                Refusal::host(host::FailureReason::InputFlushFailed),
-                clock.now(),
-            ));
-        }
-        host::advance(
-            &store,
-            token,
-            identity,
-            host::Stage::LaunchShellStarting,
-            progress(recorder.elapsed(clock.now()), &captured),
-        )
-        .map_err(|error| recorder.report_expiry(error))?;
-        launch::log(&store, &format!("{prefix}_host_launch_shell"));
-        let error = while_capture_eligible(
-            &store,
-            token,
-            identity,
-            recorder.elapsed(clock.now()),
-            || {
-                let mut shell = crate::native::process_env::helper_command("/bin/zsh");
-                shell
-                    .args(["-f", "-i", "-c", command])
-                    .env_clear()
-                    .envs(captured.variables);
-                for variable in crate::native::process_env::non_provider_removals() {
-                    shell.env_remove(variable);
-                }
-                // All nonstandard descriptors close on successful exec, including the
-                // lifecycle lock. If exec fails, Rust still owns valid descriptors.
-                unsafe {
-                    shell.pre_exec(|| {
-                        for fd in 3..libc::getdtablesize() {
-                            let flags = libc::fcntl(fd, libc::F_GETFD);
-                            if flags >= 0
-                                && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
-                            {
-                                return Err(std::io::Error::last_os_error());
+                recorder.elapsed(clock.now()),
+                || Ok(flush_startup_input(name)),
+            )?;
+            if flushed.is_err() {
+                return Err(AdmittedFailure::Refused(Refusal::host(
+                    host::FailureReason::InputFlushFailed,
+                )));
+            }
+            host::advance(
+                &store,
+                token,
+                identity,
+                host::Stage::LaunchShellStarting,
+                progress(recorder.elapsed(clock.now()), &captured),
+            )?;
+            launch::log(&store, &format!("{prefix}_host_launch_shell"));
+            let error = while_capture_eligible(
+                &store,
+                token,
+                identity,
+                recorder.elapsed(clock.now()),
+                || {
+                    let mut shell = crate::native::process_env::helper_command("/bin/zsh");
+                    shell
+                        .args(["-f", "-i", "-c", command])
+                        .env_clear()
+                        .envs(captured.variables);
+                    for variable in crate::native::process_env::non_provider_removals() {
+                        shell.env_remove(variable);
+                    }
+                    // All nonstandard descriptors close on successful exec, including the
+                    // lifecycle lock. If exec fails, Rust still owns valid descriptors.
+                    unsafe {
+                        shell.pre_exec(|| {
+                            for fd in 3..libc::getdtablesize() {
+                                let flags = libc::fcntl(fd, libc::F_GETFD);
+                                if flags >= 0
+                                    && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
+                                {
+                                    return Err(std::io::Error::last_os_error());
+                                }
                             }
-                        }
-                        Ok(())
-                    });
-                }
-                Ok(shell.exec())
-            },
-        )
-        .map_err(|error| recorder.report_expiry(error))?;
-        let _ = error; // Never log free-form child/startup errors.
-        Err(recorder.refuse(
-            Refusal::host(host::FailureReason::LaunchShellExecFailed),
-            clock.now(),
-        ))
+                            Ok(())
+                        });
+                    }
+                    Ok(shell.exec())
+                },
+            )?;
+            let _ = error; // Never log free-form child/startup errors.
+            Err(AdmittedFailure::Refused(Refusal::host(
+                host::FailureReason::LaunchShellExecFailed,
+            )))
+        })
     })
 }
 
@@ -249,6 +239,17 @@ impl Refusal {
     }
 }
 
+enum AdmittedFailure {
+    Refused(Refusal),
+    Checked(anyhow::Error),
+}
+
+impl From<anyhow::Error> for AdmittedFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Checked(error)
+    }
+}
+
 /// The host's writes for its launch: the host record through `session::launch::host`, then
 /// the launch log. Durations are measured from `start` on the host's clock.
 struct Recorder<'a> {
@@ -261,6 +262,37 @@ struct Recorder<'a> {
 }
 
 impl Recorder<'_> {
+    fn with_diagnosis<T>(
+        &self,
+        clock: &mut dyn Clock,
+        operation: impl FnOnce(&mut dyn Clock) -> Result<T, AdmittedFailure>,
+    ) -> Result<T> {
+        match operation(clock) {
+            Ok(value) => Ok(value),
+            Err(AdmittedFailure::Refused(refusal)) => Err(self.refuse(refusal, clock.now())),
+            Err(AdmittedFailure::Checked(error)) => Err(self.report_expiry(error)),
+        }
+    }
+
+    fn wait_for_handoff(
+        &self,
+        clock: &mut dyn Clock,
+        deadline: Instant,
+        identity: host::HostIdentity,
+        capture: &mut dyn CaptureResult,
+        binding: &mut dyn BindingObservation,
+    ) -> Result<Captured, AdmittedFailure> {
+        await_handoff(
+            clock,
+            self.start,
+            deadline,
+            capture,
+            binding,
+            &mut |captured, now| self.ready(identity, captured, now),
+        )?
+        .map_err(AdmittedFailure::Refused)
+    }
+
     fn elapsed(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.start)
     }
