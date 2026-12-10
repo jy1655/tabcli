@@ -328,7 +328,7 @@ fn release_workflow_job<'a>(workflow: &'a str, job: &str) -> &'a str {
 }
 
 fn release_uses_validated_checkouts(workflow: &str) -> bool {
-    ["test", "build", "integrations", "publish"]
+    ["test", "build", "integrations", "windows-text", "publish"]
         .iter()
         .all(|job| {
             release_workflow_job(workflow, job)
@@ -345,7 +345,7 @@ fn release_builds_wait_for_validation_and_tests(workflow: &str) -> bool {
 
 fn release_publish_waits_for_all_artifacts(workflow: &str) -> bool {
     release_workflow_job(workflow, "publish")
-        .contains("\n    needs: [validate, build, integrations]\n")
+        .contains("\n    needs: [validate, build, integrations, windows-text]\n")
 }
 
 fn release_integration_rehearsal_is_isolated(workflow: &str) -> bool {
@@ -398,7 +398,7 @@ fn release_jobs_build_and_publish_the_validated_commit() {
         1
     );
     assert!(release_uses_validated_checkouts(&workflow));
-    for job in ["test", "build", "integrations", "publish"] {
+    for job in ["test", "build", "integrations", "windows-text", "publish"] {
         let mutated = mutate_release_job(
             &workflow,
             job,
@@ -455,13 +455,18 @@ fn release_dependencies_and_integration_rehearsal_reject_job_local_mutations() {
         );
     }
     assert!(release_publish_waits_for_all_artifacts(&workflow));
-    let mutated = mutate_release_job(
-        &workflow,
-        "publish",
+    for needs in [
+        "needs: [validate, build, windows-text]",
         "needs: [validate, build, integrations]",
-        "needs: [validate, build]",
-    );
-    assert!(!release_publish_waits_for_all_artifacts(&mutated));
+    ] {
+        let mutated = mutate_release_job(
+            &workflow,
+            "publish",
+            "needs: [validate, build, integrations, windows-text]",
+            needs,
+        );
+        assert!(!release_publish_waits_for_all_artifacts(&mutated));
+    }
 
     assert!(release_integration_rehearsal_is_isolated(&workflow));
     for (old, new) in [
@@ -477,8 +482,8 @@ fn release_dependencies_and_integration_rehearsal_reject_job_local_mutations() {
     let mutated = mutate_release_job(
         &workflow,
         "publish",
-        "needs: [validate, build, integrations]",
-        "needs: [validate, build, integrations, integration-rehearsal]",
+        "needs: [validate, build, integrations, windows-text]",
+        "needs: [validate, build, integrations, windows-text, integration-rehearsal]",
     );
     assert!(!release_integration_rehearsal_is_isolated(&mutated));
 }
@@ -537,6 +542,7 @@ fn release_downloads_only_named_release_artifacts() {
     assert!(!scoped_downloads(&mutated));
 }
 
+const WINDOWS_TEXT_JOB: &str = "windows-text";
 const WINDOWS_TEXT_STEP: &str = "      - name: Verify the Windows archive's text members\n";
 
 /// The step that starts with `marker`, up to the next step of the same job.
@@ -548,40 +554,73 @@ fn release_step<'a>(job: &'a str, marker: &str) -> Option<&'a str> {
     Some(&job[start..end])
 }
 
+fn release_job_needs(job: &str) -> Vec<&str> {
+    job.lines()
+        .find_map(|line| line.strip_prefix("    needs: "))
+        .map(|needs| {
+            needs
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(", ")
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The candidate verifier runs in its own read-only job, which publication waits for.
 fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
+    if !workflow.contains(&format!("\n  {WINDOWS_TEXT_JOB}:\n")) {
+        return false;
+    }
+    let job = release_workflow_job(workflow, WINDOWS_TEXT_JOB);
     let publish = release_workflow_job(workflow, "publish");
-    let (Some(members), Some(text), Some(publication)) = (
-        publish.find("      - name: Verify downloaded release assets\n"),
-        publish.find(WINDOWS_TEXT_STEP),
-        publish.find("      - name: Publish verified release assets\n"),
-    ) else {
+    let verifier = "scripts/verify_windows_archive_text.py";
+    let steps = job.split("\n      - ").skip(1).collect::<Vec<_>>();
+    let [validated, candidate, download, check] = steps.as_slice() else {
         return false;
     };
-    let step = release_step(publish, WINDOWS_TEXT_STEP).unwrap();
-    let verifier = "scripts/verify_windows_archive_text.py";
-    let checkouts = publish
-        .split("\n      - ")
-        .filter(|step| step.contains("uses: actions/checkout@"))
-        .collect::<Vec<_>>();
-    // Only the verifier comes from the workflow's commit, beside the validated checkout.
-    let verifier_checkouts = checkouts
-        .iter()
-        .filter(|checkout| {
-            checkout.contains("\n          ref: ${{ github.sha }}\n")
-                && checkout.contains("\n          path: workflow-source\n")
-                && checkout.contains(&format!("\n          sparse-checkout: {verifier}\n"))
-                && checkout.contains("\n          sparse-checkout-cone-mode: false\n")
-                && checkout.contains("\n          persist-credentials: false")
-        })
-        .count();
-    members < text
-        && text < publication
-        && step.contains("\n          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}\n")
-        && workflow_step_script(step, WINDOWS_TEXT_STEP).contains(&format!(
-            "python3 -I workflow-source/{verifier} \"$RELEASE_COMMIT\" \"$windows\""
-        ))
-        && checkouts.len() == 2
-        && verifier_checkouts == 1
+    // The text check needs the validated text, the workflow commit's verifier and the
+    // Windows archive, in that order, and nothing in this job may skip or excuse a failure.
+    let inputs = validated.starts_with("uses: actions/checkout@")
+        && validated.contains("\n          ref: ${{ needs.validate.outputs.commit }}\n")
+        && validated.contains("\n          persist-credentials: false")
+        && !validated.contains("path:")
+        && candidate.starts_with("uses: actions/checkout@")
+        && candidate.contains("\n          ref: ${{ github.sha }}\n")
+        && candidate.contains("\n          path: workflow-source\n")
+        && candidate.contains(&format!("\n          sparse-checkout: {verifier}\n"))
+        && candidate.contains("\n          sparse-checkout-cone-mode: false\n")
+        && candidate.contains("\n          persist-credentials: false")
+        && download.starts_with("uses: actions/download-artifact@")
+        && download.contains("\n          name: x86_64-pc-windows-msvc\n")
+        && download.lines().any(|line| line == "          path: dist")
+        && !download.contains("pattern:")
+        && !download.contains("merge-multiple:");
+    let check_runs = format!("      - {check}").starts_with(WINDOWS_TEXT_STEP)
+        && check.contains("\n          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}\n")
+        && workflow_step_script(check, "name: Verify the Windows archive's text members\n")
+            .contains(&format!(
+                "python3 -I workflow-source/{verifier} \"$RELEASE_COMMIT\" \"$windows\""
+            ));
+    let read_only = job.contains("\n    permissions:\n      contents: read\n    steps:\n")
+        && !job.contains("secrets.")
+        && !job.contains("github.token");
+    let unconditional = !job.contains("continue-on-error")
+        && !job.lines().any(|line| line.trim_start().starts_with("if:"));
+    // Publication runs only after the check succeeded, and never runs the candidate itself.
+    let publication_waits = release_job_needs(publish).contains(&WINDOWS_TEXT_JOB)
+        && !publish
+            .lines()
+            .any(|line| line.starts_with("    if:") || line.starts_with("    continue-on-error:"))
+        && publish.matches("uses: actions/checkout@").count() == 1
+        && !publish.contains("github.sha")
+        && !publish.contains(verifier);
+    release_job_needs(job) == ["validate", "build"]
+        && inputs
+        && check_runs
+        && read_only
+        && unconditional
+        && publication_waits
 }
 
 #[test]
@@ -589,35 +628,88 @@ fn release_checks_the_windows_text_members_before_publication() {
     let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
     assert!(release_checks_windows_text_before_publication(&workflow));
 
-    let publish = release_workflow_job(&workflow, "publish");
-    let step = release_step(publish, WINDOWS_TEXT_STEP).unwrap();
-    let without_step = mutate_release_job(&workflow, "publish", step, "");
+    let job = release_workflow_job(&workflow, WINDOWS_TEXT_JOB);
+    let without_job = workflow.replacen(job, "", 1);
     assert!(!release_checks_windows_text_before_publication(
-        &without_step
+        &without_job
     ));
-    let publication =
-        release_step(publish, "      - name: Publish verified release assets\n").unwrap();
-    let after_publication = mutate_release_job(
-        &without_step,
-        "publish",
-        publication,
-        &format!("{publication}{step}"),
+    let check = release_step(job, WINDOWS_TEXT_STEP).unwrap();
+    let download = release_step(job, "      - uses: actions/download-artifact@").unwrap();
+    let without_check = mutate_release_job(&workflow, WINDOWS_TEXT_JOB, check, "");
+    assert!(!release_checks_windows_text_before_publication(
+        &without_check
+    ));
+    let check_first = mutate_release_job(
+        &without_check,
+        WINDOWS_TEXT_JOB,
+        download,
+        &format!("{check}{download}"),
     );
     assert!(!release_checks_windows_text_before_publication(
-        &after_publication
+        &check_first
     ));
-    for (old, new) in [
+
+    let runs_on = "    runs-on: ubuntu-latest\n";
+    let step_with = |line: &str| format!("{WINDOWS_TEXT_STEP}{line}");
+    let commit = "          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}\n";
+    for (target, old, new) in [
+        (WINDOWS_TEXT_JOB, "    needs: [validate, build]\n", "    needs: validate\n".to_owned()),
+        (WINDOWS_TEXT_JOB, "      contents: read\n", "      contents: write\n".to_owned()),
         (
-            "RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}",
-            "RELEASE_COMMIT: ${{ github.sha }}",
+            WINDOWS_TEXT_JOB,
+            "      contents: read\n",
+            "      contents: read\n      actions: write\n".to_owned(),
         ),
-        ("          path: workflow-source\n", ""),
-        ("          sparse-checkout-cone-mode: false\n", ""),
+        (
+            WINDOWS_TEXT_JOB,
+            commit,
+            format!("{commit}          GH_TOKEN: ${{{{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}}}\n"),
+        ),
+        (
+            WINDOWS_TEXT_JOB,
+            runs_on,
+            format!("    if: github.event_name == 'workflow_dispatch'\n{runs_on}"),
+        ),
+        (WINDOWS_TEXT_JOB, runs_on, format!("    continue-on-error: true\n{runs_on}")),
+        (
+            WINDOWS_TEXT_JOB,
+            WINDOWS_TEXT_STEP,
+            step_with("        continue-on-error: true\n"),
+        ),
+        (
+            WINDOWS_TEXT_JOB,
+            WINDOWS_TEXT_STEP,
+            step_with("        if: github.event_name == 'workflow_dispatch'\n"),
+        ),
+        (
+            WINDOWS_TEXT_JOB,
+            commit,
+            "          RELEASE_COMMIT: ${{ github.sha }}\n".to_owned(),
+        ),
+        (WINDOWS_TEXT_JOB, "          path: workflow-source\n", String::new()),
+        (WINDOWS_TEXT_JOB, "          sparse-checkout-cone-mode: false\n", String::new()),
+        (
+            WINDOWS_TEXT_JOB,
+            "          name: x86_64-pc-windows-msvc\n",
+            "          name: aarch64-apple-darwin\n".to_owned(),
+        ),
+        (
+            "publish",
+            "    needs: [validate, build, integrations, windows-text]\n",
+            "    needs: [validate, build, integrations]\n".to_owned(),
+        ),
+        ("publish", runs_on, format!("    if: always()\n{runs_on}")),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - uses: actions/checkout@fixture\n        with:\n          ref: ${{ github.sha }}\n          path: workflow-source\n"
+                .to_owned(),
+        ),
     ] {
-        let mutated = mutate_release_job(&workflow, "publish", old, new);
+        let mutated = mutate_release_job(&workflow, target, old, &new);
         assert!(
             !release_checks_windows_text_before_publication(&mutated),
-            "{old:?}"
+            "{target}: {new:?}"
         );
     }
 }

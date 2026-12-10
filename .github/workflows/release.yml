@@ -300,8 +300,51 @@ jobs:
       - run: python -m unittest discover -s scripts -p 'test_*.py' -v
       - run: python scripts/integrations.py build --output integration-dist
 
+  # This workflow's build job packages the Windows archive, so the check of its text members
+  # comes from the workflow's commit: on a tag push validation proved that commit is the
+  # release commit, and a rehearsal runs the candidate check on the rehearsed tag's archive
+  # against that tag's text. The candidate script runs here, with read-only contents and no
+  # repository secret, never on the publication runner; publication waits for this job.
+  windows-text:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+          sparse-checkout: scripts/verify_windows_archive_text.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: x86_64-pc-windows-msvc
+          path: dist
+      - name: Verify the Windows archive's text members
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          PACKAGE: ${{ needs.validate.outputs.package }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          windows="dist/$PACKAGE-$RELEASE_VERSION-x86_64-pc-windows-msvc.zip"
+          verify=(python3 -I workflow-source/scripts/verify_windows_archive_text.py "$RELEASE_COMMIT" "$windows")
+          case "$PACKAGE" in
+            tabcli) "${verify[@]}" ;;
+            # Archives before 0.2.0 hold no third-party notices.
+            agent-bridge) "${verify[@]}" LICENSE ;;
+            *) echo "::error::unsupported package: $PACKAGE"; exit 1 ;;
+          esac
+
   publish:
-    needs: [validate, build, integrations]
+    needs: [validate, build, integrations, windows-text]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -309,17 +352,6 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.validate.outputs.commit }}
-          persist-credentials: false
-      # This workflow's build job packages the Windows archive, so the check of its text
-      # members comes from the workflow's commit, and nothing else does. On a tag push,
-      # validation proved that commit is the release commit; a rehearsal runs the candidate
-      # check on the rehearsed tag's archive and compares it with that tag's text.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ github.sha }}
-          path: workflow-source
-          sparse-checkout: scripts/verify_windows_archive_text.py
-          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
@@ -378,22 +410,6 @@ jobs:
           test "$(tar -tzf "$PACKAGE-$RELEASE_VERSION-aarch64-apple-darwin.tar.gz" | LC_ALL=C sort | tr '\n' ' ')" = "LICENSE $notices$PACKAGE "
           test "$(unzip -Z1 "$PACKAGE-$RELEASE_VERSION-x86_64-pc-windows-msvc.zip" | LC_ALL=C sort | tr '\n' ' ')" = "LICENSE $notices$PACKAGE.exe "
           test "$(tar -tzf "$linux" | LC_ALL=C sort | tr '\n' ' ')" = "LICENSE $notices$PACKAGE "
-      - name: Verify the Windows archive's text members
-        env:
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          PACKAGE: ${{ needs.validate.outputs.package }}
-          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          windows="dist/$PACKAGE-$RELEASE_VERSION-x86_64-pc-windows-msvc.zip"
-          verify=(python3 -I workflow-source/scripts/verify_windows_archive_text.py "$RELEASE_COMMIT" "$windows")
-          case "$PACKAGE" in
-            tabcli) "${verify[@]}" ;;
-            # Archives before 0.2.0 hold no third-party notices.
-            agent-bridge) "${verify[@]}" LICENSE ;;
-            *) echo "::error::unsupported package: $PACKAGE"; exit 1 ;;
-          esac
       - name: Require immutable releases before publication
         env:
           GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}

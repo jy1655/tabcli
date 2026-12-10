@@ -4,11 +4,13 @@
 The Windows archive is packaged from a Git checkout that converts LF to CRLF, so its
 LICENSE and THIRD_PARTY_NOTICES.md must equal the blobs at the release commit with every
 LF replaced by CRLF. Run from a checkout that contains the commit, with Python 3.9 or newer.
-The Release workflow and docs/releasing.md both run this script.
+The Release workflow and docs/releasing.md both run this script. It checks archives that
+workflow built or official release assets; it is not a general scanner for hostile archives.
 """
 
 import argparse
 import re
+import stat
 import subprocess
 import sys
 import zipfile
@@ -16,6 +18,9 @@ import zipfile
 MEMBERS = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 # A full commit ID, not a tag or branch name, which could move between checks.
 COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+# MS-DOS attributes of a volume label, directory, device or reparse point (a Windows link).
+NOT_A_FILE = 0x08 | 0x10 | 0x40 | 0x400
+CHUNK = 1 << 16
 
 
 def git(*arguments):
@@ -27,6 +32,53 @@ def git(*arguments):
 def tagged_blob(commit, member):
     result = git("cat-file", "blob", f"{commit}:{member}")
     return result.stdout if result.returncode == 0 else None
+
+
+def is_regular_file(entry):
+    # A Unix mode may leave the file type unset; any type it does set must be a regular file.
+    kind = stat.S_IFMT(entry.external_attr >> 16)
+    return not entry.external_attr & NOT_A_FILE and kind in (0, stat.S_IFREG)
+
+
+def same_bytes(stream, expected):
+    """Read the member in bounded chunks and compare it with the expected bytes."""
+    position = 0
+    while True:
+        block = stream.read(CHUNK)
+        if not block:
+            return position == len(expected)
+        if block != expected[position:position + len(block)]:
+            return False
+        position += len(block)
+
+
+def member_problem(bundle, entries, commit, member):
+    blob = tagged_blob(commit, member)
+    if blob is None:
+        return f"missing at {commit}"
+    # The stored name: ZipInfo.filename stops at a NUL byte.
+    matches = [entry for entry in entries if entry.orig_filename == member]
+    if len(matches) != 1:
+        return f"appears {len(matches)} times in the archive"
+    entry = matches[0]
+    if not is_regular_file(entry):
+        return f"is not a regular file (attributes {entry.external_attr:#x})"
+    expected = blob.replace(b"\n", b"\r\n")
+    differs = f"differs from {commit}:{member} with LF converted to CRLF"
+    # A size that fits neither text is rejected before anything is decompressed.
+    if entry.file_size not in (len(expected), len(blob)):
+        return f"{differs}; it declares {entry.file_size} bytes, not {len(expected)}"
+    target = expected if entry.file_size == len(expected) else blob
+    try:
+        with bundle.open(entry) as stream:
+            same = same_bytes(stream, target)
+    except Exception as error:  # Encrypted, unsupported or damaged: this member is unreadable.
+        return f"cannot be read: {type(error).__name__}: {error}"
+    if not same:
+        return differs
+    if target is not expected:
+        return f"{differs}; it holds the tagged LF bytes unconverted"
+    return None
 
 
 def problems(commit, archive, members):
@@ -42,24 +94,9 @@ def problems(commit, archive, members):
     with bundle:
         entries = bundle.infolist()
         for member in members:
-            blob = tagged_blob(commit, member)
-            if blob is None:
-                found.append(f"{member}: missing at {commit}")
-                continue
-            matches = [entry for entry in entries if entry.filename == member]
-            if len(matches) != 1:
-                found.append(f"{member}: appears {len(matches)} times in the archive")
-                continue
-            try:
-                actual = bundle.read(matches[0])
-            except (OSError, zipfile.BadZipFile) as error:
-                found.append(f"{member}: cannot be read: {error}")
-                continue
-            if actual != blob.replace(b"\n", b"\r\n"):
-                detail = "; it holds the tagged LF bytes unconverted" if actual == blob else ""
-                found.append(
-                    f"{member}: differs from {commit}:{member} with LF converted to CRLF{detail}"
-                )
+            problem = member_problem(bundle, entries, commit, member)
+            if problem:
+                found.append(f"{member}: {problem}")
     return found
 
 

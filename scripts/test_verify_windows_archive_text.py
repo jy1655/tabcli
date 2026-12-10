@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,24 @@ TEXT = {
 
 def crlf(data):
     return data.replace(b"\n", b"\r\n")
+
+
+def mark_encrypted(path, member):
+    """Set the encryption flag in the member's central directory entry."""
+    data = bytearray(path.read_bytes())
+    end = data.rindex(b"PK\x05\x06")
+    offset = int.from_bytes(data[end + 16:end + 20], "little")
+    marked = 0
+    while data[offset:offset + 4] == b"PK\x01\x02":
+        name, extra, comment = (
+            int.from_bytes(data[offset + at:offset + at + 2], "little") for at in (28, 30, 32)
+        )
+        if data[offset + 46:offset + 46 + name] == member.encode():
+            data[offset + 8] |= 0x01
+            marked += 1
+        offset += 46 + name + extra + comment
+    assert marked == 1, marked
+    path.write_bytes(bytes(data))
 
 
 class WindowsArchiveTextTests(unittest.TestCase):
@@ -117,6 +136,72 @@ class WindowsArchiveTextTests(unittest.TestCase):
         duplicated = self.verify(self.archive(self.expected() + self.expected()[:1]))
         self.assertEqual(duplicated.returncode, 1)
         self.assertIn(b"LICENSE: appears 2 times", duplicated.stderr)
+
+    def test_member_missing_at_the_commit_fails_and_names_it(self):
+        self.git("rm", "-q", "THIRD_PARTY_NOTICES.md")
+        self.git("commit", "-q", "-m", "without notices")
+        without = self.git("rev-parse", "HEAD")
+        result = self.verify(self.archive(self.expected()), without)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"THIRD_PARTY_NOTICES.md: missing at {without}".encode(), result.stderr)
+        self.assertNotIn(b"LICENSE:", result.stderr)
+
+    def test_a_stored_name_cut_at_a_nul_byte_is_not_the_member(self):
+        shadow = zipfile.ZipInfo("LICENSE")
+        shadow.filename = "LICENSE\x00shadow"
+        archive = self.archive([(shadow, crlf(TEXT["LICENSE"]))] + self.expected()[1:])
+        with zipfile.ZipFile(archive) as bundle:
+            # The fixture would pass a check of ZipInfo.filename.
+            self.assertIn("LICENSE", bundle.namelist())
+        result = self.verify(archive)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"LICENSE: appears 0 times", result.stderr)
+
+    def test_an_entry_that_is_not_a_regular_file_fails_and_names_it(self):
+        for name, attributes, accepted in (
+            ("MS-DOS directory", 0x10, False),
+            ("Unix directory", (stat.S_IFDIR | 0o755) << 16, False),
+            ("Unix symbolic link", (stat.S_IFLNK | 0o777) << 16, False),
+            ("Unix regular file, archive bit", (stat.S_IFREG | 0o644) << 16 | 0x20, True),
+            ("no attributes", 0, True),
+        ):
+            with self.subTest(name):
+                entry = zipfile.ZipInfo("LICENSE")
+                entry.external_attr = attributes
+                archive = self.archive([(entry, crlf(TEXT["LICENSE"]))] + self.expected()[1:])
+                result = self.verify(archive)
+                if accepted:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(b"LICENSE: is not a regular file", result.stderr)
+
+    def test_an_unreadable_member_does_not_hide_a_differing_one(self):
+        members = self.expected()
+        members[1] = (members[1][0], members[1][1].replace(b"license", b"LICENSE"))
+        archive = self.archive(members)
+        mark_encrypted(archive, "LICENSE")
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertRaises(RuntimeError, bundle.read, "LICENSE")
+        result = self.verify(archive)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"LICENSE: cannot be read: RuntimeError", result.stderr)
+        self.assertIn(b"THIRD_PARTY_NOTICES.md: differs from", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_a_size_that_fits_neither_text_is_refused_before_reading(self):
+        oversized = crlf(TEXT["LICENSE"]) + bytes(1 << 20)
+        archive = self.archive([("LICENSE", oversized)] + self.expected()[1:])
+        # Reading this member would fail, so its rejection comes from the declared size.
+        mark_encrypted(archive, "LICENSE")
+        result = self.verify(archive)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            f"LICENSE: differs from {self.commit}:LICENSE with LF converted to CRLF; "
+            f"it declares {len(oversized)} bytes, not {len(crlf(TEXT['LICENSE']))}".encode(),
+            result.stderr,
+        )
+        self.assertNotIn(b"cannot be read", result.stderr)
 
     def test_named_members_limit_the_check_for_archives_without_notices(self):
         archive = self.archive(self.expected()[:1])
