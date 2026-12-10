@@ -75,6 +75,15 @@ impl Owner {
                 "{}",
                 std::io::Error::last_os_error()
             );
+            // Only this test holds the master, so that dropping it hangs up the PTY.
+            for fd in [master, slave] {
+                assert_ne!(
+                    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                    -1,
+                    "{}",
+                    std::io::Error::last_os_error()
+                );
+            }
             let master = unsafe { OwnedFd::from_raw_fd(master) };
             let slave = unsafe { OwnedFd::from_raw_fd(slave) };
             let mut shell = Command::new("/bin/bash");
@@ -143,12 +152,20 @@ impl Owner {
 
 impl Drop for Owner {
     // Ends the probe through its input, a hangup of its PTY on macOS and Linux, and waits for
-    // the process the test started.
+    // the process the test started, ending that process itself after 30 seconds.
     fn drop(&mut self) {
         #[cfg(unix)]
         drop(self.master.take());
         #[cfg(windows)]
         drop(self.child.stdin.take());
+        let waited = Instant::now();
+        while matches!(self.child.try_wait(), Ok(None)) {
+            if waited.elapsed() > Duration::from_secs(30) {
+                let _ = self.child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.child.wait();
     }
 }
