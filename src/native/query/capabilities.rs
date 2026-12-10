@@ -640,6 +640,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tell_owner_gates_report_incomplete_windows_identity_as_unverified() {
+        let owner = OwnerJudgment::Bound(
+            crate::native::session::owner::tests::incomplete_windows_attestation(),
+        );
+        let repair = owner_gate(&owner).unwrap_err().value();
+        let control = owner_control_gate(&owner, |attestation| match attestation.process {
+            ProcessObservation::Unknown(_) => OwnerRequirement::Uninspected,
+            ProcessObservation::Gone(_) => OwnerRequirement::Gone,
+            ProcessObservation::Live(_) => OwnerRequirement::Met,
+        })
+        .unwrap_err()
+        .value();
+        for value in [repair, control] {
+            assert_eq!(value["state"], "unknown");
+            assert_eq!(value["reason"], "owner_unverified");
+            assert!(
+                value["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("the recorded Windows process identity is incomplete")
+            );
+        }
+    }
+
     // The gate maps the probe's answer for a bound owner and decides nothing of its own;
     // what each platform's probe answers for each attestation is tested beside the probe
     // (`terminal::ownership` tests). A death is the liveness gate's verdict, before this

@@ -11,7 +11,10 @@ use windows_sys::Win32::{
 };
 
 use super::WindowsProcessIdentity;
-use crate::native::terminal::close_authority::windows_herdr::ProcessPin;
+use crate::native::terminal::{
+    WindowsIdentityMatch, WindowsIncarnation,
+    close_authority::windows_herdr::{ProcessPin, pin_observed_process},
+};
 
 /// The recorded incarnation, held open so that its PID names it until the handle is dropped;
 /// `None` once it has ended: no process has the PID, or the process that has it was created at
@@ -21,20 +24,22 @@ use crate::native::terminal::close_authority::windows_herdr::ProcessPin;
 pub(super) fn open_recorded_incarnation(
     pid: u32,
     identity: &WindowsProcessIdentity,
+    additional_access: u32,
 ) -> Result<Option<OwnedHandle>> {
     anyhow::ensure!(pid != 0, "invalid Windows console pid");
-    let Some((handle, live)) = open_observed_process(pid, 0)? else {
+    let Some((handle, live)) = open_observed_process(pid, additional_access)? else {
         return Ok(None);
     };
-    anyhow::ensure!(
-        identity.creation_time != 0 && !identity.executable_path.is_empty(),
-        "the recorded process identity of PID {pid} is incomplete"
-    );
-    if live.creation_time != identity.creation_time {
-        return Ok(None);
+    match WindowsIncarnation::compare_observed(identity, &live) {
+        WindowsIdentityMatch::Same => Ok(Some(handle)),
+        WindowsIdentityMatch::Reused => Ok(None),
+        WindowsIdentityMatch::ImageConflict => {
+            bail!("Windows console process executable identity changed")
+        }
+        WindowsIdentityMatch::IncompleteRecord => {
+            bail!("the recorded process identity of PID {pid} is incomplete")
+        }
     }
-    verify_identity_values(&live, identity.creation_time, &identity.executable_path)?;
-    Ok(Some(handle))
 }
 
 /// How long a process whose termination Windows refused may take to exit. Windows refuses
@@ -166,33 +171,26 @@ pub(super) fn query_process_identity_from_handle(
 
 pub(in crate::native::terminal) fn verify_process_identity(
     pid: u32,
-    creation_time: u64,
-    executable_path: &str,
+    recorded: &WindowsProcessIdentity,
 ) -> Result<()> {
     let live = query_process_identity(pid)?;
-    verify_identity_values(&live, creation_time, executable_path)
-}
-
-fn verify_identity_values(
-    live: &WindowsProcessIdentity,
-    creation_time: u64,
-    executable_path: &str,
-) -> Result<()> {
-    check_identity_values(live, creation_time, executable_path).map_err(anyhow::Error::msg)
+    check_identity_values(recorded, &live).map_err(anyhow::Error::msg)
 }
 
 pub(super) fn check_identity_values(
+    recorded: &WindowsProcessIdentity,
     live: &WindowsProcessIdentity,
-    creation_time: u64,
-    executable_path: &str,
 ) -> std::result::Result<(), &'static str> {
-    if live.creation_time != creation_time {
-        return Err("Windows console process id was reused");
+    match WindowsIncarnation::compare_observed(recorded, live) {
+        WindowsIdentityMatch::Same => Ok(()),
+        WindowsIdentityMatch::Reused => Err("Windows console process id was reused"),
+        WindowsIdentityMatch::ImageConflict => {
+            Err("Windows console process executable identity changed")
+        }
+        WindowsIdentityMatch::IncompleteRecord => {
+            Err("incomplete recorded Windows process identity")
+        }
     }
-    if !live.executable_path.eq_ignore_ascii_case(executable_path) {
-        return Err("Windows console process executable identity changed");
-    }
-    Ok(())
 }
 
 /// Opens with PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE to observe exit first.
@@ -248,31 +246,21 @@ pub(in crate::native::terminal) fn pin_teardown_process(
     pid: u32,
     identity: &WindowsProcessIdentity,
 ) -> Result<ProcessPin<OwnedHandle>> {
-    anyhow::ensure!(
-        identity.creation_time != 0 && !identity.executable_path.is_empty(),
-        "incomplete recorded Windows process identity"
-    );
-    let Some((handle, live)) = open_observed_process(pid, PROCESS_TERMINATE)? else {
-        return Ok(ProcessPin::Exited);
-    };
-    let live_pid = unsafe { GetProcessId(handle.as_raw_handle()) };
-    if live_pid == 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("could not read the pinned Windows process PID");
-    }
-    anyhow::ensure!(
-        live_pid == pid,
-        "recorded Windows process {pid} pinned a handle for PID {live_pid}"
-    );
-    if live.creation_time != identity.creation_time {
-        return Ok(ProcessPin::Reused);
-    }
-    anyhow::ensure!(
-        live.executable_path
-            .eq_ignore_ascii_case(&identity.executable_path),
-        "recorded Windows process {pid} has a different executable at the same creation time"
-    );
-    Ok(ProcessPin::Live(handle))
+    pin_observed_process(pid, identity, || {
+        let Some((handle, live)) = open_observed_process(pid, PROCESS_TERMINATE)? else {
+            return Ok(None);
+        };
+        let live_pid = unsafe { GetProcessId(handle.as_raw_handle()) };
+        if live_pid == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("could not read the pinned Windows process PID");
+        }
+        anyhow::ensure!(
+            live_pid == pid,
+            "recorded Windows process {pid} pinned a handle for PID {live_pid}"
+        );
+        Ok(Some((handle, live)))
+    })
 }
 
 impl crate::native::terminal::close_authority::windows_herdr::PinnedProcess for OwnedHandle {

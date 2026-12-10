@@ -5,10 +5,13 @@
 //! test reads the real Records at the decision's own access points while its OS and
 //! surface observations stay injected; an observation built `from_values` answers its
 //! Records from values and panics on an observation nobody injected. Every call, Record
-//! read or observation, lands in an ordered trace with its result.
+//! read or observation, lands in an ordered trace with its result. On Windows, console
+//! owner classification always requires an explicit script.
 // The builders and the trace serve the macOS table; other targets use a subset.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use super::{CloseObservation, Production, TerminalCloseAuthority, decide};
+#[cfg(windows)]
+use crate::native::process_identity::ProcessObservation;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::native::session::owner::OwnerAttestation;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -33,6 +36,13 @@ impl Call {
             name,
             result: result.to_owned(),
         }
+    }
+}
+
+#[cfg(windows)]
+impl Show for ProcessObservation {
+    fn show(&self) -> String {
+        format!("{self:?}")
     }
 }
 
@@ -184,6 +194,8 @@ pub(in crate::native) struct TestObservation<'a> {
     ownership_proof: Member<'a, dyn FnMut() -> Result<()> + 'a>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     owner_record: Member<'a, dyn FnMut(&NativeSessionOwner) -> OwnerAttestation + 'a>,
+    #[cfg(windows)]
+    console_owner: Member<'a, dyn FnMut(&NativeSessionOwner) -> ProcessObservation + 'a>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pid_alive: Member<'a, dyn FnMut(u32) -> bool + 'a>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -224,6 +236,8 @@ impl<'a> TestObservation<'a> {
             ownership_proof: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             owner_record: RefCell::new(None),
+            #[cfg(windows)]
+            console_owner: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             pid_alive: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -433,6 +447,15 @@ impl<'a> TestObservation<'a> {
         self
     }
 
+    #[cfg(windows)]
+    pub(in crate::native) fn with_console_owner(
+        self,
+        f: impl FnMut(&NativeSessionOwner) -> ProcessObservation + 'a,
+    ) -> Self {
+        *self.console_owner.borrow_mut() = Some(Box::new(f));
+        self
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(in crate::native) fn with_pid_alive(self, f: impl FnMut(u32) -> bool + 'a) -> Self {
         *self.pid_alive.borrow_mut() = Some(Box::new(f));
@@ -605,6 +628,18 @@ impl CloseObservation for TestObservation<'_> {
             None => self.production("owner-record").observe_owner_record(owner),
         };
         self.finish(call, &OwnerObservation::from(&result));
+        result
+    }
+
+    #[cfg(windows)]
+    fn console_owner(&self, owner: &NativeSessionOwner) -> ProcessObservation {
+        let call = self.begin("console-owner");
+        let result = self
+            .console_owner
+            .borrow_mut()
+            .as_mut()
+            .expect("unscripted console-owner")(owner);
+        self.finish(call, &result);
         result
     }
 

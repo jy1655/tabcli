@@ -1792,6 +1792,39 @@ mod attestation_tests {
     }
 
     #[test]
+    fn origin_with_incomplete_windows_identity_suggests_inspection() {
+        use crate::native::session::origin::OriginReference;
+        let process =
+            crate::native::session::owner::tests::incomplete_windows_attestation().process;
+        let ProcessObservation::Unknown(reason) = process else {
+            panic!("incomplete Windows identity was judged: {process:?}");
+        };
+        let origin = OriginObservation {
+            reference: OriginReference {
+                kind: SourceKind::Managed,
+                id: Some("session-origin".into()),
+                request_id: None,
+                reason: "test".into(),
+                detail: None,
+            },
+            stored_state: Some("ready".into()),
+            ended: None,
+            reason: "owner_unverified".into(),
+            detail: Some(reason),
+        };
+        for closed in [false, true] {
+            let mut checks = Vec::new();
+            origin_check(&origin, closed, "session-child", &mut checks);
+            assert_eq!(checks[0].reason_code, "origin_unverified");
+            assert_eq!(
+                checks[0].next_action,
+                format!("{PUBLIC_COMMAND} inspect session-child --json")
+            );
+            assert!(checks[0].next_command.is_none());
+        }
+    }
+
+    #[test]
     fn r1_c6_reused_owner_is_unavailable_with_mismatch_reason() {
         let dir = tempfile::tempdir().unwrap();
         let store = bound_store(&dir);

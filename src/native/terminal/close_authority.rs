@@ -137,9 +137,7 @@ pub(in crate::native) trait CloseObservation {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn observe_owner_record(&self, owner: &NativeSessionOwner) -> OwnerAttestation;
     #[cfg(windows)]
-    fn console_owner(&self, owner: &NativeSessionOwner) -> ProcessObservation {
-        self.observe_owner_record(owner).process
-    }
+    fn console_owner(&self, owner: &NativeSessionOwner) -> ProcessObservation;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn pid_alive(&self, pid: u32) -> bool;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -331,18 +329,13 @@ impl CloseObservation for Production<'_> {
     #[cfg(windows)]
     fn console_owner(&self, owner: &NativeSessionOwner) -> ProcessObservation {
         use crate::native::process_identity::{Attested, Gone};
+        use terminal::{WindowsIdentityMatch, WindowsIncarnation};
         // A verified live wrapper only needs limited query access, as in the owned close.
         // The stronger synchronized observation distinguishes exit from inspection failure
         // when that proof is unavailable, including for PID-only records.
         if let Some(identity) = &owner.windows_process_identity
-            && identity.creation_time != 0
-            && !identity.executable_path.is_empty()
-            && terminal::windows::verify_process_identity(
-                owner.pid,
-                identity.creation_time,
-                &identity.executable_path,
-            )
-            .is_ok()
+            && WindowsIncarnation::is_complete(identity)
+            && terminal::windows::verify_process_identity(owner.pid, identity).is_ok()
         {
             return ProcessObservation::Live(Attested::Incarnation);
         }
@@ -351,29 +344,18 @@ impl CloseObservation for Production<'_> {
             Ok(None) => ProcessObservation::Gone(Gone::Exited),
             Ok(Some(live)) => match &owner.windows_process_identity {
                 None => ProcessObservation::Live(Attested::PidOnly),
-                Some(recorded)
-                    if recorded.creation_time == 0 || recorded.executable_path.is_empty() =>
-                {
-                    ProcessObservation::Unknown(
+                Some(recorded) => match WindowsIncarnation::compare_observed(recorded, &live) {
+                    WindowsIdentityMatch::Same => ProcessObservation::Live(Attested::Incarnation),
+                    WindowsIdentityMatch::Reused => ProcessObservation::Gone(Gone::Reused(
+                        format!("owner PID {} was reused", owner.pid),
+                    )),
+                    WindowsIdentityMatch::ImageConflict => ProcessObservation::Unknown(
+                        "The recorded Windows owner executable identity changed".into(),
+                    ),
+                    WindowsIdentityMatch::IncompleteRecord => ProcessObservation::Unknown(
                         "The recorded Windows owner has an incomplete process identity".into(),
-                    )
-                }
-                Some(recorded) if recorded.creation_time != live.creation_time => {
-                    ProcessObservation::Gone(Gone::Reused(format!(
-                        "owner PID {} was reused",
-                        owner.pid
-                    )))
-                }
-                Some(recorded)
-                    if recorded
-                        .executable_path
-                        .eq_ignore_ascii_case(&live.executable_path) =>
-                {
-                    ProcessObservation::Live(Attested::Incarnation)
-                }
-                Some(_) => ProcessObservation::Unknown(
-                    "The recorded Windows owner executable identity changed".into(),
-                ),
+                    ),
+                },
             },
         }
     }
@@ -973,6 +955,8 @@ mod projected_authority_tests {
     use super::test_support::{RecordValues, TestObservation};
     use super::*;
     use crate::native::process_identity::{Attested, Gone};
+    #[cfg(windows)]
+    use crate::native::session;
     use crate::native::session::CoreRecord;
     use crate::native::session::launch;
     use crate::native::session::owner::ControlAttestation;
@@ -1007,7 +991,6 @@ mod projected_authority_tests {
                     terminal_process_group: Some(4242),
                     ..owner
                 };
-                let first = std::cell::Cell::new(true);
                 let observation = TestObservation::from_values(RecordValues {
                     owner: Some(owner),
                     state: SessionState::Failed,
@@ -1018,17 +1001,7 @@ mod projected_authority_tests {
                         phase: launch::Phase::Spawning,
                     }),
                 })
-                .with_owner_record(|_| {
-                    if first.replace(false) {
-                        attestation()
-                    } else {
-                        OwnerAttestation {
-                            process: ProcessObservation::Live(Attested::Incarnation),
-                            control: ControlAttestation::Verified,
-                            pid_alive: Some(true),
-                        }
-                    }
-                })
+                .with_owner_record(|_| attestation())
                 .with_presence(|| Ok(true))
                 .with_proof(|| {
                     if proof_succeeds {
@@ -1037,6 +1010,9 @@ mod projected_authority_tests {
                         bail!("injected full ownership proof failure")
                     }
                 });
+                #[cfg(windows)]
+                let observation = observation
+                    .with_console_owner(|_| ProcessObservation::Live(Attested::Incarnation));
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let observation = observation
                     .with_evidence(terminal::close_evidence(kind))
@@ -1059,7 +1035,7 @@ mod projected_authority_tests {
                     calls.extend(["resumable", "owner", "mac-live"]);
                     #[cfg(windows)]
                     if kind == terminal::TerminalKind::WindowsConsole {
-                        calls.extend(["owner", "owner-record"]);
+                        calls.extend(["owner", "console-owner"]);
                     }
                     calls.push("proof");
                     if !proof_succeeds && !cfg!(windows) {
@@ -1332,7 +1308,6 @@ mod projected_authority_tests {
                                     residual_surface: None,
                                 })
                             })
-                            .with_owner_record(|_| attestation(process))
                             .with_presence(|| {
                                 presence
                                     .ok_or_else(|| anyhow::anyhow!("terminal inspection denied"))
@@ -1340,8 +1315,11 @@ mod projected_authority_tests {
                             .with_proof(|| {
                                 panic!("ordinary ownerless close cannot call owned close")
                             });
+                    #[cfg(windows)]
+                    let observation = observation.with_console_owner(|_| process());
                     #[cfg(unix)]
                     let observation = observation
+                        .with_owner_record(|_| attestation(process))
                         .with_evidence(terminal::close_evidence(kind))
                         .with_resumable(|| Ok(false))
                         .with_pid_alive(|_| true)
@@ -1442,6 +1420,86 @@ mod projected_authority_tests {
 
     #[cfg(windows)]
     #[test]
+    fn record_backed_console_close_decision_uses_installed_owner_classifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let identity = terminal::windows_process_identity(pid).unwrap();
+        let surface = TerminalSession::new(terminal::TerminalKind::WindowsConsole, pid.to_string())
+            .with_binding(Some("session-test".into()))
+            .with_windows_identity(Some(identity.clone()));
+        let store = session::Store::open_unchecked(dir.path());
+        store
+            .write_owner(&NativeSessionOwner {
+                pid,
+                managed_session_id: Some("session-test".into()),
+                windows_process_identity: Some(identity),
+                ..Default::default()
+            })
+            .unwrap();
+        let deadline = session::close::budget::close_deadline();
+        let production = Production::new(dir.path(), "session-test", &surface, deadline);
+        let observation =
+            TestObservation::on_records(dir.path(), "session-test", &surface, deadline)
+                .with_console_owner(|owner| production.console_owner(owner))
+                .with_proof(|| Ok(()))
+                .with_presence(|| panic!("matching Owner must select owned Close"));
+        assert_eq!(
+            observation
+                .decide("session-test", &surface, deadline)
+                .unwrap(),
+            TerminalCloseAuthority::LiveOwner
+        );
+        assert_eq!(
+            observation.calls(),
+            ["owner-present", "launch", "owner", "console-owner", "proof"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_incomplete_live_owner_grants_no_failed_start_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let identity = terminal::windows_process_identity(pid).unwrap();
+        let surface = TerminalSession::new(terminal::TerminalKind::WindowsConsole, pid.to_string())
+            .with_binding(Some("session-test".into()))
+            .with_windows_identity(Some(identity.clone()));
+        let store = session::Store::open_unchecked(dir.path());
+        store
+            .write_owner(&NativeSessionOwner {
+                pid,
+                managed_session_id: Some("session-test".into()),
+                windows_process_identity: Some(terminal::WindowsProcessIdentity {
+                    creation_time: 0,
+                    ..identity
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        session::update_status(dir.path(), SessionState::Failed, None, None).unwrap();
+        store
+            .record(CoreRecord::Launch)
+            .write_json(&launch::Record {
+                schema: 1,
+                claim_token: "claim-test".into(),
+                deadline_unix_ms: 1,
+                phase: launch::Phase::Spawning,
+            })
+            .unwrap();
+        let deadline = session::close::budget::close_deadline();
+        let observation = Production::new(dir.path(), "session-test", &surface, deadline);
+        assert_eq!(
+            decide(&observation, "session-test", &surface, deadline)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "The recorded Windows Console surface is still present, and the recorded owner cannot be verified: The recorded Windows owner has an incomplete process identity. End the console, then run `tabcli close-session session-test --explicit` again once process {pid} has ended."
+            )
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn managed_console_live_owner_keeps_owned_close_even_when_its_root_is_gone() {
         let surface = TerminalSession::new(terminal::TerminalKind::WindowsConsole, "73".into())
             .with_binding(Some("session-test".into()));
@@ -1450,7 +1508,7 @@ mod projected_authority_tests {
             state: SessionState::Ready,
             launch: None,
         })
-        .with_owner_record(|_| attestation(|| ProcessObservation::Live(Attested::Incarnation)))
+        .with_console_owner(|_| ProcessObservation::Live(Attested::Incarnation))
         .with_proof(|| Ok(()))
         .with_presence(|| Ok(false));
         assert_eq!(

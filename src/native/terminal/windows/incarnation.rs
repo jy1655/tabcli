@@ -2,31 +2,55 @@ use super::{TerminalSession, WindowsProcessIdentity};
 use crate::native::process_identity::{Comparison, Incarnation};
 use anyhow::{Context, Result, bail, ensure};
 
-/// The comparison used by process attestation and the console root presence probe;
-/// record and surface handle equality stay exact.
+/// Compares incarnations of the same PID. Record and surface handle equality stay exact.
 #[derive(Debug)]
 pub(in crate::native) struct WindowsIncarnation(pub WindowsProcessIdentity);
 
-impl Incarnation for WindowsIncarnation {
-    fn compare(&self, live: &Self) -> Comparison {
-        compare(&self.0, &live.0)
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::native) enum WindowsIdentityMatch {
+    Same,
+    Reused,
+    ImageConflict,
+    IncompleteRecord,
+}
+
+impl WindowsIncarnation {
+    pub(in crate::native) fn is_complete(recorded: &WindowsProcessIdentity) -> bool {
+        recorded.creation_time != 0 && !recorded.executable_path.is_empty()
+    }
+
+    /// Creation time identifies the incarnation; the image must agree with it.
+    pub(in crate::native) fn compare_observed(
+        recorded: &WindowsProcessIdentity,
+        live: &WindowsProcessIdentity,
+    ) -> WindowsIdentityMatch {
+        if !Self::is_complete(recorded) {
+            WindowsIdentityMatch::IncompleteRecord
+        } else if recorded.creation_time != live.creation_time {
+            WindowsIdentityMatch::Reused
+        } else if recorded
+            .executable_path
+            .eq_ignore_ascii_case(&live.executable_path)
+        {
+            WindowsIdentityMatch::Same
+        } else {
+            WindowsIdentityMatch::ImageConflict
+        }
     }
 }
 
-/// The creation time names the incarnation, and the image path (ASCII case ignored) must
-/// agree with it: another image at the recorded creation time contradicts the record.
-fn compare(recorded: &WindowsProcessIdentity, live: &WindowsProcessIdentity) -> Comparison {
-    if recorded.creation_time != live.creation_time {
-        Comparison::Another
-    } else if recorded
-        .executable_path
-        .eq_ignore_ascii_case(&live.executable_path)
-    {
-        Comparison::Same
-    } else {
-        Comparison::Contradictory(
-            "the live process has the recorded creation time and another image",
-        )
+impl Incarnation for WindowsIncarnation {
+    fn compare(&self, live: &Self) -> Comparison {
+        match Self::compare_observed(&self.0, &live.0) {
+            WindowsIdentityMatch::Same => Comparison::Same,
+            WindowsIdentityMatch::Reused => Comparison::Another,
+            WindowsIdentityMatch::ImageConflict => Comparison::Contradictory(
+                "the live process has the recorded creation time and another image",
+            ),
+            WindowsIdentityMatch::IncompleteRecord => {
+                Comparison::Contradictory("the recorded Windows process identity is incomplete")
+            }
+        }
     }
 }
 
@@ -41,17 +65,20 @@ pub(super) fn console_root_present(
         .windows_identity()
         .context("Windows console handle is missing its process identity")?;
     ensure!(
-        recorded.creation_time != 0 && !recorded.executable_path.is_empty(),
+        WindowsIncarnation::is_complete(recorded),
         "Windows console handle has an incomplete process identity"
     );
     let Some(live) = observe(pid)? else {
         return Ok(false);
     };
-    match compare(recorded, &live) {
-        Comparison::Same => Ok(true),
-        Comparison::Another => Ok(false),
-        Comparison::Contradictory(_) => {
+    match WindowsIncarnation::compare_observed(recorded, &live) {
+        WindowsIdentityMatch::Same => Ok(true),
+        WindowsIdentityMatch::Reused => Ok(false),
+        WindowsIdentityMatch::ImageConflict => {
             bail!("Windows console process executable identity changed")
+        }
+        WindowsIdentityMatch::IncompleteRecord => {
+            bail!("Windows console handle has an incomplete process identity")
         }
     }
 }

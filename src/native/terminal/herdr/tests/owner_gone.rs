@@ -1951,6 +1951,49 @@ fn an_uninspectable_owner_process_never_strands_the_session() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn incomplete_windows_owner_keeps_herdr_refusal_detail_without_recording_death() {
+    use crate::native::session::owner::tests::incomplete_windows_attestation;
+    let mut owner = complete_owner();
+    owner
+        .windows_process_identity
+        .as_mut()
+        .unwrap()
+        .creation_time = 0;
+    let fixture = Fixture::new("working", &owner);
+    let text = error_text(
+        &fixture
+            .close(incomplete_windows_attestation, true)
+            .unwrap_err(),
+    );
+    assert!(text.contains(STILL_RUNNING), "{text}");
+    assert!(
+        text.contains("its owner's process could not be judged"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the recorded Windows process identity is incomplete"),
+        "{text}"
+    );
+    assert_eq!(fixture.mutations(), (0, 0));
+    fixture.remove();
+    assert_eq!(
+        fixture.close(incomplete_windows_attestation, true).unwrap(),
+        CloseOutcome::Missing
+    );
+    fixture.assert_closed("incomplete Windows owner");
+    let diagnosis = fixture.store().status().unwrap().error.unwrap();
+    assert!(
+        diagnosis.starts_with("pre-close session repair failed: process 4242 cannot be judged: the recorded Windows process identity is incomplete"),
+        "{diagnosis}"
+    );
+    assert!(
+        !diagnosis.contains(&session::close::gone_owner_reason(owner.pid)),
+        "{diagnosis}"
+    );
+}
+
 // The stored diagnosis survives a close interrupted after its handle
 // consumption marker and before its closed record. The retry finishes from the marker without
 // the adapter, and the marker carries the reason on every OS.

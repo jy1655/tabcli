@@ -2,7 +2,9 @@
 use super::NativeSessionOwner;
 use crate::native::{
     session::{Reader, close::budget::close_remaining},
-    terminal::{CloseOutcome, CloseResult, WindowsProcessIdentity},
+    terminal::{
+        CloseOutcome, CloseResult, WindowsIdentityMatch, WindowsIncarnation, WindowsProcessIdentity,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::time::Instant;
@@ -12,6 +14,32 @@ pub(in crate::native::terminal) enum ProcessPin<H> {
     Live(H),
     Exited,
     Reused,
+}
+
+pub(in crate::native::terminal) fn pin_observed_process<H>(
+    pid: u32,
+    recorded: &WindowsProcessIdentity,
+    observe: impl FnOnce() -> Result<Option<(H, WindowsProcessIdentity)>>,
+) -> Result<ProcessPin<H>> {
+    ensure!(
+        WindowsIncarnation::is_complete(recorded),
+        "incomplete recorded Windows process identity"
+    );
+    let Some((handle, live)) = observe()? else {
+        return Ok(ProcessPin::Exited);
+    };
+    match WindowsIncarnation::compare_observed(recorded, &live) {
+        WindowsIdentityMatch::Same => Ok(ProcessPin::Live(handle)),
+        WindowsIdentityMatch::Reused => Ok(ProcessPin::Reused),
+        WindowsIdentityMatch::ImageConflict => {
+            bail!(
+                "recorded Windows process {pid} has a different executable at the same creation time"
+            )
+        }
+        WindowsIdentityMatch::IncompleteRecord => {
+            bail!("incomplete recorded Windows process identity")
+        }
+    }
 }
 
 /// Both operations use the kernel handle that proved the recorded incarnation.
@@ -37,7 +65,7 @@ fn provider(reader: &Reader, session: &str, wrapper: u32) -> Result<(u32, Window
         .windows_process_identity
         .context("the recorded provider has no Windows identity")?;
     ensure!(
-        identity.creation_time != 0 && !identity.executable_path.is_empty(),
+        WindowsIncarnation::is_complete(&identity),
         "the recorded provider has an incomplete Windows identity"
     );
     Ok((record.pid, identity))
