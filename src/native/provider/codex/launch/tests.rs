@@ -743,3 +743,44 @@ fn round_two_codex_close_facts_are_independently_diagnostic() {
         }
     }
 }
+
+#[test]
+fn round_two_codex_composer_checks_claim_on_both_sides_of_screen_read() {
+    use crate::native::session::{CoreRecord, Store, update_status};
+    for retire_in_read in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_unchecked(directory.path());
+        update_status(directory.path(), SessionState::Working, None, None).unwrap();
+        let record = store.record(CoreRecord::TurnClaim);
+        record.write_private(b"1-2-3").unwrap();
+        if !retire_in_read {
+            record.remove().unwrap();
+        }
+        let start = Instant::now();
+        let mut clock = FakeClock::new(start);
+        let mut reads = 0;
+        let result = super::initial_readiness_with(
+            InputClaim {
+                directory: directory.path(),
+                token: "1-2-3",
+            },
+            true,
+            start + Duration::from_secs(2),
+            &mut clock,
+            &mut || {
+                reads += 1;
+                assert!(retire_in_read, "read the composer after Claim retirement");
+                record.remove().unwrap();
+                Ok(String::new())
+            },
+            || panic!("injected route must use the composer"),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "Codex claim changed");
+        assert_eq!(reads, usize::from(retire_in_read));
+        assert_eq!(
+            clock.slept,
+            Duration::ZERO,
+            "kept waiting after Claim retirement"
+        );
+    }
+}

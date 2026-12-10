@@ -797,3 +797,43 @@ fn input_claim_observation_uses_the_exact_record_without_acquiring_the_lifecycle
     drop(lock);
     assert!(f.store.try_lock().unwrap().is_some());
 }
+
+#[test]
+fn round_two_delivery_refuses_at_begin_when_only_close_tombstone_is_visible() {
+    let f = Fixture::new();
+    let claim = f.claim(false);
+    let dir = f.store.directory().to_owned();
+    *f.checks.before_begin.borrow_mut() = Some(Box::new(move || {
+        let store = Store::open_unchecked(&dir);
+        let mut closed = store.status().unwrap();
+        assert!(!closed.state.ended());
+        closed.state = SessionState::Closed;
+        store.write_closed(&closed).unwrap();
+    }));
+    let error = f.follow(claim).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "delivery refused: this turn no longer holds the session claim"
+    );
+    assert_eq!(f.store.status().unwrap().state, SessionState::Closed);
+    assert!(!f.calls().contains(&"send"));
+}
+
+#[test]
+fn round_two_delivery_forwards_the_original_claim_to_every_transport_step() {
+    let mut f = Fixture::new();
+    f.fake.result = "not sent";
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let directory = f.store.directory().to_owned();
+    f.follow(claim).unwrap_err();
+    let observed = f.fake.observed_claims.borrow();
+    assert_eq!(
+        observed.as_slice(),
+        &[
+            (directory.clone(), token.clone()),
+            (directory.clone(), token.clone()),
+            (directory, token)
+        ]
+    );
+}

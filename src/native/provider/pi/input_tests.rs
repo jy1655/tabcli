@@ -1093,3 +1093,27 @@ fn round_two_pi_posix_handoff_rechecks_close_and_original_claim() {
         assert!(!failure.delivery_may_have_occurred());
     }
 }
+
+#[test]
+#[cfg(windows)]
+fn round_two_pi_rejects_foreign_capability_even_with_the_current_claim() {
+    let fixture = delivery::test_support::Fixture::new();
+    let claim = fixture.claim(false);
+    install_pending_turn(fixture.store.directory(), claim.token()).unwrap();
+    write_ready(&fixture.store, "9-8-7", 3, Some(1));
+    let mut scenario = InputScenario::new(|_| panic!("foreign capability authorized input"));
+    let mut turn = super::super::transport_test_context(
+        fixture.store.directory(),
+        &fixture.surface,
+        delivery::TurnKind::FollowUp,
+    );
+    turn.claim_token = claim.token();
+    let prepared = Prepared {
+        prompt: "prompt".into(),
+        correlation_id: None,
+    };
+    let error =
+        input::send_windows(&turn, &prepared, Path::new("unused"), &mut &mut scenario).unwrap_err();
+    assert!(format!("{:#}", error.error()).contains("start a new TAB session"));
+    assert_eq!(scenario.sends, 0);
+}

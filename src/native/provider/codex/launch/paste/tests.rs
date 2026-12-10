@@ -1252,6 +1252,9 @@ fn real_console_payload_to_helper_seam_fences_late_retirement() {
             let token = claim.token().to_owned();
             let prompt = format!("body\n<!-- agent-bridge-codex-turn:{token} -->");
             let session = serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1", "managed_session_id":directory.file_name().unwrap().to_str().unwrap()})).unwrap();
+            crate::native::session::test_support::write_test_manifest(&directory, "codex");
+            let path = directory.join("framed-prompt.txt");
+            std::fs::write(&path, &prompt).unwrap();
             let deadline = Instant::now() + Duration::from_secs(25);
             crate::native::console_control::with_in_process_helper(
                 &directory,
@@ -1261,16 +1264,17 @@ fn real_console_payload_to_helper_seam_fences_late_retirement() {
                 change,
                 &frame(&prompt),
                 |client| {
-                    let mut io = Console {
-                        client,
-                        session: &session,
-                        claim: crate::native::delivery::InputClaim {
+                    let error = send(
+                        &session,
+                        crate::native::delivery::InputClaim {
                             directory: &directory,
                             token: &token,
                         },
+                        &path,
                         deadline,
-                    };
-                    let error = run(&mut io, &prompt, &token, deadline).unwrap_err();
+                        client,
+                    )
+                    .unwrap_err();
                     assert_eq!(error.delivery_may_have_occurred(), phase != 1);
                     assert!(error.error().to_string().contains("stale"), "{error:?}");
                 },

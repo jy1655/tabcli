@@ -2685,6 +2685,12 @@ fn input_claim_windows_claimed_payload_and_final_expiry_gate() {
     let now = Instant::now();
     for (claim, expires, deadline, stale) in [
         (None, Some(u128::MAX), now + Duration::from_secs(5), false),
+        (
+            Some(""),
+            Some(u128::MAX),
+            now + Duration::from_secs(5),
+            false,
+        ),
         (Some("original"), None, now + Duration::from_secs(5), false),
         (
             Some("original"),
@@ -2752,6 +2758,41 @@ fn round_one_windows_dialog_checks_monotonic_deadline_under_the_lock() {
         || Ok("draft".into()),
         |_| panic!("expired dialog reached writer"),
         || unreachable!("dialog does not drain"),
+        &mut output,
+        &mut FakeClock::new(now),
+    )
+    .unwrap();
+    assert_eq!(output, b"stale\n");
+}
+
+#[test]
+fn round_two_windows_dialog_checks_payload_expiry_under_the_lock() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_unchecked(directory.path());
+    update_status(directory.path(), SessionState::Working, None, None).unwrap();
+    store
+        .record(CoreRecord::TurnClaim)
+        .write_private(b"original")
+        .unwrap();
+    let now = Instant::now();
+    let payload = serde_json::to_vec(&crate::native::terminal::GuardedDialogInput {
+        expected_claim: Some("original".into()),
+        expires_unix_ms: Some(0),
+        screen: "trust this directory?".into(),
+        key: crate::native::terminal::DialogKey::Enter,
+    })
+    .unwrap();
+    let mut output = Vec::new();
+    super::dispatch_attached_input(
+        directory.path(),
+        &payload,
+        super::AttachedInput::Dialog {
+            deadline: now + Duration::from_secs(5),
+        },
+        || Ok("trust this directory?".into()),
+        |_| panic!("expired dialog payload reached the writer"),
+        || panic!("dialog does not drain console input"),
         &mut output,
         &mut FakeClock::new(now),
     )

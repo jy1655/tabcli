@@ -10,7 +10,16 @@ pub(in crate::native) struct Fake {
     pub(in crate::native) result: &'static str,
     pub(in crate::native) prepare_fails: bool,
     pub(in crate::native) on_send: RefCell<Option<Box<dyn FnOnce()>>>,
+    pub(in crate::native) observed_claims: RefCell<Vec<(std::path::PathBuf, String)>>,
     pub(in crate::native) files_at_discard: RefCell<Vec<bool>>,
+}
+impl Fake {
+    fn observe_claim(&self, turn: &TurnContext<'_>) {
+        let claim = turn.input_claim();
+        self.observed_claims
+            .borrow_mut()
+            .push((claim.directory.to_owned(), claim.token.to_owned()));
+    }
 }
 impl Transport for Fake {
     fn facts(&self) -> TransportFacts {
@@ -26,6 +35,7 @@ impl Transport for Fake {
         }
     }
     fn prepare(&self, turn: &TurnContext<'_>) -> Result<Prepared> {
+        self.observe_claim(turn);
         self.calls.borrow_mut().push("prepare");
         if self.prepare_fails {
             anyhow::bail!("prepare cause");
@@ -35,7 +45,8 @@ impl Transport for Fake {
             correlation_id: Some("correlation".into()),
         })
     }
-    fn send(&self, _: &TurnContext<'_>, _: &Prepared, file: Option<&Path>) -> Outcome {
+    fn send(&self, turn: &TurnContext<'_>, _: &Prepared, file: Option<&Path>) -> Outcome {
+        self.observe_claim(turn);
         self.calls.borrow_mut().push("send");
         if let Some(f) = self.on_send.borrow_mut().take() {
             f();
@@ -55,6 +66,7 @@ impl Transport for Fake {
         }
     }
     fn discard_prepared(&self, turn: &TurnContext<'_>, prepared: Option<&Prepared>) {
+        self.observe_claim(turn);
         self.files_at_discard
             .borrow_mut()
             .push(fs::read_dir(turn.directory).unwrap().any(|entry| {
@@ -155,6 +167,7 @@ impl Fixture {
                 result: "sent",
                 prepare_fails: false,
                 on_send: RefCell::new(None),
+                observed_claims: RefCell::default(),
                 files_at_discard: RefCell::new(Vec::new()),
             },
             checks: Check {

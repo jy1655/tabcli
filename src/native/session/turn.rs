@@ -465,6 +465,12 @@ pub(in crate::native) struct Claim {
 
 impl Claim {
     pub(in crate::native) fn begin_delivery(&mut self) -> Result<()> {
+        self.begin_delivery_with(|store| {
+            update_status(store.directory(), SessionState::Working, None, None)
+        })
+    }
+
+    fn begin_delivery_with(&mut self, working: impl FnOnce(&Store) -> Result<()>) -> Result<()> {
         let directory = self
             .path
             .parent()
@@ -481,7 +487,7 @@ impl Claim {
         if let Some(id) = &self.follow_up_session {
             session::hold::permit(&store, id)?;
         }
-        update_status(directory, SessionState::Working, None, None)
+        working(&store)
     }
 
     pub(in crate::native) fn settle_delivery(&mut self, delivery: Delivery<'_>) -> Result<()> {
@@ -1520,4 +1526,21 @@ pub(in crate::native) fn wait(
         deadline,
         requested,
     )
+}
+
+#[cfg(test)]
+#[test]
+fn round_two_begin_delivery_keeps_the_lock_through_working_publication() {
+    let fixture = crate::native::delivery::test_support::Fixture::new();
+    let mut claim = fixture.claim(false);
+    claim
+        .begin_delivery_with(|store| {
+            assert!(
+                store.try_lock()?.is_none(),
+                "begin delivery released the lifecycle lock"
+            );
+            update_status(store.directory(), SessionState::Working, None, None)
+        })
+        .unwrap();
+    assert_eq!(fixture.store.status().unwrap().state, SessionState::Working);
 }
