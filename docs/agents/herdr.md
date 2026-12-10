@@ -371,6 +371,34 @@
   A `reopen` reaches that choice only for an eligible closed Claude source (Agy, Pi and Codex
   cannot reopen), which now gets Herdr after the caller check; 0.4.49 and earlier gave it the
   console.
+- Codex itself runs in an hc terminal on Windows; what TAB lacks there is a way to deliver its
+  first prompt (#510). Measured 2026-12-10 on Windows 11 with Codex 0.175.0 and hc 0.1.23,
+  Codex started without TAB in an hc terminal with `--no-daemon`: `terminal.send` of a
+  one-line text and of a 4,408-character text with 64 line feeds submitted neither
+  (`started: false`). The short draft gained a blank row and the long one showed
+  `[Pasted Content 4409 chars]`, one more than sent. That Codex took the Return hc writes after
+  the paste into the draft as a line feed is inferred from these two signs. A separate
+  `terminal.keys` Enter about 10 s later submitted the long draft once, and the user message
+  Codex then recorded equalled the text sent; the draft's content was not seen before Enter.
+  In that launch `codex queue` to a new thread that had not run its first turn failed
+  (`no rollout found for thread id ... (code -32603)`); a launch without `--no-daemon` was not
+  tried. Read in source, not run: hc 0.1.23 `terminal.send` writes Return 200 ms after the
+  paste (a template, which TAB does not use, can change the key and the pause), with no option
+  to omit it; `terminal.keys` has no screen precondition and `terminal.read` returns no screen
+  generation, so a read and a key press are not one step; Codex 0.175.0 takes its interactive
+  first prompt only as a positional argument. The owner kept the refusal (2026-12-10): pasting
+  once, observing the placeholder and pressing one Return worked in the probe, but TAB would
+  not check hc's own Return, its check and its key press would not be atomic, and line feeds
+  would travel as raw bytes instead of the Shift+Return key records of #124. The refusal
+  becomes removable when an upstream change offers a route that is then verified to deliver
+  the whole framed prompt, line feeds included, and submit it once: hc offering a paste
+  without Return together with a key press guarded by the screen it holds; Codex accepting its
+  first prompt through a channel other than the command line; or Codex accepting addressed
+  input before a thread's first turn, with the intended thread's identity known to TAB before
+  that turn (`codex queue --message` alone would still be bound by the Windows command-line
+  limit). Codex on Windows reading an hc paste as one paste event is a condition to
+  investigate, not one that removes the refusal by itself: hc would still write its Return
+  after the pause, and TAB could not withhold it if the screen changed.
 - A Herdr handle on Windows never reaches the console control helper: the eight surface
   operations resolve its adapter through the one Windows lookup (`windows/dispatch.rs`), and
   guarded dialog input answers with Herdr's declared refusal first, as on the other platforms.

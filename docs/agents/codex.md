@@ -120,8 +120,8 @@
   Inside an hc terminal the automatic choice for Codex is therefore the managed console, the
   fallback every OS uses for a provider Herdr does not admit (on macOS and Linux, a Codex below
   stable 0.169.0 gets Ghostty or tmux the same way; an explicit `--terminal herdr` is refused).
-  Replace the refusal with a Windows Herdr route that keeps argument semantics and size, or a
-  first-party addressed input.
+  The measurements behind the refusal and the upstream changes that would remove it are in the
+  [Herdr boundary](herdr.md) (#510).
 
 - On Windows, TAB matches Codex project keys by ASCII case and refuses multiple matches as ambiguous.
   The keys are matched against the folder key (`C:\…` or `\\server\share\…`) and, where Codex
