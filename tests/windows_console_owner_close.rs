@@ -132,25 +132,42 @@ struct Process {
 }
 
 impl Process {
-    fn open(pid: u32) -> Self {
+    /// A process this test created, held by the handle from its creation.
+    fn of(child: Child) -> Self {
+        Self {
+            pid: child.id(),
+            handle: OwnedHandle::from(child),
+        }
+    }
+
+    /// The process with `pid` if it is a child of `parent`. `cmd.exe` creates `ping.exe`, so
+    /// this test has no handle from its creation and opens it by its PID. By then Windows can
+    /// have given that PID to another process, and a process started by an earlier holder of
+    /// the parent's PID names the same parent. The handle is kept only for a process created
+    /// no earlier than `parent`, which this test holds, that names `parent` while the handle
+    /// holds its PID: a child of `parent`. Any other handle is closed without ending anything.
+    fn child_of(parent: &Process, pid: u32) -> Option<Self> {
         let handle = unsafe {
+            // allow-end-by-pid: cmd.exe creates ping.exe; only the held shell's child is kept.
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
                 0,
                 pid,
             )
         };
-        assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
-        Self {
-            pid,
-            handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+        if handle.is_null() {
+            return None;
         }
-    }
-
-    fn of(child: Child) -> Self {
-        let process = Self::open(child.id());
-        drop(child);
-        process
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let child = creation_time(handle.as_raw_handle()) >= creation_time(parent.raw())
+            && processes()
+                .iter()
+                .any(|(listed, of, _)| *listed == pid && *of == parent.pid);
+        if child {
+            Some(Self { pid, handle })
+        } else {
+            None
+        }
     }
 
     fn raw(&self) -> HANDLE {
@@ -158,13 +175,6 @@ impl Process {
     }
 
     fn identity(&self) -> Value {
-        let mut creation = FILETIME::default();
-        let mut other = [FILETIME::default(); 3];
-        let [exit, kernel, user] = &mut other;
-        assert_ne!(
-            unsafe { GetProcessTimes(self.raw(), &mut creation, exit, kernel, user) },
-            0
-        );
         let mut path = vec![0u16; 32768];
         let mut length = path.len() as u32;
         assert_ne!(
@@ -172,8 +182,7 @@ impl Process {
             0
         );
         json!({
-            "creation_time": (u64::from(creation.dwHighDateTime) << 32)
-                | u64::from(creation.dwLowDateTime),
+            "creation_time": creation_time(self.raw()),
             "executable_path": String::from_utf16(&path[..length as usize]).unwrap(),
         })
     }
@@ -214,15 +223,34 @@ fn console() -> (Process, Process) {
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(pid) = child_of(shell.pid, "ping.exe") {
-            return (shell, Process::open(pid));
+        let ping = processes()
+            .into_iter()
+            .filter(|(_, parent, image)| {
+                *parent == shell.pid && image.eq_ignore_ascii_case("ping.exe")
+            })
+            .find_map(|(pid, _, _)| Process::child_of(&shell, pid));
+        if let Some(ping) = ping {
+            return (shell, ping);
         }
         assert!(Instant::now() < deadline, "cmd.exe started no ping.exe");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn child_of(parent: u32, image: &str) -> Option<u32> {
+/// When the process was created, in the units of `FILETIME`.
+fn creation_time(process: HANDLE) -> u64 {
+    let mut creation = FILETIME::default();
+    let mut other = [FILETIME::default(); 3];
+    let [exit, kernel, user] = &mut other;
+    assert_ne!(
+        unsafe { GetProcessTimes(process, &mut creation, exit, kernel, user) },
+        0
+    );
+    (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+}
+
+/// Every process Windows lists now: its PID, the PID it names as its parent, and its image name.
+fn processes() -> Vec<(u32, u32, String)> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     assert_ne!(snapshot, INVALID_HANDLE_VALUE);
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
@@ -230,6 +258,7 @@ fn child_of(parent: u32, image: &str) -> Option<u32> {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
+    let mut listed = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
     while more {
         let length = entry
@@ -237,14 +266,14 @@ fn child_of(parent: u32, image: &str) -> Option<u32> {
             .iter()
             .position(|unit| *unit == 0)
             .unwrap_or(entry.szExeFile.len());
-        if entry.th32ParentProcessID == parent
-            && String::from_utf16_lossy(&entry.szExeFile[..length]).eq_ignore_ascii_case(image)
-        {
-            return Some(entry.th32ProcessID);
-        }
+        listed.push((
+            entry.th32ProcessID,
+            entry.th32ParentProcessID,
+            String::from_utf16_lossy(&entry.szExeFile[..length]),
+        ));
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
     }
-    None
+    listed
 }
 
 // A process that does not end on its own and is in no console of the session.
@@ -259,6 +288,20 @@ fn suspended() -> Process {
             .spawn()
             .unwrap(),
     )
+}
+
+// The fixture keeps a process it opened by PID only if it is the given parent's child, and
+// closes the handle to any other process without ending it.
+#[test]
+fn a_process_opened_by_pid_is_kept_only_as_its_parents_child() {
+    let parent = suspended();
+    let other = suspended();
+    assert!(Process::child_of(&parent, other.pid).is_none());
+    assert_eq!(
+        other.exit_code_within(Duration::ZERO),
+        None,
+        "a process that is not the parent's child was ended"
+    );
 }
 
 // The root has ended while the wrapper that it started still runs in the console with its

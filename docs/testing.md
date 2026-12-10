@@ -265,6 +265,11 @@ these rules when you write or change a test:
   call is absent, the hook does not fire and the test runs without the event it injects. Gate
   the test as the declaration and the call are gated, or raise the hook in every build the test
   runs in.
+- A test ends only a process it holds by a handle from where it created the process (its
+  `Child`, or a handle duplicated from that one), because Windows gives a PID to another process
+  once the last handle to the process that had it is closed;
+  `scripts/check_test_process_handles.py`, which CI runs, rejects test code that opens a process
+  by PID to end it.
 - Before you push a change that can affect tests compiled on macOS, run the whole suite on a Mac
   with `--no-fail-fast`:
 

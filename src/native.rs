@@ -6,6 +6,8 @@ use anyhow::{Context, Result, bail};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(all(test, windows))]
+mod held_child;
 #[cfg(test)]
 mod tests;
 

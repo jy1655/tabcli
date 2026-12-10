@@ -51,6 +51,8 @@ jobs:
         run: python -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Check English source text
         run: python scripts/check_language.py
+      - name: Check that tests end only processes they hold by handle
+        run: python scripts/check_test_process_handles.py
       - name: Install macOS terminal apps for AppleScript compile tests
         if: runner.os == 'macOS'
         run: |

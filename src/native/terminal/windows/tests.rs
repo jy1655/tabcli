@@ -6,6 +6,7 @@ use super::{
 };
 use crate::native::clock::FakeClock;
 use crate::native::console_control;
+use crate::native::held_child::HeldChild;
 use crate::native::session::primitives::write_json_atomic;
 use crate::native::session::test_support::{
     SESSION_OWNER_FILE, TERMINAL_CLOSING_FILE, TERMINAL_HANDLE_FILE,
@@ -27,7 +28,9 @@ use windows_sys::Win32::Foundation::{TRUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Globalization::{CSTR_LESS_THAN, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Console::INPUT_RECORD;
-use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, OpenProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CREATE_SUSPENDED, OpenProcess, PROCESS_TERMINATE, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 
 #[test]
@@ -142,28 +145,15 @@ fn startup_cleanup_waits_for_the_suspended_process_to_exit() {
     assert!(child.try_wait().unwrap().is_some());
 }
 
-// A suspended process with the handle that a close retains for every console process.
-fn console_process() -> (std::process::Child, super::ConsoleProcess) {
-    use windows_sys::Win32::System::Threading::{
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    };
-    let child = std::process::Command::new(std::env::var_os("ComSpec").unwrap())
-        .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
-        .creation_flags(CREATE_SUSPENDED)
-        .spawn()
-        .unwrap();
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-            0,
-            child.id(),
-        )
-    };
-    assert!(!handle.is_null());
-    let process = super::ConsoleProcess {
-        pid: child.id(),
-        handle: unsafe { OwnedHandle::from_raw_handle(handle) },
-    };
+// A suspended process, ended when it is dropped, with the handle that a close retains for every
+// console process.
+fn console_process() -> (HeldChild, super::ConsoleProcess) {
+    let child = HeldChild::spawn(
+        std::process::Command::new(std::env::var_os("ComSpec").unwrap())
+            .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(CREATE_SUSPENDED),
+    );
+    let process = listed(&child);
     (child, process)
 }
 
@@ -290,7 +280,7 @@ fn invalid_console_pid_is_an_error_for_retain_and_terminate() {
 
 #[test]
 fn conflicting_console_image_fails_retain_and_terminate() {
-    let (mut root, _pinned) = private_console_process();
+    let (mut root, _pinned) = console_process();
     let mut identity = query_process_identity(root.id()).unwrap();
     identity.executable_path.push_str(".different");
     for error in [
@@ -393,11 +383,12 @@ fn wait_for_exit_of(
 // whichever comes first; the wait must then succeed without having queried an image path.
 #[test]
 fn the_exit_wait_reads_no_identity_of_the_process_it_waits_for() {
-    let (mut exiting, _pin) = private_console_process();
+    let (mut exiting, _pin) = console_process();
     let pid = exiting.id();
     let identity = query_process_identity(pid).unwrap();
-    let held = listed(pid).handle;
-    let refused = IdentityReadsRefused::new(move || end_now(pid));
+    let held = listed(&exiting).handle;
+    let ending = exiting.handle(PROCESS_TERMINATE | SYNCHRONIZE);
+    let refused = IdentityReadsRefused::new(move || end_now(&ending));
     assert!(
         exiting.try_wait().unwrap().is_none(),
         "the child ended before the wait"
@@ -411,8 +402,8 @@ fn the_exit_wait_reads_no_identity_of_the_process_it_waits_for() {
 // identity read in the failure.
 #[test]
 fn the_exit_wait_times_out_on_a_held_process_that_does_not_exit() {
-    let (running, _pin) = private_console_process();
-    let held = listed(running.id()).handle;
+    let (running, _pin) = console_process();
+    let held = listed(&running).handle;
     let _refused = IdentityReadsRefused::new(|| {});
     let error = super::wait_for_console_process_exit(&held).unwrap_err();
     assert_eq!(
@@ -680,29 +671,6 @@ fn environment_block_compares_names_as_windows_does() {
     }
 }
 
-struct PrivateConsoleChild(std::process::Child);
-impl std::ops::Deref for PrivateConsoleChild {
-    type Target = std::process::Child;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for PrivateConsoleChild {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-impl Drop for PrivateConsoleChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-fn private_console_process() -> (PrivateConsoleChild, super::ConsoleProcess) {
-    let (child, process) = console_process();
-    (PrivateConsoleChild(child), process)
-}
-
 type TerminationLog = (usize, Vec<(u32, u32)>);
 thread_local! {
     static TERMINATIONS: std::cell::RefCell<Option<TerminationLog>> = const { std::cell::RefCell::new(None) };
@@ -753,10 +721,10 @@ fn no_console() -> std::io::Error {
 }
 
 // A live owner recorded for the session directory `session-a`, and a live tab host.
-fn bound_owner_and_host(directory: &Path) -> (PrivateConsoleChild, PrivateConsoleChild) {
+fn bound_owner_and_host(directory: &Path) -> (HeldChild, HeldChild) {
     use crate::native::{session::Store, terminal::ownership::NativeSessionOwner};
-    let (owner, _) = private_console_process();
-    let (host, _) = private_console_process();
+    let (owner, _) = console_process();
+    let (host, _) = console_process();
     crate::native::session::RecordStore::at(&directory.join("console-host-process.json"))
         .write_json(&serde_json::json!({ "schema": 1, "pid": host.id(), "identity": query_process_identity(host.id()).unwrap() })).unwrap();
     Store::open_unchecked(directory)
@@ -787,7 +755,7 @@ fn a_root_that_ends_while_the_close_attaches_hands_the_close_to_its_owner() {
     let directory = directory.path().join("session-a");
     fs::create_dir(&directory).unwrap();
     let (mut owner, mut host) = bound_owner_and_host(&directory);
-    let (root, _root_process) = private_console_process();
+    let (root, _root_process) = console_process();
     let (root_pid, owner_pid) = (root.id(), owner.id());
     let session = bound_root(root_pid);
     let attempts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -841,7 +809,7 @@ fn an_owner_that_ends_while_the_close_attaches_leaves_the_session_ended() {
     fs::create_dir(&directory).unwrap();
     let (owner, mut host) = bound_owner_and_host(&directory);
     // Held, so that its PID names no other process after it has ended.
-    let (mut root, _root_process) = private_console_process();
+    let (mut root, _root_process) = console_process();
     let session = bound_root(root.id());
     root.kill().unwrap();
     root.wait().unwrap();
@@ -887,16 +855,13 @@ fn refused_termination_handle(pid: u32) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(handle) }
 }
 
-// Ends the process with exit code 7 through a handle of its own, and returns once it has
-// exited.
-fn end_now(pid: u32) {
-    use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
-    assert!(!handle.is_null());
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    assert_ne!(unsafe { TerminateProcess(handle.as_raw_handle(), 7) }, 0);
+// Ends the process with exit code 7 through `process`, a handle of the test's own taken from
+// the one it got when it created the process, and returns once the process has exited.
+fn end_now(process: &OwnedHandle) {
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    assert_ne!(unsafe { TerminateProcess(process.as_raw_handle(), 7) }, 0);
     assert_eq!(
-        unsafe { WaitForSingleObject(handle.as_raw_handle(), 10_000) },
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 10_000) },
         WAIT_OBJECT_0
     );
 }
@@ -981,19 +946,19 @@ impl Drop for TerminationsRefused {
 // is ended only once that wait is about to start, so only the wait can see it exit.
 #[test]
 fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
-    let (mut exiting, _pin) = private_console_process();
+    let (mut exiting, _pin) = console_process();
     let process = super::ConsoleProcess {
         pid: exiting.id(),
         handle: refused_termination_handle(exiting.id()),
     };
-    let pid = exiting.id();
-    let waits = RefusedWaits::new(move || end_now(pid));
+    let ending = exiting.handle(PROCESS_TERMINATE | SYNCHRONIZE);
+    let waits = RefusedWaits::new(move || end_now(&ending));
     super::terminate_console_processes(&[process], None, None, None).unwrap();
     assert_eq!(waits.bounds(), [REQUIRED_REFUSED_WAIT_MS]);
     assert_eq!(exiting.wait().unwrap().code(), Some(7));
     drop(waits);
 
-    let (mut running, _pin) = private_console_process();
+    let (mut running, _pin) = console_process();
     let process = super::ConsoleProcess {
         pid: running.id(),
         handle: refused_termination_handle(running.id()),
@@ -1020,10 +985,10 @@ fn a_refused_termination_of_a_process_that_then_exits_is_no_failure() {
 #[test]
 fn a_pinned_process_that_exits_after_a_refused_termination_stopped_on_its_own() {
     use crate::native::terminal::close_authority::windows_herdr::PinnedProcess;
-    let (mut exiting, _pin) = private_console_process();
+    let (mut exiting, _pin) = console_process();
     let pinned = refused_termination_handle(exiting.id());
-    let pid = exiting.id();
-    let waits = RefusedWaits::new(move || end_now(pid));
+    let ending = exiting.handle(PROCESS_TERMINATE | SYNCHRONIZE);
+    let waits = RefusedWaits::new(move || end_now(&ending));
     assert!(
         !pinned
             .stop(Instant::now() + Duration::from_secs(30))
@@ -1037,40 +1002,31 @@ fn a_pinned_process_that_exits_after_a_refused_termination_stopped_on_its_own() 
 // one second, without a close deadline, and a host that exits then is no failure.
 #[test]
 fn a_stalled_tab_host_that_exits_after_a_refused_termination_is_no_failure() {
-    let (mut host, _pin) = private_console_process();
+    let (mut host, _pin) = console_process();
     let recorded = (host.id(), query_process_identity(host.id()).unwrap());
-    let pid = host.id();
+    let ending = host.handle(PROCESS_TERMINATE | SYNCHRONIZE);
     let _refused = TerminationsRefused::new();
-    let waits = RefusedWaits::new(move || end_now(pid));
+    let waits = RefusedWaits::new(move || end_now(&ending));
     super::end_tab_host(Some(&recorded)).unwrap();
     assert_eq!(waits.bounds(), [REQUIRED_REFUSED_WAIT_MS]);
     assert_eq!(host.wait().unwrap().code(), Some(7));
 }
 
-// A console process as the close holds it: a handle opened by a PID the console listed.
-fn listed(pid: u32) -> super::ConsoleProcess {
-    use windows_sys::Win32::System::Threading::{
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    };
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-            0,
-            pid,
-        )
-    };
-    assert!(!handle.is_null());
+// A console process as the close holds it: a handle with the access the close opens each PID the
+// console listed with, taken here from the one the test got when it created the process.
+fn listed(child: &HeldChild) -> super::ConsoleProcess {
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
     super::ConsoleProcess {
-        pid,
-        handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+        pid: child.id(),
+        handle: child.handle(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE),
     }
 }
 
 // The process the close attached by, as the close holds it.
-fn anchor(pid: u32, owner: bool) -> super::ConsoleAnchor {
+fn anchor(child: &HeldChild, owner: bool) -> super::ConsoleAnchor {
     super::ConsoleAnchor {
-        pid,
-        process: listed(pid).handle,
+        pid: child.id(),
+        process: listed(child).handle,
         owner,
     }
 }
@@ -1081,10 +1037,10 @@ fn anchor(pid: u32, owner: bool) -> super::ConsoleAnchor {
 #[test]
 fn the_close_ends_every_listed_process_after_the_one_it_attached_by_has_ended() {
     for owner in [false, true] {
-        let (mut attached_by, _pin) = private_console_process();
-        let (mut provider, _pin) = private_console_process();
-        let anchor = anchor(attached_by.id(), owner);
-        let processes = [listed(attached_by.id()), listed(provider.id())];
+        let (mut attached_by, _pin) = console_process();
+        let (mut provider, _pin) = console_process();
+        let anchor = anchor(&attached_by, owner);
+        let processes = [listed(&attached_by), listed(&provider)];
         attached_by.kill().unwrap();
         attached_by.wait().unwrap();
 
@@ -1111,10 +1067,10 @@ fn a_listed_process_with_an_ended_roots_pid_is_not_ranked_as_the_root() {
         }
     }
     let _reset = Reset;
-    let (mut owner, _pin) = private_console_process();
-    let (mut holder, _pin) = private_console_process();
-    let anchor = anchor(owner.id(), true);
-    let processes = [listed(owner.id()), listed(holder.id())];
+    let (mut owner, _pin) = console_process();
+    let (mut holder, _pin) = console_process();
+    let anchor = anchor(&owner, true);
+    let processes = [listed(&owner), listed(&holder)];
     TERMINATIONS.with(|slot| *slot.borrow_mut() = Some((usize::MAX, Vec::new())));
 
     super::end_console_processes(&anchor, holder.id(), &processes, || None, None).unwrap();
@@ -1138,7 +1094,7 @@ fn an_incomplete_root_identity_of_a_live_pid_ends_nothing() {
     let directory = directory.path().join("session-a");
     fs::create_dir(&directory).unwrap();
     let (mut owner, mut host) = bound_owner_and_host(&directory);
-    let (mut root, _root_process) = private_console_process();
+    let (mut root, _root_process) = console_process();
     let mut identity = query_process_identity(root.id()).unwrap();
     identity.creation_time = 0;
     let session =
@@ -1205,7 +1161,7 @@ fn an_unreadable_owner_record_with_an_ended_root_ends_nothing() {
             ),
             _ => fs::write(owner_path(&directory), b"{").unwrap(),
         }
-        let (mut root, _root_process) = private_console_process();
+        let (mut root, _root_process) = console_process();
         let session = bound_root(root.id());
         root.kill().unwrap();
         root.wait().unwrap();
@@ -1244,10 +1200,10 @@ fn an_unreadable_owner_record_with_an_ended_root_ends_nothing() {
 #[test]
 fn close_deadline_partial_helper_keeps_descendants_before_root_and_host_last_zero() {
     for root_already_gone in [false, true] {
-        let (mut other, other_process) = private_console_process();
-        let (mut root, root_process) = private_console_process();
-        let (mut host, host_process) = private_console_process();
-        let (mut remaining, remaining_process) = private_console_process();
+        let (mut other, other_process) = console_process();
+        let (mut root, root_process) = console_process();
+        let (mut host, host_process) = console_process();
+        let (mut remaining, remaining_process) = console_process();
         let (root_pid, host_pid) = (root.id(), host.id());
         let expected = vec![
             (other.id(), 1),
@@ -1302,10 +1258,10 @@ fn a_close_ends_the_owner_after_the_provider_and_before_the_root() {
     }
     let _reset = Reset;
     for root_gone in [false, true] {
-        let (mut provider, provider_process) = private_console_process();
-        let (mut owner, owner_process) = private_console_process();
-        let (mut root, root_process) = private_console_process();
-        let (mut host, host_process) = private_console_process();
+        let (mut provider, provider_process) = console_process();
+        let (mut owner, owner_process) = console_process();
+        let (mut root, root_process) = console_process();
+        let (mut host, host_process) = console_process();
         let (root_pid, owner_pid, host_pid) = (root.id(), owner.id(), host.id());
         let mut processes = vec![host_process, owner_process, provider_process];
         let mut expected = vec![
@@ -1341,8 +1297,8 @@ fn a_close_ends_the_owner_after_the_provider_and_before_the_root() {
 #[test]
 fn close_deadline_new_helper_observes_gone_root_and_ends_recorded_live_host() {
     let directory = tempfile::tempdir().unwrap();
-    let (mut root, root_process) = private_console_process();
-    let (mut host, _host_process) = private_console_process();
+    let (mut root, root_process) = console_process();
+    let (mut host, _host_process) = console_process();
     let identity = query_process_identity(root.id()).unwrap();
     crate::native::session::RecordStore::at(&directory.path().join("console-host-process.json"))
         .write_json(&serde_json::json!({ "schema": 1, "pid": host.id(), "identity": query_process_identity(host.id()).unwrap() })).unwrap();
@@ -1379,8 +1335,8 @@ fn a_gone_root_with_an_unverified_live_owner_ends_nothing() {
     let root_directory = tempfile::tempdir().unwrap();
     let directory = root_directory.path().join("session-a");
     fs::create_dir(&directory).unwrap();
-    let (mut root, _root_process) = private_console_process();
-    let (mut host, _host_process) = private_console_process();
+    let (mut root, _root_process) = console_process();
+    let (mut host, _host_process) = console_process();
     crate::native::session::RecordStore::at(&directory.join("console-host-process.json"))
         .write_json(&serde_json::json!({ "schema": 1, "pid": host.id(), "identity": query_process_identity(host.id()).unwrap() })).unwrap();
     let session =
@@ -1431,7 +1387,7 @@ fn absent_console_close_settles_only_after_cleaning_the_bound_tab_host() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session-retained");
         std::fs::create_dir(&path).unwrap();
-        let (mut root, _pinned) = private_console_process();
+        let (mut root, _pinned) = console_process();
         write_owned_terminal_state(&path, "working", root.id());
         let store = Store::open_unchecked(&path);
         let bytes = store.record(CoreRecord::Terminal).bytes().unwrap();
@@ -1460,7 +1416,7 @@ fn absent_console_close_settles_only_after_cleaning_the_bound_tab_host() {
             record.write_private(b"{").unwrap();
             assert!(close().is_err());
             assert_eq!(store.record(CoreRecord::Terminal).bytes().unwrap(), bytes);
-            let (child, _pin) = private_console_process();
+            let (child, _pin) = console_process();
             let identity = query_process_identity(child.id()).unwrap();
             record
                 .write_json(
@@ -1566,7 +1522,7 @@ fn installed_console_owner_classifies_live_reused_ended_and_uninspectable_proces
         )
     );
 
-    let (mut child, _pin) = private_console_process();
+    let (mut child, _pin) = console_process();
     let recorded = owner(
         child.id(),
         Some(query_process_identity(child.id()).unwrap()),
@@ -1578,7 +1534,7 @@ fn installed_console_owner_classifies_live_reused_ended_and_uninspectable_proces
         ProcessObservation::Gone(Gone::Exited)
     );
 
-    let (restricted, _pin) = private_console_process();
+    let (restricted, _pin) = console_process();
     let pid = restricted.id();
     let _original = deny_process_synchronize(&restricted);
     // The Child handle was opened before the restriction and still reaps the private child.
@@ -1614,12 +1570,12 @@ fn explicit_close_of_a_retained_console_preserves_the_gone_owner_diagnosis() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(id);
         std::fs::create_dir(&path).unwrap();
-        let (mut root, _pin) = private_console_process();
+        let (mut root, _pin) = console_process();
         write_owned_terminal_state(&path, "working", root.id());
         let store = Store::open_unchecked(&path);
         root.kill().unwrap();
         root.wait().unwrap();
-        let (mut host, _pin) = private_console_process();
+        let (mut host, _pin) = console_process();
         crate::native::session::RecordStore::at(&path.join("console-host-process.json"))
             .write_json(&serde_json::json!({"schema":1,"pid":host.id(),"identity":query_process_identity(host.id()).unwrap()})).unwrap();
         let pid = std::process::id();
