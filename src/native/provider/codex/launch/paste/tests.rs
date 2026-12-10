@@ -1257,11 +1257,14 @@ fn real_console_payload_to_helper_seam_fences_late_retirement() {
             std::fs::write(&path, &prompt).unwrap();
             let deadline = Instant::now() + Duration::from_secs(25);
             crate::native::console_control::with_in_process_helper(
-                &directory,
+                crate::native::delivery::InputClaim {
+                    directory: &directory,
+                    token: &token,
+                },
                 &session,
                 agent_bridge::FirstPartyCli::Codex,
-                phase,
-                change,
+                deadline,
+                (phase, change),
                 &frame(&prompt),
                 |client| {
                     let error = send(

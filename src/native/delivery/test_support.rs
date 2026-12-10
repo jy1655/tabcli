@@ -10,15 +10,17 @@ pub(in crate::native) struct Fake {
     pub(in crate::native) result: &'static str,
     pub(in crate::native) prepare_fails: bool,
     pub(in crate::native) on_send: RefCell<Option<Box<dyn FnOnce()>>>,
-    pub(in crate::native) observed_claims: RefCell<Vec<(std::path::PathBuf, String)>>,
+    pub(in crate::native) observed_claims: RefCell<Vec<(std::path::PathBuf, String, Instant)>>,
     pub(in crate::native) files_at_discard: RefCell<Vec<bool>>,
 }
 impl Fake {
     fn observe_claim(&self, turn: &TurnContext<'_>) {
         let claim = turn.input_claim();
-        self.observed_claims
-            .borrow_mut()
-            .push((claim.directory.to_owned(), claim.token.to_owned()));
+        self.observed_claims.borrow_mut().push((
+            claim.directory.to_owned(),
+            claim.token.to_owned(),
+            turn.deadline,
+        ));
     }
 }
 impl Transport for Fake {

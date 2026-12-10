@@ -826,14 +826,25 @@ fn round_two_delivery_forwards_the_original_claim_to_every_transport_step() {
     let claim = f.claim(false);
     let token = claim.token().to_owned();
     let directory = f.store.directory().to_owned();
-    f.follow(claim).unwrap_err();
+    let context = f.context();
+    let deadline = context.deadline;
+    deliver_with(
+        claim,
+        Turn::FollowUp {
+            prompt: "synthetic request",
+        },
+        context,
+        &f.fake,
+        &f.checks,
+    )
+    .unwrap_err();
     let observed = f.fake.observed_claims.borrow();
     assert_eq!(
         observed.as_slice(),
         &[
-            (directory.clone(), token.clone()),
-            (directory.clone(), token.clone()),
-            (directory, token)
+            (directory.clone(), token.clone(), deadline),
+            (directory.clone(), token.clone(), deadline),
+            (directory, token, deadline)
         ]
     );
 }

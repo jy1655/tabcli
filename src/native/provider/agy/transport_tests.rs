@@ -763,6 +763,7 @@ fn round_two_agy_console_send_preserves_the_delivery_claim_through_the_helper() 
     crate::native::console_control::verify_provider_console_send(
         "native::provider::agy::transport_tests::round_two_agy_console_send_preserves_the_delivery_claim_through_the_helper",
         FirstPartyCli::Agy,
+        crate::native::console_control::ConsoleClaimRace::BeforeWriter,
         |turn, path| super::delivery::ConsoleIo.send(turn, path),
     );
 }
@@ -840,4 +841,30 @@ fn round_two_agy_followup_installs_the_claim_given_to_prepare() {
             .claim_token,
         delivery.claim_token
     );
+}
+
+#[test]
+fn round_three_agy_withholds_current_claim_when_dispatch_trust_expires() {
+    let fixture = Fixture::new();
+    let mut runtime = fixture.runtime();
+    runtime.io.expected_surface = serde_json::json!({"terminal":"herdr","session_id":"t7"});
+    let now = runtime.clock.shared();
+    let deadline = runtime.io.expected_deadline;
+    runtime.io.on_dispatch_trust = Some(Box::new(move || now.set(deadline)));
+    let (outcome, runtime) = fixture.send(runtime, false);
+    assert!(!runtime.io.sent, "expired Agy input reached the Surface");
+    let Outcome::NotSent(error) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        error.to_string(),
+        "delivery refused: the input deadline expired"
+    );
+    assert_eq!(
+        session_turn::current_claim_token(&Reader::open_unchecked(&fixture.directory))
+            .unwrap()
+            .as_deref(),
+        Some(fixture.pending.claim_token.as_str())
+    );
+    assert!(trace(&fixture.directory, &fixture.pending)["paste_started_unix_ms"].is_null());
 }

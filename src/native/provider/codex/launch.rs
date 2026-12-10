@@ -117,6 +117,8 @@ fn send_initial_console_with(
         Ok(injected)
     };
     let injected = readiness().map_err(terminal::TerminalSendFailure::not_sent)?;
+    #[cfg(all(test, windows))]
+    crate::native::console_control::run_before_initial_console_send();
     send(injected, claim, prompt_path)?;
     if injected {
         return Ok(());

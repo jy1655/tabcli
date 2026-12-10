@@ -126,13 +126,13 @@ fn ended_session_or_tombstone_refuses_the_initial_console_paste_at_once() {
             fs::write(directory.path().join(TURN_CLAIM_FILE), b"999-999-999").unwrap();
         }
         let sent = std::cell::Cell::new(false);
-        // A deadline far away proves the refusal comes from the session, not the clock.
+        // The exact error below distinguishes the Claim or session refusal from deadline expiry.
         let failure = send_initial_prompt_after_startup(
             InputClaim {
                 directory: directory.path(),
                 token: &pending.claim_token,
             },
-            Instant::now() + Duration::from_millis(500),
+            Instant::now() + Duration::from_secs(1),
             || {
                 sent.set(true);
                 Ok(())

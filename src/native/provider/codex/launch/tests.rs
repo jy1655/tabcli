@@ -702,6 +702,7 @@ fn round_two_codex_legacy_send_preserves_the_delivery_claim_through_the_helper()
     crate::native::console_control::verify_provider_console_send(
         "native::provider::codex::launch::tests::round_two_codex_legacy_send_preserves_the_delivery_claim_through_the_helper",
         FirstPartyCli::Codex,
+        crate::native::console_control::ConsoleClaimRace::AfterCodexReadiness { injected: false },
         send_initial_prompt,
     );
 }
@@ -791,6 +792,7 @@ fn round_two_codex_injected_send_preserves_the_delivery_claim_through_the_helper
     crate::native::console_control::verify_provider_console_send(
         "native::provider::codex::launch::tests::round_two_codex_injected_send_preserves_the_delivery_claim_through_the_helper",
         FirstPartyCli::Codex,
+        crate::native::console_control::ConsoleClaimRace::AtHelper,
         |turn, path| {
             super::super::test_support::LaunchDecisionFixture::LIFECYCLE_INJECTED
                 .write(turn.directory);
@@ -836,4 +838,72 @@ fn round_two_codex_legacy_trust_checks_the_claim_before_evidence() {
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "Codex claim changed");
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_codex_withholds_current_claim_at_legacy_readiness_deadline() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::update_status;
+    let root = tempfile::tempdir().unwrap();
+    let directory = launch_session(root.path(), None);
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED.write(&directory);
+    let token = turn::current_claim_token(&Reader::open_unchecked(&directory))
+        .unwrap()
+        .unwrap();
+    let surface = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console","session_id":"surface"}),
+    )
+    .unwrap();
+    let mut delivery = super::super::super::transport_test_context(
+        &directory,
+        &surface,
+        crate::native::delivery::TurnKind::Initial,
+    );
+    delivery.claim_token = &token;
+    let mut clock = FakeClock::new(Instant::now());
+    let now = clock.shared();
+    let result = send_initial_console_with(
+        &delivery,
+        &directory.join("unused"),
+        &mut clock,
+        |_| panic!("the legacy trust effect supplies readiness"),
+        |claim| {
+            assert_eq!(claim.token, token);
+            now.set(delivery.deadline);
+            Ok(())
+        },
+        |_, _, _| panic!("expired Codex input reached the sender"),
+    );
+    let failure = result.unwrap_err();
+    assert!(!failure.delivery_may_have_occurred());
+    assert_eq!(
+        failure.error().to_string(),
+        "delivery refused: the input deadline expired"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_codex_injected_writer_uses_original_claim_after_readiness() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::codex::launch::tests::round_three_codex_injected_writer_uses_original_claim_after_readiness",
+        FirstPartyCli::Codex,
+        crate::native::console_control::ConsoleClaimRace::AfterCodexReadiness { injected: true },
+        |turn, path| {
+            super::super::test_support::LaunchDecisionFixture::LIFECYCLE_INJECTED
+                .write(turn.directory);
+            std::fs::write(
+                path,
+                format!(
+                    "body
+<!-- agent-bridge-codex-turn:{} -->",
+                    turn.claim_token
+                ),
+            )
+            .unwrap();
+            send_initial_prompt(turn, path)
+        },
+    );
 }

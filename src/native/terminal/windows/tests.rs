@@ -2799,3 +2799,49 @@ fn round_two_windows_dialog_checks_payload_expiry_under_the_lock() {
     .unwrap();
     assert_eq!(output, b"stale\n");
 }
+
+#[test]
+fn round_three_windows_send_preserves_the_helper_budget_through_console_open() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    for count in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_unchecked(dir.path());
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(b"original")
+            .unwrap();
+        update_status(dir.path(), SessionState::Working, None, None).unwrap();
+        let payload = console_control::GuardedTextInput {
+            text: "prompt".into(),
+            expected_claim: Some("original".into()),
+            expires_unix_ms: Some(u128::MAX),
+        };
+        let path = dir.path().join("pending-prompt-budget.txt");
+        fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let mut clock = FakeClock::new(Instant::now());
+        let now = clock.shared();
+        let budget = Duration::from_secs(5);
+        let error = super::dispatch_attached_send(
+            dir.path(),
+            console_control::ResolvedSend::claimed_fixture(
+                path,
+                count,
+                super::ConsoleNewline::LineFeed,
+                budget,
+            ),
+            || {
+                now.set(Instant::now() + budget);
+                Ok(())
+            },
+            |(), _| panic!("expired helper timeout reached the writer"),
+            |()| panic!("expired helper timeout reached the drain"),
+            &mut Vec::new(),
+            &mut clock,
+        )
+        .unwrap_err();
+        assert!(
+            console_control::helper_proves_no_input(&error.to_string()),
+            "{error:#}"
+        );
+    }
+}

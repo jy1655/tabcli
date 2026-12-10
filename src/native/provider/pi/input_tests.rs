@@ -944,7 +944,7 @@ fn input_claim_pi_withholds_surface_handoff_after_replacement() {
         }
         #[cfg(windows)]
         fn current(&mut self, turn: &TurnContext<'_>) -> Result<()> {
-            input::current(turn)
+            input::Runtime::current(&mut input::Console::default(), turn)
         }
         fn send(&mut self, _: &TurnContext<'_>, _: &Path) -> terminal::TerminalSendResult {
             self.writes.set(self.writes.get() + 1);
@@ -1018,6 +1018,7 @@ fn round_two_pi_console_send_preserves_the_delivery_claim_through_the_helper() {
     crate::native::console_control::verify_provider_console_send(
         "native::provider::pi::input_tests::round_two_pi_console_send_preserves_the_delivery_claim_through_the_helper",
         FirstPartyCli::Pi,
+        crate::native::console_control::ConsoleClaimRace::BeforeWriter,
         |turn, path| input::Runtime::send(&mut input::Console::default(), turn, path),
     );
 }
@@ -1075,7 +1076,7 @@ fn round_two_pi_posix_handoff_rechecks_close_and_original_claim() {
             panic!("stale Pi handoff reached the POSIX Surface")
         }
     }
-    for closed in [false, true] {
+    for case in ["replaced", "closed", "expired"] {
         let directory = tempfile::tempdir().unwrap();
         let pending = super::test_support::claim_pending_turn(directory.path());
         let store = Store::open_unchecked(directory.path());
@@ -1088,15 +1089,23 @@ fn round_two_pi_posix_handoff_rechecks_close_and_original_claim() {
             delivery::TurnKind::FollowUp,
         );
         turn.claim_token = &pending.claim_token;
-        if closed {
+        if case == "closed" {
             let mut status = store.status().unwrap();
             status.state = SessionState::Closed;
             store.write_closed(&status).unwrap();
-        } else {
+        } else if case == "replaced" {
             store.record(CoreRecord::TurnClaim).remove().unwrap();
+        } else {
+            turn.deadline = std::time::Instant::now();
         }
         let failure = input::send_posix(&turn, Path::new("prompt"), &mut RefuseSend).unwrap_err();
         assert!(!failure.delivery_may_have_occurred());
+        let reason = match case {
+            "closed" => "Pi session ended",
+            "expired" => "delivery refused: the input deadline expired",
+            _ => "Pi turn claim retired or changed",
+        };
+        assert_eq!(failure.error().to_string(), reason);
     }
 }
 
@@ -1142,4 +1151,75 @@ fn round_two_pi_initial_transport_forwards_the_claim_to_startup() {
         "{error:#}"
     );
     assert_eq!(scenario.sends, 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_pi_windows_herdr_withholds_current_claim_at_deadline() {
+    let fixture = delivery::test_support::Fixture::new();
+    let claim = fixture.claim(false);
+    write_ready(&fixture.store, claim.token(), 3, Some(1));
+    let surface =
+        serde_json::from_value(serde_json::json!({"terminal":"herdr","session_id":"t7"})).unwrap();
+    let mut turn = super::super::transport_test_context(
+        fixture.store.directory(),
+        &surface,
+        delivery::TurnKind::FollowUp,
+    );
+    turn.claim_token = claim.token();
+    let mut scenario = InputScenario::new(|_| panic!("expired Pi input reached Herdr"));
+    scenario.current = Some(Box::new(|turn| {
+        input::Runtime::current(&mut input::Console::default(), turn)
+    }));
+    turn.deadline = scenario.deadline;
+    scenario.clock.shared().set(turn.deadline);
+    let prepared = Prepared {
+        prompt: "prompt".into(),
+        correlation_id: None,
+    };
+    let failure =
+        input::send_windows(&turn, &prepared, Path::new("unused"), &mut &mut scenario).unwrap_err();
+    assert!(!failure.delivery_may_have_occurred());
+    assert_eq!(
+        failure.error().to_string(),
+        "Pi input deadline expired before console input; nothing was sent"
+    );
+    assert_eq!(scenario.sends, 0);
+    assert_eq!(scenario.reads, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn round_three_pi_startup_uses_the_unextended_delivery_deadline() {
+    let fixture = delivery::test_support::Fixture::new();
+    let claim = fixture.claim(true);
+    install_pending_turn(fixture.store.directory(), claim.token()).unwrap();
+    write_ready(&fixture.store, claim.token(), 3, Some(1));
+    let mut turn = super::super::transport_test_context(
+        fixture.store.directory(),
+        &fixture.surface,
+        delivery::TurnKind::Initial,
+    );
+    turn.claim_token = claim.token();
+    turn.deadline = std::time::Instant::now();
+    let prepared = Prepared {
+        prompt: "prompt".into(),
+        correlation_id: None,
+    };
+    let mut runtime = InputScenario::new(|_| panic!("expired startup reached the writer"));
+    let failure = super::startup::send_initial_prompt(
+        &turn,
+        &prepared,
+        Path::new("unused"),
+        &mut &mut runtime,
+    )
+    .unwrap_err();
+    assert!(!failure.delivery_may_have_occurred());
+    assert!(
+        failure
+            .error()
+            .to_string()
+            .starts_with("Pi startup has not confirmed"),
+        "{failure:?}"
+    );
 }

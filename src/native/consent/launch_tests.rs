@@ -536,11 +536,14 @@ fn launch_dialog_claim_and_original_expiry_reach_real_helper() {
         let expiry_floor = crate::native::session::primitives::unix_ms() + 3000;
         let screen = h.screen();
         crate::native::console_control::with_in_process_helper(
-            &directory,
+            crate::native::delivery::InputClaim {
+                directory: &directory,
+                token: claim.token(),
+            },
             &surface,
             FirstPartyCli::Claude,
-            1,
-            change,
+            start + Duration::from_secs(3),
+            (1, change),
             &screen,
             |client| {
                 let error = LaunchDialog {
@@ -569,7 +572,7 @@ fn launch_dialog_claim_and_original_expiry_reach_real_helper() {
                                 &directory,
                                 &surface,
                                 input,
-                                Instant::now() + Duration::from_secs(3),
+                                start + Duration::from_secs(3),
                             )
                         },
                     },
