@@ -602,9 +602,20 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
             .contains(&format!(
                 "python3 -I workflow-source/{verifier} \"$RELEASE_COMMIT\" \"$windows\""
             ));
+    // The job inherits the workflow-level `env`, so a secret bound there reaches it as well.
+    let inherited_env = workflow
+        .split_once("\nenv:\n")
+        .map(|(_, rest)| {
+            rest.lines()
+                .take_while(|line| line.is_empty() || line.starts_with(' '))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
     let read_only = job.contains("\n    permissions:\n      contents: read\n    steps:\n")
-        && !job.contains("secrets.")
-        && !job.contains("github.token");
+        && [job, inherited_env.as_str()]
+            .iter()
+            .all(|text| !text.contains("secrets.") && !text.contains("github.token"));
     let unconditional = !job.contains("continue-on-error")
         && !job.lines().any(|line| line.trim_start().starts_with("if:"));
     // Publication runs only after the check succeeded, and never runs the candidate itself.
@@ -633,6 +644,21 @@ fn release_checks_the_windows_text_members_before_publication() {
     assert!(!release_checks_windows_text_before_publication(
         &without_job
     ));
+    assert_eq!(workflow.matches("\nenv:\n").count(), 1);
+    for inherited in [
+        "${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}",
+        "${{ github.token }}",
+    ] {
+        let mutated = workflow.replacen(
+            "\nenv:\n",
+            &format!("\nenv:\n  INHERITED_TOKEN: {inherited}\n"),
+            1,
+        );
+        assert!(
+            !release_checks_windows_text_before_publication(&mutated),
+            "workflow-level {inherited}"
+        );
+    }
     let check = release_step(job, WINDOWS_TEXT_STEP).unwrap();
     let download = release_step(job, "      - uses: actions/download-artifact@").unwrap();
     let without_check = mutate_release_job(&workflow, WINDOWS_TEXT_JOB, check, "");

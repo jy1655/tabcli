@@ -1,3 +1,4 @@
+import importlib.util
 import os
 from pathlib import Path
 import stat
@@ -9,6 +10,9 @@ import warnings
 import zipfile
 
 SCRIPT = Path(__file__).with_name("verify_windows_archive_text.py")
+spec = importlib.util.spec_from_file_location("verify_windows_archive_text", SCRIPT)
+verifier = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(verifier)
 # Built at run time: a committed CRLF fixture would be rewritten by a Windows checkout.
 TEXT = {
     "LICENSE": b"MIT License\n\nCopyright (c) example\n",
@@ -20,22 +24,36 @@ def crlf(data):
     return data.replace(b"\n", b"\r\n")
 
 
-def mark_encrypted(path, member):
-    """Set the encryption flag in the member's central directory entry."""
+def edit_central_entry(path, member, edit):
+    """Apply edit(data, offset) to the member's central directory entry."""
     data = bytearray(path.read_bytes())
     end = data.rindex(b"PK\x05\x06")
     offset = int.from_bytes(data[end + 16:end + 20], "little")
-    marked = 0
+    edited = 0
     while data[offset:offset + 4] == b"PK\x01\x02":
         name, extra, comment = (
             int.from_bytes(data[offset + at:offset + at + 2], "little") for at in (28, 30, 32)
         )
         if data[offset + 46:offset + 46 + name] == member.encode():
-            data[offset + 8] |= 0x01
-            marked += 1
+            edit(data, offset)
+            edited += 1
         offset += 46 + name + extra + comment
-    assert marked == 1, marked
+    assert edited == 1, edited
     path.write_bytes(bytes(data))
+
+
+def mark_encrypted(path, member):
+    def encrypt(data, offset):
+        data[offset + 8] |= 0x01  # general purpose flag bit 0
+
+    edit_central_entry(path, member, encrypt)
+
+
+def clear_attributes(path, member):
+    def clear(data, offset):
+        data[offset + 38:offset + 42] = bytes(4)  # external file attributes
+
+    edit_central_entry(path, member, clear)
 
 
 class WindowsArchiveTextTests(unittest.TestCase):
@@ -163,12 +181,18 @@ class WindowsArchiveTextTests(unittest.TestCase):
             ("Unix directory", (stat.S_IFDIR | 0o755) << 16, False),
             ("Unix symbolic link", (stat.S_IFLNK | 0o777) << 16, False),
             ("Unix regular file, archive bit", (stat.S_IFREG | 0o644) << 16 | 0x20, True),
-            ("no attributes", 0, True),
+            ("permission bits without a file type", 0o600 << 16, True),
+            ("zero, as in the Release workflow's archive", 0, True),
         ):
             with self.subTest(name):
                 entry = zipfile.ZipInfo("LICENSE")
                 entry.external_attr = attributes
                 archive = self.archive([(entry, crlf(TEXT["LICENSE"]))] + self.expected()[1:])
+                if not attributes:
+                    # writestr() stores 0o600 << 16 in place of zero, so write the zero here.
+                    clear_attributes(archive, "LICENSE")
+                with zipfile.ZipFile(archive) as bundle:
+                    self.assertEqual(bundle.getinfo("LICENSE").external_attr, attributes)
                 result = self.verify(archive)
                 if accepted:
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -202,6 +226,37 @@ class WindowsArchiveTextTests(unittest.TestCase):
             result.stderr,
         )
         self.assertNotIn(b"cannot be read", result.stderr)
+
+    def test_a_member_longer_than_one_read_is_compared_to_its_end(self):
+        line = b"notice line %05d\n"
+        lines = verifier.CHUNK * 3 // 2 // len(crlf(line % 0)) + 1
+        notices = b"".join(line % number for number in range(lines))
+        (self.repository / "THIRD_PARTY_NOTICES.md").write_bytes(notices)
+        self.git("commit", "-q", "-am", "long notices")
+        commit = self.git("rev-parse", "HEAD")
+        expected = crlf(notices)
+        license_member = ("LICENSE", crlf(TEXT["LICENSE"]))
+        passed = self.verify(
+            self.archive([license_member, ("THIRD_PARTY_NOTICES.md", expected)]), commit
+        )
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+
+        # One digit of the last line: inside the second read, with the size unchanged.
+        position = len(expected) - 3
+        self.assertGreater(position, verifier.CHUNK)
+        self.assertNotIn(expected[position:position + 1], (b"x", b"\r", b"\n"))
+        changed = expected[:position] + b"x" + expected[position + 1:]
+        self.assertEqual(len(changed), len(expected))
+        failed = self.verify(
+            self.archive([license_member, ("THIRD_PARTY_NOTICES.md", changed)]), commit
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn(
+            f"THIRD_PARTY_NOTICES.md: differs from {commit}:THIRD_PARTY_NOTICES.md "
+            "with LF converted to CRLF".encode(),
+            failed.stderr,
+        )
+        self.assertNotIn(b"declares", failed.stderr)
 
     def test_named_members_limit_the_check_for_archives_without_notices(self):
         archive = self.archive(self.expected()[:1])
