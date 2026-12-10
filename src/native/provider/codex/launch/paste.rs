@@ -550,11 +550,12 @@ impl<H: console_control::HelperProcess> Input for Console<'_, H> {
 }
 
 #[cfg(windows)]
-pub(super) fn send(
+pub(super) fn send<H: console_control::HelperProcess>(
     session: &terminal::TerminalSession,
     directory: &Path,
     prompt_path: &Path,
     deadline: Instant,
+    client: &mut console_control::Client<H>,
 ) -> TerminalSendResult {
     let workspace = Reader::open_unchecked(directory)
         .manifest()
@@ -564,10 +565,9 @@ pub(super) fn send(
     let claim = turn::current_claim_token(&Reader::open_unchecked(directory))
         .and_then(|c| c.context("no current Codex claim"))
         .map_err(Failure::not_sent)?;
-    let mut client = console_control::installed();
     run(
         &mut Console {
-            client: &mut client,
+            client,
             session,
             directory,
             claim: &claim,

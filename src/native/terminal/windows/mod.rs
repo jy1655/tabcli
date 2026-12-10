@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNOACTIVATE, WM_CLOSE};
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
@@ -1398,58 +1398,59 @@ fn write_console_input(
     newline: ConsoleNewline,
     deadline: Instant,
 ) -> Result<()> {
-    let console_name = "CONIN$\0".encode_utf16().collect::<Vec<_>>();
-    let handle = unsafe {
-        CreateFileW(
-            console_name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to open managed Windows console input");
+    let handle = open_console_input(GENERIC_READ | GENERIC_WRITE)
+        .context("failed to open managed Windows console input")?;
+    write_console_input_with(
+        input,
+        submit_count,
+        newline,
+        deadline,
+        |chunk| write_console_chunk(handle.as_raw_handle(), chunk),
+        || console_pending_count(handle.as_raw_handle()),
+        &mut SystemClock,
+    )
+}
+
+fn write_console_input_with(
+    input: &str,
+    submit_count: usize,
+    newline: ConsoleNewline,
+    deadline: Instant,
+    mut write: impl FnMut(&[INPUT_RECORD]) -> Result<u32>,
+    mut pending: impl FnMut() -> Result<u32>,
+    clock: &mut impl Clock,
+) -> Result<()> {
+    let first_submit = super::windows_budget::windows_console_immediate_submit_count(submit_count);
+    if clock.now() >= deadline {
+        bail!("Windows console input timed out before delivery");
     }
-    let result = (|| {
-        let first_submit =
-            super::windows_budget::windows_console_immediate_submit_count(submit_count);
-        if Instant::now() >= deadline {
-            bail!("Windows console input timed out before delivery");
-        }
-        write_input_records(
-            handle,
-            &build_console_input_records(input, first_submit, newline),
+    write_input_records(
+        &build_console_input_records(input, first_submit, newline),
+        &mut write,
+    )?;
+    for _ in first_submit..submit_count {
+        // Codex detects the fast synthetic text batch as a paste. Keep both
+        // its confirmation Return and later submission Return out of that
+        // batch so processing speed cannot decide which action they perform.
+        let delay = super::windows_budget::windows_console_extra_submit_delay();
+        // Temporary measure for issue #124
+        wait_for_console_input_drain_with(
+            &mut pending,
+            deadline - delay,
+            Duration::from_millis(50),
+            clock,
         )?;
-        for _ in first_submit..submit_count {
-            // Codex detects the fast synthetic text batch as a paste. Keep both
-            // its confirmation Return and later submission Return out of that
-            // batch so processing speed cannot decide which action they perform.
-            let delay = super::windows_budget::windows_console_extra_submit_delay();
-            // Temporary measure for issue #124
-            wait_for_console_input_drain_with(
-                || console_pending_count(handle),
-                deadline - delay,
-                Duration::from_millis(50),
-                &mut SystemClock,
-            )?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if delay >= remaining {
-                bail!("Windows console input timed out before the next submission Return");
-            }
-            std::thread::sleep(delay);
-            write_input_records(
-                handle,
-                &build_console_input_records("", 1, ConsoleNewline::LineFeed),
-            )?;
+        let remaining = deadline.saturating_duration_since(clock.now());
+        if delay >= remaining {
+            bail!("Windows console input timed out before the next submission Return");
         }
-        Ok(())
-    })();
-    unsafe { CloseHandle(handle) };
-    result
+        clock.sleep(delay);
+        write_input_records(
+            &build_console_input_records("", 1, ConsoleNewline::LineFeed),
+            &mut write,
+        )?;
+    }
+    Ok(())
 }
 
 fn console_pending_count(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<u32> {
@@ -1502,11 +1503,11 @@ fn wait_for_console_input_drain_with(
 }
 
 fn write_input_records(
-    handle: windows_sys::Win32::Foundation::HANDLE,
     records: &[INPUT_RECORD],
+    mut write: impl FnMut(&[INPUT_RECORD]) -> Result<u32>,
 ) -> Result<()> {
     for chunk in records.chunks(1024) {
-        check_written_count(write_console_chunk(handle, chunk)?, chunk.len())?;
+        check_written_count(write(chunk)?, chunk.len())?;
     }
     Ok(())
 }

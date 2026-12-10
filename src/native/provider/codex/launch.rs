@@ -1,42 +1,47 @@
 mod lexical;
+#[cfg(any(windows, test))]
 use lexical::{COMPOSER_ROW, contains_hook_review_label};
 #[cfg(any(windows, test))]
 mod paste;
 use super::PendingCodexTurn;
 use super::correlation::correlated_prompt;
-use crate::native::clock::{Clock, SystemClock};
+#[cfg(any(windows, test))]
+use crate::native::clock::Clock;
+#[cfg(windows)]
+use crate::native::clock::SystemClock;
+#[cfg(any(windows, test))]
 use crate::native::session::Reader;
 use crate::native::terminal;
+#[cfg(windows)]
 use agent_bridge::FirstPartyCli;
-use anyhow::{Context, Result};
-use std::{
-    ffi::OsString,
-    path::Path,
-    time::{Duration, Instant},
-};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
+use std::{ffi::OsString, path::Path, time::Instant};
+
+#[cfg(any(windows, test))]
+use std::time::Duration;
 
 pub(super) fn send_initial_prompt(
     session: &terminal::TerminalSession,
     prompt_path: &Path,
     deadline: Instant,
 ) -> terminal::TerminalSendResult {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         let directory = session
             .managed_session_id
             .as_deref()
             .context("Codex terminal has no managed session binding")
             .and_then(Reader::session_directory)
             .map_err(terminal::TerminalSendFailure::not_sent)?;
-        // A screen read costs a helper process and the wait polls ten times a second,
-        // so the screen is read once per `COMPOSER_POLL`.
-        let mut last_read: Option<Instant> = None;
-        // The caller's environment is read once per paste gate.
+        let mut last_read = None;
         let env = crate::native::consent::Environment::current();
-        initial_readiness_with(
+        send_initial_console_with(
             &directory,
             deadline,
-            &mut crate::native::clock::SystemClock,
-            &mut || terminal::read_screen(session, deadline),
+            &mut SystemClock,
+            |end| terminal::read_screen(session, end),
             || {
                 crate::native::consent::wait_for_native_trust(
                     &directory,
@@ -44,7 +49,8 @@ pub(super) fn send_initial_prompt(
                     deadline,
                     &env,
                     &mut || {
-                        if last_read.is_some_and(|read| read.elapsed() < COMPOSER_POLL) {
+                        // Screen reads start a helper, so keep them at COMPOSER_POLL.
+                        if last_read.is_some_and(|read: Instant| read.elapsed() < COMPOSER_POLL) {
                             return false;
                         }
                         last_read = Some(Instant::now());
@@ -53,35 +59,63 @@ pub(super) fn send_initial_prompt(
                     },
                 )
             },
+            || {
+                paste::send(
+                    session,
+                    &directory,
+                    prompt_path,
+                    deadline,
+                    &mut crate::native::console_control::installed(),
+                )
+            },
+            || terminal::send_file(session, prompt_path, deadline),
         )
-        .map_err(terminal::TerminalSendFailure::not_sent)?;
-        if super::launch_decision::lifecycle(&directory)
-            .lifecycle_hooks_injected()
-            .map_err(terminal::TerminalSendFailure::not_sent)?
-        {
-            #[cfg(windows)]
-            return paste::send(session, &directory, prompt_path, deadline);
-        }
     }
-    terminal::send_file(session, prompt_path, deadline)?;
-    if cfg!(windows) {
-        // legacy console route for not-injected launches (#124)
-        let submission_deadline = deadline.min(Instant::now() + Duration::from_secs(10));
-        wait_for_submission_with(
-            || terminal::read_screen(session, submission_deadline),
-            submission_deadline,
-            COMPOSER_POLL,
-            &mut SystemClock,
-        )?;
-    }
-    Ok(())
+    #[cfg(not(windows))]
+    terminal::send_file(session, prompt_path, deadline)
 }
 
+#[cfg(windows)]
+fn send_initial_console_with(
+    directory: &Path,
+    deadline: Instant,
+    clock: &mut impl Clock,
+    mut read_screen: impl FnMut(Instant) -> Result<String>,
+    legacy_trust: impl FnOnce() -> Result<()>,
+    injected_send: impl FnOnce() -> terminal::TerminalSendResult,
+    legacy_send: impl FnOnce() -> terminal::TerminalSendResult,
+) -> terminal::TerminalSendResult {
+    initial_readiness_with(
+        directory,
+        deadline,
+        clock,
+        &mut || read_screen(deadline),
+        legacy_trust,
+    )
+    .map_err(terminal::TerminalSendFailure::not_sent)?;
+    if super::launch_decision::lifecycle(directory)
+        .lifecycle_hooks_injected()
+        .map_err(terminal::TerminalSendFailure::not_sent)?
+    {
+        return injected_send();
+    }
+    legacy_send()?;
+    let submission_deadline = deadline.min(clock.now() + Duration::from_secs(10));
+    wait_for_submission_with(
+        || read_screen(submission_deadline),
+        submission_deadline,
+        COMPOSER_POLL,
+        clock,
+    )
+}
+
+#[cfg(any(windows, test))]
 const COMPOSER_POLL: Duration = Duration::from_secs(1);
 
 // The launch record, never mutable settings or a current probe, selects this gate.
 // Positive composer evidence already supplies the legacy OR's readiness branch;
 // requiring exact trust as well would break repository-root trust.
+#[cfg(any(windows, test))]
 fn initial_readiness_with(
     directory: &Path,
     deadline: Instant,
@@ -135,6 +169,7 @@ fn initial_readiness_with(
 
 // Require a known empty composer with no dialog; blank/loading screens prove nothing.
 // This is input readiness, not shared consent; see docs/verification/2026-10-02-windows.md.
+#[cfg(any(windows, test))]
 fn composer_is_ready(screen: &str) -> bool {
     if contains_hook_review_label(screen) {
         return false;
@@ -143,6 +178,7 @@ fn composer_is_ready(screen: &str) -> bool {
 }
 
 // Preserve the pre-record session's readiness predicate as well as its consent OR.
+#[cfg(any(windows, test))]
 fn legacy_composer_is_ready(screen: &str) -> bool {
     let mut composer = false;
     for line in screen.lines() {
@@ -155,6 +191,7 @@ fn legacy_composer_is_ready(screen: &str) -> bool {
 }
 
 // legacy console route for not-injected launches (#124)
+#[cfg(any(windows, test))]
 fn submission_observed(screen: &str) -> bool {
     let mut composer = false;
     for line in screen.lines().map(str::trim) {
@@ -166,6 +203,7 @@ fn submission_observed(screen: &str) -> bool {
     composer
 }
 
+#[cfg(any(windows, test))]
 fn wait_for_submission_with(
     mut read_screen: impl FnMut() -> Result<String>,
     deadline: Instant,
