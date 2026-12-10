@@ -384,3 +384,196 @@ fn an_owner_seen_live_that_exits_during_the_decision_refuses_the_close() {
     );
     assert_eq!(asked.get(), 1);
 }
+
+// Which attestation of the recorded process the decision keeps: a failed start that is not
+// failed asks first, and the dead-owner rules after it. A decided answer (gone, a live process
+// with only its PID recorded, a live incarnation whose control is verified or not recorded) is
+// asked once; an undecided one is asked again, and here the owner is then seen live.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_decided_attestation_is_kept_and_an_undecided_one_asked_again() {
+    let incarnation = |control| OwnerAttestation {
+        process: ProcessObservation::Live(Attested::Incarnation),
+        control,
+        pid_alive: Some(true),
+    };
+    let rows: Vec<(&str, OwnerAttestation, usize, TerminalCloseAuthority)> = vec![
+        ("exited", exited(), 1, TerminalCloseAuthority::Absent),
+        (
+            "reused",
+            OwnerAttestation {
+                process: ProcessObservation::Gone(Gone::Reused("another birth".into())),
+                ..exited()
+            },
+            1,
+            TerminalCloseAuthority::Absent,
+        ),
+        (
+            "PID only",
+            OwnerAttestation {
+                process: ProcessObservation::Live(Attested::PidOnly),
+                control: ControlAttestation::NotRecorded,
+                pid_alive: Some(true),
+            },
+            1,
+            TerminalCloseAuthority::Absent,
+        ),
+        ("verified", live(), 1, TerminalCloseAuthority::LiveOwner),
+        (
+            "control not recorded",
+            incarnation(ControlAttestation::NotRecorded),
+            1,
+            TerminalCloseAuthority::LiveOwner,
+        ),
+        (
+            "process unknown",
+            OwnerAttestation {
+                process: ProcessObservation::Unknown("owner inspection failed".into()),
+                control: ControlAttestation::NotRecorded,
+                pid_alive: None,
+            },
+            2,
+            TerminalCloseAuthority::LiveOwner,
+        ),
+        (
+            "control changed",
+            incarnation(ControlAttestation::Changed("owner TTY changed".into())),
+            2,
+            TerminalCloseAuthority::LiveOwner,
+        ),
+        (
+            "control unknown",
+            incarnation(ControlAttestation::Unknown(
+                "control inspection failed".into(),
+            )),
+            2,
+            TerminalCloseAuthority::LiveOwner,
+        ),
+    ];
+    let surface = TerminalSession::new(terminal::TerminalKind::Ghostty, "42".into())
+        .with_binding(Some(ID.into()));
+    for (label, first, asks, expected) in rows {
+        let directory = records(
+            Shape::Bound,
+            SessionState::Ready,
+            Some(launch::Phase::Spawning),
+        );
+        let deadline = crate::native::session::close::budget::close_deadline();
+        let asked = Cell::new(0);
+        let observation = TestObservation::on_records(directory.path(), ID, &surface, deadline)
+            .with_owner_record(|_| {
+                asked.set(asked.get() + 1);
+                if asked.get() == 1 {
+                    first.clone()
+                } else {
+                    live()
+                }
+            })
+            .with_evidence(terminal::close_evidence(terminal::TerminalKind::Ghostty))
+            .with_proof(|| Ok(()))
+            .with_presence(|| Ok(false));
+        assert_eq!(
+            observation.decide(ID, &surface, deadline).unwrap(),
+            expected,
+            "{label}"
+        );
+        assert_eq!(asked.get(), asks, "{label}");
+    }
+}
+
+// The exact close intent of a close that ended its owner resumes that close only when the
+// intent names the recorded owner and its attestation finds the process gone; any other answer,
+// or no intent, leaves the dead-owner and live-owner rules.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_exact_close_intent_resumes_only_a_gone_owner() {
+    let reused = || OwnerAttestation {
+        process: ProcessObservation::Gone(Gone::Reused("another birth".into())),
+        ..exited()
+    };
+    let pid_only = || OwnerAttestation {
+        process: ProcessObservation::Live(Attested::PidOnly),
+        control: ControlAttestation::NotRecorded,
+        pid_alive: Some(true),
+    };
+    let unknown = || OwnerAttestation {
+        process: ProcessObservation::Unknown("owner inspection failed".into()),
+        control: ControlAttestation::NotRecorded,
+        pid_alive: None,
+    };
+    type Row = (
+        &'static str,
+        bool,
+        fn() -> OwnerAttestation,
+        TerminalCloseAuthority,
+    );
+    let rows: [Row; 7] = [
+        (
+            "intent, exited",
+            true,
+            exited,
+            TerminalCloseAuthority::SurfaceOnly,
+        ),
+        (
+            "intent, reused",
+            true,
+            reused,
+            TerminalCloseAuthority::SurfaceOnly,
+        ),
+        (
+            "intent, live",
+            true,
+            live,
+            TerminalCloseAuthority::LiveOwner,
+        ),
+        (
+            "intent, PID only",
+            true,
+            pid_only,
+            TerminalCloseAuthority::Absent,
+        ),
+        (
+            "intent, unknown",
+            true,
+            unknown,
+            TerminalCloseAuthority::Absent,
+        ),
+        (
+            "no intent, exited",
+            false,
+            exited,
+            TerminalCloseAuthority::Absent,
+        ),
+        (
+            "no intent, reused",
+            false,
+            reused,
+            TerminalCloseAuthority::Absent,
+        ),
+    ];
+    let surface = TerminalSession::new(terminal::TerminalKind::Ghostty, "42".into())
+        .with_binding(Some(ID.into()));
+    for (label, intent, answer, expected) in rows {
+        let directory = records(Shape::Bound, SessionState::Ready, None);
+        if intent {
+            crate::native::session::close::record_terminal_close_intent(
+                &Store::open_unchecked(directory.path()),
+                ID,
+                &surface,
+                &bound_owner(),
+            )
+            .unwrap();
+        }
+        let deadline = crate::native::session::close::budget::close_deadline();
+        let observation = TestObservation::on_records(directory.path(), ID, &surface, deadline)
+            .with_owner_record(|_| answer())
+            .with_evidence(terminal::close_evidence(terminal::TerminalKind::Ghostty))
+            .with_proof(|| Ok(()))
+            .with_presence(|| Ok(false));
+        assert_eq!(
+            observation.decide(ID, &surface, deadline).unwrap(),
+            expected,
+            "{label}"
+        );
+    }
+}

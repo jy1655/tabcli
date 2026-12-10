@@ -90,8 +90,22 @@ pub(in crate::native) fn observe(reader: &Reader) -> OwnerRecord {
 #[derive(Debug)]
 pub(in crate::native) struct Reading {
     pub(in crate::native) record: OwnerRecord,
+    found: Found,
     path: PathBuf,
     absence: Option<std::io::Error>,
+}
+
+/// What one read of the Owner record found, to tell whether two reads found the same record:
+/// none, these exact bytes, or a record the read policy refused.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::native) enum Found {
+    Absent,
+    Bytes(Vec<u8>),
+    Unreadable,
 }
 
 /// Why a read found no recorded owner.
@@ -110,13 +124,14 @@ pub(in crate::native) enum Unrecorded {
 /// policy.
 pub(in crate::native) fn reading(reader: &Reader) -> Reading {
     let path = reader.record(CoreRecord::Owner).path().to_owned();
-    let (bytes, absence) = match read_policy(&path) {
-        Ok(Ok(bytes)) => (Ok(Some(bytes)), None),
-        Ok(Err(absence)) => (Ok(None), Some(absence)),
-        Err(error) => (Err(error), None),
+    let (bytes, found, absence) = match read_policy(&path) {
+        Ok(Ok(bytes)) => (Ok(Some(bytes.clone())), Found::Bytes(bytes), None),
+        Ok(Err(absence)) => (Ok(None), Found::Absent, Some(absence)),
+        Err(error) => (Err(error), Found::Unreadable, None),
     };
     Reading {
         record: judge(bytes, &path, session_of(reader)),
+        found,
         path,
         absence,
     }
@@ -127,6 +142,10 @@ pub(in crate::native) fn reading(reader: &Reader) -> Reading {
     allow(dead_code)
 )]
 impl Reading {
+    pub(in crate::native) fn found(&self) -> &Found {
+        &self.found
+    }
+
     /// The recorded owner, or why the read found none with the error that reports it: a
     /// missing record is `failed to read {path}` with the platform's report of the absence, an
     /// unreadable one its read's own error, a malformed one `invalid JSON in {path}`.
@@ -137,6 +156,7 @@ impl Reading {
             record,
             path,
             absence,
+            ..
         } = self;
         match record {
             OwnerRecord::Recorded(recorded) => Ok(recorded),

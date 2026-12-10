@@ -320,8 +320,9 @@ pub(in crate::native) fn terminal_close_intent_names(
     Ok(attested && bound && exact && intent.teardown.is_none())
 }
 
-/// The recorded owner when the close intent names it (`terminal_close_intent_names`), with
-/// the Owner record read here as the close transaction reads it.
+/// A test restatement: the recorded owner when the close intent names it
+/// (`terminal_close_intent_names`), with the Owner record read here as the close transaction
+/// reads it.
 #[cfg(all(test, target_os = "macos"))]
 pub(in crate::native) fn terminal_close_intent_owner(
     reader: &Reader,
@@ -342,8 +343,8 @@ pub(in crate::native) fn terminal_close_intent_owner(
     Ok(owner.filter(|_| named))
 }
 
-/// Whether the close decision resumes the close that recorded the intent: the intent names the
-/// recorded owner and its attestation finds the process gone.
+/// A test restatement of the decision's resume rule (`close_authority::decide`): the intent
+/// names the recorded owner and its attestation finds the process gone.
 #[cfg(all(test, target_os = "macos"))]
 pub(in crate::native) fn terminal_close_resumable(
     reader: &Reader,
@@ -814,8 +815,9 @@ fn restore_terminal_handle(closing_path: &Path, terminal_path: &Path) -> Result<
         })
 }
 
+/// A Record changed under the close: a writer that ignores the lifecycle lock replaced it.
 #[derive(Debug)]
-struct CloseRecordChanged(&'static str);
+pub(in crate::native) struct CloseRecordChanged(pub(in crate::native) &'static str);
 
 impl std::fmt::Display for CloseRecordChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
