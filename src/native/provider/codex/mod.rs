@@ -553,8 +553,8 @@ impl SurfaceRoute {
 // - Native Windows Herdr is refused before any session exists: Codex's Windows initial
 //   prompt is the injected console paste (#124), which Herdr's `terminal.send` cannot do,
 //   and the launch-argument route would put the multi-line prompt on a Windows command
-//   line. Replace this refusal with a Windows Herdr route that keeps argument semantics
-//   and size, or a first-party addressed input.
+//   line. The upstream changes that would remove this refusal are in
+//   docs/agents/herdr.md (#510).
 // - Off Windows, Herdr requires stable Codex 0.169.0 or newer and passes `--no-daemon`,
 //   so tool processes retain the hc terminal identity instead of running in the shared
 //   app-server. Before the CLI version is probed (`version: None`, e.g. terminal selection
