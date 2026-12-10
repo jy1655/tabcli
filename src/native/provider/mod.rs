@@ -460,12 +460,12 @@ pub(super) fn launch_dialog(
     adapter(provider).launch_dialog()
 }
 
-// Native trust waits accept any adapter-declared application marker, independently
-// of the target provider; authorization remains a separate required observation.
-pub(super) fn launch_trust_markers() -> impl Iterator<Item = &'static str> {
+// Which adapter declares the stored launch option marker.
+pub(super) fn launch_option_provider(marker: &str) -> Option<FirstPartyCli> {
     agent_bridge::supported_clis()
         .iter()
-        .filter_map(|provider| adapter(*provider).applied_marker())
+        .copied()
+        .find(|provider| applied_marker(*provider) == Some(marker))
 }
 
 // The marker that `provider`'s own launch records when it applies workspace trust.

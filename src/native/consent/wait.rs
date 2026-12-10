@@ -1,5 +1,4 @@
-use super::authority::{Authority, authority};
-use super::record::observe;
+use super::authority::{LaunchOptionCheck, LaunchOptionRead, check_recorded_launch_option};
 use super::store::{Environment, Trust, user_home};
 use crate::native::clock::{Clock, SystemClock};
 use crate::native::provider;
@@ -93,8 +92,8 @@ fn wait_for_native_trust_with(
     env: &Environment,
     ready: &mut dyn FnMut() -> bool,
 ) -> Result<()> {
-    wait_for_native_trust_authorized_with(directory, target, deadline, env, ready, &mut || {
-        authority(directory, target, env)
+    wait_for_native_trust_checked_with(directory, target, deadline, env, ready, &mut || {
+        check_recorded_launch_option(directory, target, env, LaunchOptionRead::Observed)
     })
 }
 
@@ -102,13 +101,13 @@ fn wait_for_native_trust_with(
 // again in the one typed authority result together with its yes (an authority error is
 // fatal), then the adapter's exact stored trust (a lookup error is not trust), then the
 // adapter's own readiness evidence. Another adapter's marker is not the target's option.
-fn wait_for_native_trust_authorized_with(
+fn wait_for_native_trust_checked_with(
     directory: &Path,
     target: FirstPartyCli,
     deadline: Instant,
     env: &Environment,
     ready: &mut dyn FnMut() -> bool,
-    authority: &mut dyn FnMut() -> Result<Authority>,
+    check_option: &mut dyn FnMut() -> Result<LaunchOptionCheck>,
 ) -> Result<()> {
     let manifest = Reader::open_unchecked(directory).manifest()?;
     wait_until_trusted(
@@ -125,14 +124,8 @@ fn wait_for_native_trust_authorized_with(
             )
         },
         &mut || {
-            let own = provider::applied_marker(target);
-            let applied_here = own.is_some() && observe(directory).applied_marker() == own;
-            let applied_with_consent = applied_here && {
-                let found = authority()?;
-                found.applied.as_deref() == own && found.verdict.is_ok()
-            };
             Ok(
-                if applied_with_consent
+                if check_option()? == LaunchOptionCheck::Consented
                     || matches!(
                         provider::workspace_trust(target, &manifest.workspace, env, None),
                         Ok(Trust::Trusted(_))
@@ -151,6 +144,7 @@ fn wait_for_native_trust_authorized_with(
 
 #[cfg(test)]
 mod tests {
+    use super::super::authority::{authority, check_recorded_launch_option_with};
     use super::super::record::{SESSION_FILE, apply_option, assess_with, record};
     use super::super::store::native_key;
     use super::super::tests::{Fixture, session, setup, trust_pi};
@@ -251,7 +245,7 @@ mod tests {
             let (_root, directory) = session(&workspace, "awaiting-initial-input");
             recorded_option(&directory, &workspace, &fixture, CODEX, CODEX_MARKER);
             let mut composer_calls = 0;
-            let outcome = wait_for_native_trust_authorized_with(
+            let outcome = wait_for_native_trust_checked_with(
                 &directory,
                 CODEX,
                 Instant::now(),
@@ -261,16 +255,23 @@ mod tests {
                     composer_ready
                 },
                 &mut || {
-                    apply_option(
+                    check_recorded_launch_option_with(
                         &directory,
-                        FirstPartyCli::Pi,
-                        "pi-approve-once",
-                        &workspace,
-                        None,
-                    )?;
-                    let found = authority(&directory, CODEX, &fixture.env)?;
-                    assert!(found.verdict.is_ok());
-                    Ok(found)
+                        CODEX,
+                        LaunchOptionRead::Observed,
+                        || {
+                            apply_option(
+                                &directory,
+                                FirstPartyCli::Pi,
+                                "pi-approve-once",
+                                &workspace,
+                                None,
+                            )?;
+                            let found = authority(&directory, CODEX, &fixture.env)?;
+                            assert!(found.verdict.is_ok());
+                            Ok(found)
+                        },
+                    )
                 },
             );
             assert_eq!(composer_calls, 1);
@@ -313,7 +314,7 @@ mod tests {
         for state in ["closed", "failed", "exited"] {
             let (_root, directory) = session(&workspace, state);
             recorded_option(&directory, &workspace, &fixture, CODEX, CODEX_MARKER);
-            let error = wait_for_native_trust_authorized_with(
+            let error = wait_for_native_trust_checked_with(
                 &directory,
                 CODEX,
                 Instant::now(),

@@ -1,4 +1,6 @@
-use super::super::record::{SESSION_FILE, assess_with, observe, record};
+use super::super::record::{
+    RESPONSE_CONFIRMED, RESPONSE_PENDING, SESSION_FILE, assess_with, observe, record,
+};
 use super::super::store::native_key;
 use super::super::tests::{Fixture, session, setup, trust_pi};
 use super::*;
@@ -246,7 +248,7 @@ fn unsupported_dialog_response_preserves_consent_without_pending_input() {
                 session: &session,
             }
             .guarded_key(),
-            None,
+            DialogResponseBase::Absent,
             Instant::now() + Duration::from_secs(3),
             &terminal::GuardedDialogInput {
                 expected_claim: None,
@@ -275,7 +277,7 @@ fn the_unguarded_refusal_names_the_surface_and_records_nothing() {
         let error = respond_to_workspace_dialog(
             &c.directory,
             guarded_key_of(kind),
-            None,
+            DialogResponseBase::Absent,
             Instant::now() + Duration::from_secs(3),
             &terminal::GuardedDialogInput {
                 expected_claim: None,
