@@ -107,6 +107,7 @@ Paths mentioned inside the boundary files are relative to the repository root.
 | [Trust Store Boundary](docs/agents/trust.md) | Workspace consent, provider trust readers, launch dialogs or reopen admission; `src/native/consent/` and provider trust code. |
 | [Observation and Self-Test Boundary](docs/agents/observation.md) | Queries, screen, timelines, delivery refusal, version notes or self-test; `src/native/query/`, `src/native/self_test/` and diagnostics. |
 | [Current Attestation Boundary](docs/agents/attestation.md) | Owner/process observation, repair, wait, prune, close or reopen; process identity and ownership code on every platform. |
+| [Review Standard](docs/agents/review.md) | Reviewing a change, its tests or its pull request description. |
 
 Keep universal rules and required checks here; update the owning boundary file for details.
 Run `python3 scripts/check_agent_instructions.py` when changing these instructions or their
