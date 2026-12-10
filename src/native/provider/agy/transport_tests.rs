@@ -821,3 +821,23 @@ fn round_two_agy_checks_claim_before_the_next_readiness_read() {
         1
     );
 }
+
+#[test]
+fn round_two_agy_followup_installs_the_claim_given_to_prepare() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let surface = serde_json::from_value(runtime.io.expected_surface.clone()).unwrap();
+    let mut delivery = fixture.context(&surface, false);
+    delivery.claim_token = "7-8-9";
+    let transport = AgyPaste {
+        runtime: RefCell::new(runtime),
+    };
+    transport.prepare(&delivery).unwrap();
+    assert_eq!(
+        read_pending_turn(&fixture.directory)
+            .unwrap()
+            .unwrap()
+            .claim_token,
+        delivery.claim_token
+    );
+}

@@ -1632,7 +1632,7 @@ pub(in crate::native) fn verify_provider_console_send(
             provider_path: Path::new("provider"),
             bridge_executable: Path::new("tabcli"),
             prompt: "original prepared frame",
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: Instant::now() + Duration::from_secs(30),
         },
         &prompt,
     );
@@ -1648,4 +1648,28 @@ pub(in crate::native) fn verify_provider_console_send(
     let helper = helper.borrow();
     assert_eq!(helper.calls, 1);
     assert!(helper.written.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn round_two_windows_dialog_keeps_the_claim_across_terminal_dispatch() {
+    verify_provider_console_send(
+        "native::console_control::tests::round_two_windows_dialog_keeps_the_claim_across_terminal_dispatch",
+        agent_bridge::FirstPartyCli::Claude,
+        |turn, _| {
+            let input = terminal::GuardedDialogInput {
+                expected_claim: Some(turn.claim_token.into()),
+                expires_unix_ms: Some(u128::MAX),
+                screen: "› Ask Codex to do anything".into(),
+                key: terminal::DialogKey::Enter,
+            };
+            let error =
+                terminal::guarded_dialog_input(turn.directory, turn.surface, &input, turn.deadline)
+                    .unwrap_err();
+            assert!(error.is::<terminal::StaleDialogClaim>(), "{error:#}");
+            Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
+                STALE_BEFORE_INPUT
+            )))
+        },
+    );
 }

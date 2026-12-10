@@ -133,6 +133,17 @@ pub(super) fn read_pending_turn(directory: &Path) -> Result<Option<PendingPiTurn
 }
 
 pub(super) fn cancel_pending_turn(directory: &Path, claim_token: &str) -> Result<()> {
+    cancel_pending_turn_with(directory, claim_token, |store| {
+        store.private(CANCEL_ACCEPTED_FILE).remove()?;
+        store.private(PENDING_TURN_FILE).remove()
+    })
+}
+
+fn cancel_pending_turn_with(
+    directory: &Path,
+    claim_token: &str,
+    remove: impl FnOnce(&Store) -> Result<()>,
+) -> Result<()> {
     let store = Store::open_unchecked(directory);
     let _lock = store.lock()?;
     if (session_turn::ClaimCurrency {
@@ -152,8 +163,7 @@ pub(super) fn cancel_pending_turn(directory: &Path, claim_token: &str) -> Result
     if pending.claim_token != claim_token {
         return Ok(());
     }
-    store.private(CANCEL_ACCEPTED_FILE).remove()?;
-    store.private(PENDING_TURN_FILE).remove()
+    remove(&store)
 }
 
 pub(super) fn correlated_prompt(prompt: &str, pending: &PendingPiTurn) -> String {
@@ -281,4 +291,29 @@ pub(super) fn decode_failure_signal(text: &str) -> Result<HookFailureSignal> {
         bail!("Pi hook failure recovery signal has no error");
     }
     Ok(signal)
+}
+
+#[cfg(test)]
+#[test]
+fn round_two_pi_pending_cancel_checks_both_claims_and_holds_the_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_unchecked(directory.path());
+    let pending = super::test_support::claim_pending_turn(directory.path());
+    cancel_pending_turn_with(directory.path(), &pending.claim_token, |store| {
+        assert!(
+            store.try_lock()?.is_none(),
+            "Pi pending cancel released the lifecycle lock"
+        );
+        store.private(PENDING_TURN_FILE).remove()
+    })
+    .unwrap();
+    assert!(read_pending_turn(directory.path()).unwrap().is_none());
+    store
+        .private(PENDING_TURN_FILE)
+        .write_json(&PendingPiTurn::new("9-8-7").unwrap())
+        .unwrap();
+    cancel_pending_turn_with(directory.path(), &pending.claim_token, |_| {
+        panic!("cancel reached a foreign pending record")
+    })
+    .unwrap();
 }

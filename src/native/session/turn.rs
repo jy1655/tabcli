@@ -1544,3 +1544,22 @@ fn round_two_begin_delivery_keeps_the_lock_through_working_publication() {
         .unwrap();
     assert_eq!(fixture.store.status().unwrap().state, SessionState::Working);
 }
+
+#[cfg(test)]
+#[test]
+fn round_two_begin_delivery_rejects_closed_status_before_publication() {
+    let fixture = crate::native::delivery::test_support::Fixture::new();
+    let mut claim = fixture.claim(false);
+    let mut status = fixture.store.status().unwrap();
+    status.state = SessionState::Closed;
+    fixture
+        .store
+        .record(CoreRecord::Status)
+        .write_json(&status)
+        .unwrap();
+    assert!(fixture.store.closed_if_present().unwrap().is_none());
+    let error = claim
+        .begin_delivery_with(|_| panic!("closed status reached the publication effect"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "delivery refused: the session is closed");
+}

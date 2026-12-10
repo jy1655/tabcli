@@ -1703,3 +1703,38 @@ fn draft_observation_diagnostics_carry_no_draft_text() {
         }
     }
 }
+
+#[test]
+#[cfg(windows)]
+fn round_two_codex_console_observes_the_original_claim_and_its_binding() {
+    let (fake, claim, _) = Fake::new();
+    let directory = fake.root.path();
+    let store = Store::open_unchecked(directory);
+    let token = claim.token();
+    let session =
+        serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1"}))
+            .unwrap();
+    let mut client = console_control::installed();
+    let mut io = Console {
+        client: &mut client,
+        session: &session,
+        claim: super::super::InputClaim { directory, token },
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    store
+        .private(&format!("codex-turn-{token}.json"))
+        .write_json(&serde_json::json!({
+            "schema":1, "claim_token":token, "thread_id":"018fa6ae-a440-7dc2-8a6d-69f50148324d",
+            "turn_id":"one", "transcript_path":"rollout.jsonl", "bound_unix_ms":1
+        }))
+        .unwrap();
+    assert!(io.bound().unwrap(), "ignored the original Claim's binding");
+    store
+        .record(crate::native::session::CoreRecord::TurnClaim)
+        .remove()
+        .unwrap();
+    assert!(
+        io.current().is_err(),
+        "console observation accepted a retired Claim"
+    );
+}

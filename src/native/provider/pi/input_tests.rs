@@ -1042,6 +1042,12 @@ fn round_two_pi_preparation_rejects_a_foreign_pending_frame() {
     );
     turn.claim_token = &pending.claim_token;
     assert!(
+        super::terminal_initial_prompt(&turn)
+            .unwrap_err()
+            .to_string()
+            .contains("does not identify")
+    );
+    assert!(
         input::prepare_windows(&turn, true)
             .unwrap_err()
             .to_string()
@@ -1116,4 +1122,24 @@ fn round_two_pi_rejects_foreign_capability_even_with_the_current_claim() {
         input::send_windows(&turn, &prepared, Path::new("unused"), &mut &mut scenario).unwrap_err();
     assert!(format!("{:#}", error.error()).contains("start a new TAB session"));
     assert_eq!(scenario.sends, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn round_two_pi_initial_transport_forwards_the_claim_to_startup() {
+    let fixture = delivery::test_support::Fixture::new();
+    let claim = fixture.claim(true);
+    install_pending_turn(fixture.store.directory(), claim.token()).unwrap();
+    write_ready(&fixture.store, claim.token(), 3, Some(1));
+    let mut scenario = InputScenario::new(|_| {
+        Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
+            "reached the expected writer"
+        )))
+    });
+    let error = deliver_pi(&fixture, claim, true, &mut scenario).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("reached the expected writer"),
+        "{error:#}"
+    );
+    assert_eq!(scenario.sends, 1);
 }

@@ -32,22 +32,15 @@ pub(super) fn send_initial_prompt(
             &mut SystemClock,
             |end| terminal::read_screen(session, end),
             |claim| {
-                crate::native::consent::wait_for_native_trust(
-                    claim.directory,
-                    FirstPartyCli::Codex,
-                    deadline,
-                    &env,
-                    || check_readiness_claim(claim, false),
-                    &mut || {
-                        // Screen reads start a helper, so keep them at COMPOSER_POLL.
-                        if last_read.is_some_and(|read: Instant| read.elapsed() < COMPOSER_POLL) {
-                            return false;
-                        }
-                        last_read = Some(Instant::now());
-                        terminal::read_screen(session, deadline)
-                            .is_ok_and(|screen| legacy_composer_is_ready(&screen))
-                    },
-                )
+                wait_for_legacy_trust(claim, deadline, &env, &mut || {
+                    // Screen reads start a helper, so keep them at COMPOSER_POLL.
+                    if last_read.is_some_and(|read: Instant| read.elapsed() < COMPOSER_POLL) {
+                        return false;
+                    }
+                    last_read = Some(Instant::now());
+                    terminal::read_screen(session, deadline)
+                        .is_ok_and(|screen| legacy_composer_is_ready(&screen))
+                })
             },
             |injected, claim, path| {
                 if injected {
@@ -74,6 +67,22 @@ pub(super) fn send_initial_prompt(
         )));
     }
     terminal::send_file(session, prompt_path, deadline, claim)
+}
+
+fn wait_for_legacy_trust(
+    claim: InputClaim<'_>,
+    deadline: Instant,
+    env: &crate::native::consent::Environment,
+    ready: &mut dyn FnMut() -> bool,
+) -> Result<()> {
+    crate::native::consent::wait_for_native_trust(
+        claim.directory,
+        FirstPartyCli::Codex,
+        deadline,
+        env,
+        || check_readiness_claim(claim, false),
+        ready,
+    )
 }
 
 fn send_initial_console_with(

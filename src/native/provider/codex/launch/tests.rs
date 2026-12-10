@@ -784,3 +784,56 @@ fn round_two_codex_composer_checks_claim_on_both_sides_of_screen_read() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn round_two_codex_injected_send_preserves_the_delivery_claim_through_the_helper() {
+    crate::native::console_control::verify_provider_console_send(
+        "native::provider::codex::launch::tests::round_two_codex_injected_send_preserves_the_delivery_claim_through_the_helper",
+        FirstPartyCli::Codex,
+        |turn, path| {
+            super::super::test_support::LaunchDecisionFixture::LIFECYCLE_INJECTED
+                .write(turn.directory);
+            std::fs::write(
+                path,
+                format!(
+                    "body
+<!-- agent-bridge-codex-turn:{} -->",
+                    turn.claim_token
+                ),
+            )
+            .unwrap();
+            send_initial_prompt(turn, path)
+        },
+    );
+}
+
+#[test]
+fn round_two_codex_legacy_trust_checks_the_claim_before_evidence() {
+    use crate::native::session::{CoreRecord, Store, update_status};
+    let root = tempfile::tempdir().unwrap();
+    let directory = super::super::test_support::launch_session(root.path(), None);
+    crate::native::session::test_support::write_test_manifest(&directory, "codex");
+    let store = Store::open_unchecked(&directory);
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    let record = store.record(CoreRecord::TurnClaim);
+    record.remove().unwrap();
+    record.write_private(b"9-8-7").unwrap();
+    let env = crate::native::consent::Environment {
+        home: Some(root.path().into()),
+        userprofile: Some(root.path().into()),
+        codex_home: Some(root.path().into()),
+        ..Default::default()
+    };
+    let error = wait_for_legacy_trust(
+        InputClaim {
+            directory: &directory,
+            token: "1-2-3",
+        },
+        Instant::now() + Duration::from_secs(2),
+        &env,
+        &mut || panic!("readiness evidence was consulted after replacement"),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Codex claim changed");
+}
