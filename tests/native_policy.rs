@@ -606,8 +606,11 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
     let inherited_env = workflow
         .split_once("\nenv:\n")
         .map(|(_, rest)| {
+            // Indented bindings, blank lines and comments, which may start in column zero.
             rest.lines()
-                .take_while(|line| line.is_empty() || line.starts_with(' '))
+                .take_while(|line| {
+                    line.is_empty() || line.starts_with(' ') || line.starts_with('#')
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         })
@@ -645,14 +648,21 @@ fn release_checks_the_windows_text_members_before_publication() {
         &without_job
     ));
     assert_eq!(workflow.matches("\nenv:\n").count(), 1);
-    for inherited in [
-        "${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}",
-        "${{ github.token }}",
+    // Insert after the first workflow-level binding, so the comment sits between two bindings.
+    let bindings = workflow.find("\nenv:\n").unwrap() + "\nenv:\n".len();
+    assert!(workflow[bindings..].starts_with("  RELEASE_TAG: "));
+    let after_first = bindings + workflow[bindings..].find('\n').unwrap() + 1;
+    for (comment, inherited) in [
+        (
+            "# A comment in column zero.\n",
+            "${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}",
+        ),
+        ("", "${{ github.token }}"),
     ] {
-        let mutated = workflow.replacen(
-            "\nenv:\n",
-            &format!("\nenv:\n  INHERITED_TOKEN: {inherited}\n"),
-            1,
+        let mutated = format!(
+            "{}{comment}  INHERITED_TOKEN: {inherited}\n{}",
+            &workflow[..after_first],
+            &workflow[after_first..]
         );
         assert!(
             !release_checks_windows_text_before_publication(&mutated),
