@@ -468,3 +468,104 @@ fn the_session_job_nests_below_the_root_of_a_tab_host() {
 fn the_session_job_nests_in_the_job_of_a_tab_host_that_still_holds_its_root() {
     absent_herdr_teardown_ends_the_providers_child(Above::TabRootHeld, true);
 }
+
+// A live owner whose Herdr terminal is absent, closed explicitly through the close transaction
+// and the production Windows close: the decision grants the owner teardown, and a writer that
+// ignores the lifecycle lock removes the Owner record while the teardown asks the core for the
+// terminal, before the teardown reads the record again. The teardown refuses with the missing
+// record's read error before it stops anything, and the close keeps the handle. The same
+// sequence on 03fcb69 gives the same outcome.
+#[test]
+fn an_owner_record_removed_before_the_herdr_teardown_reads_it_again_stops_nothing() {
+    use crate::native::terminal::close_authority::test_support::{Call, TestObservation};
+    let mut wrapper = child("grandchild")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = wrapper.id();
+    let owner = NativeSessionOwner {
+        pid,
+        windows_process_identity: Some(terminal::windows_process_identity(pid).unwrap()),
+        ..complete_owner()
+    };
+    let fixture = Fixture::new("ready", &owner);
+    fixture.remove();
+    let path = fixture.store().record(CoreRecord::Owner).path().to_owned();
+    let removed = path.clone();
+    // The decision asks the core nothing here; the teardown's presence read is its first call.
+    fixture
+        .core
+        .after_call("hello", move |_| fs::remove_file(&removed).unwrap());
+    let handle = fixture
+        .store()
+        .record(CoreRecord::Terminal)
+        .bytes()
+        .unwrap();
+    let dispatch = windows_dispatch::Dispatch::new(
+        Adapter::with_core(fixture.console.clone()),
+        Adapter::with_core(fixture.core.clone()),
+    );
+    let deadline = session::close::budget::close_deadline();
+    let trace = std::cell::RefCell::new(Vec::<Call>::new());
+    let error = session::close::close_for_cause(
+        &fixture.store(),
+        None,
+        CloseCause::Explicit,
+        deadline,
+        attest_owner,
+        |surface, reading| {
+            TestObservation::on_close(
+                &fixture.directory,
+                SESSION,
+                surface,
+                CloseCause::Explicit,
+                deadline,
+                reading,
+            )
+            .with_trace(&trace)
+            .with_owner_record(attest_owner)
+            .with_proof(|| {
+                Err(anyhow!(
+                    "the live owner controls no present terminal (scripted)"
+                ))
+            })
+            .with_presence(|| Ok(false))
+            .close_windows(&dispatch)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("failed to read {}", path.display())
+    );
+    assert_eq!(
+        error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound)
+    );
+    // The decision judged the record the transaction read, which was still in place.
+    assert_eq!(
+        trace
+            .borrow()
+            .iter()
+            .filter(|call| call.name == "read-owner")
+            .count(),
+        1
+    );
+    assert_eq!(fixture.core.methods(), ["connect", "hello", "terminal.get"]);
+    let store = fixture.store();
+    assert_eq!(store.status().unwrap().state, SessionState::Ready);
+    assert_eq!(store.record(CoreRecord::Terminal).bytes().unwrap(), handle);
+    assert!(store.closed_if_present().unwrap().is_none());
+    assert!(!path.exists());
+    assert!(
+        wrapper.try_wait().unwrap().is_none(),
+        "the teardown ended the recorded wrapper"
+    );
+    assert_eq!(fixture.mutations(), (0, 0));
+    drop(wrapper.stdin.take());
+    wrapper.wait().unwrap();
+}
