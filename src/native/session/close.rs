@@ -234,12 +234,14 @@ impl TerminalTeardownIntent {
     }
 }
 
-// Validate the saved handle and teardown against the owner named in the intent.
+// Validate the saved handle and teardown against the owner named in the intent, and that owner
+// against `current`, the recorded owner, for a kind whose core does not keep its terminals.
 // Herdr compares that owner with the one observation that selects live-owner close.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(in crate::native) fn terminal_teardown_intent(
     reader: &Reader,
     surface: &terminal::TerminalSession,
+    current: &dyn Fn() -> Result<NativeSessionOwner>,
 ) -> Result<Option<TerminalTeardownIntent>> {
     let Some(text) = reader.record(CoreRecord::TerminalCloseIntent).text()? else {
         return Ok(None);
@@ -255,7 +257,7 @@ pub(in crate::native) fn terminal_teardown_intent(
     let current_owner = if core_retains_finished(surface.kind) {
         None
     } else {
-        Some(reader.owner()?)
+        Some(current()?)
     };
     let owner = intent.owner;
     let teardown = intent.teardown.context("missing teardown intent")?;
@@ -289,41 +291,61 @@ pub(in crate::native) fn terminal_teardown_intent(
 // An explicit close can end the owner before the window is gone, so a
 // close that fails after it can never verify that owner again, and the owner's death
 // says nothing about the window. The intent that the close recorded first lets only
-// that close finish: it names this managed session, this exact handle and this exact
-// owner record, with the owner's whole identity. Anything else, unreadable or not,
-// grants nothing.
+// that close finish: it names this managed session, this exact handle and `current`, the
+// recorded owner, with the owner's whole identity. Anything else, unreadable or not,
+// grants nothing; an unreadable owner record is its read's error.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(in crate::native) fn terminal_close_intent_owner(
+pub(in crate::native) fn terminal_close_intent_names(
     reader: &Reader,
     session: &terminal::TerminalSession,
     surface_outlives_owner: bool,
-) -> Result<Option<NativeSessionOwner>> {
+    current: Result<Option<&NativeSessionOwner>>,
+) -> Result<bool> {
     if !surface_outlives_owner {
-        return Ok(None);
+        return Ok(false);
     }
     let intent = reader.record(CoreRecord::TerminalCloseIntent).text()?;
-    // A malformed owner grants nothing, as a malformed intent does; an unreadable one is the
-    // read's error.
-    let owner = match super::owner::observe(reader) {
-        OwnerRecord::Recorded(recorded) => Some(recorded.owner),
-        OwnerRecord::Unreadable(error) => return Err(error),
-        OwnerRecord::Absent | OwnerRecord::Malformed { .. } => None,
-    };
-    let (Some(intent), Some(owner)) = (intent, owner) else {
-        return Ok(None);
+    // A malformed owner grants nothing, as a malformed intent does.
+    let (Some(intent), Some(owner)) = (intent, current?) else {
+        return Ok(false);
     };
     let Ok(intent) = serde_json::from_str::<TerminalCloseIntent>(&intent) else {
-        return Ok(None);
+        return Ok(false);
     };
     let attested = owner.control_record().is_complete();
     let bound = session.managed_session_id.as_deref() == Some(intent.managed_session_id.as_str())
         && owner.binding(&intent.managed_session_id) == OwnerBinding::Bound;
     let exact = intent.terminal == *session
-        && serde_json::to_value(&intent.owner)? == serde_json::to_value(&owner)?;
-    Ok((attested && bound && exact && intent.teardown.is_none()).then_some(owner))
+        && serde_json::to_value(&intent.owner)? == serde_json::to_value(owner)?;
+    Ok(attested && bound && exact && intent.teardown.is_none())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// A test restatement: the recorded owner when the close intent names it
+/// (`terminal_close_intent_names`), with the Owner record read here as the close transaction
+/// reads it.
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::native) fn terminal_close_intent_owner(
+    reader: &Reader,
+    session: &terminal::TerminalSession,
+    surface_outlives_owner: bool,
+) -> Result<Option<NativeSessionOwner>> {
+    let (current, owner) = match super::owner::observe(reader) {
+        OwnerRecord::Recorded(recorded) => (Ok(()), Some(recorded.owner)),
+        OwnerRecord::Unreadable(error) => (Err(error), None),
+        OwnerRecord::Absent | OwnerRecord::Malformed { .. } => (Ok(()), None),
+    };
+    let named = terminal_close_intent_names(
+        reader,
+        session,
+        surface_outlives_owner,
+        current.map(|()| owner.as_ref()),
+    )?;
+    Ok(owner.filter(|_| named))
+}
+
+/// A test restatement of the decision's resume rule (`close_authority::decide`): the intent
+/// names the recorded owner and its attestation finds the process gone.
+#[cfg(all(test, target_os = "macos"))]
 pub(in crate::native) fn terminal_close_resumable(
     reader: &Reader,
     session: &terminal::TerminalSession,
@@ -332,7 +354,7 @@ pub(in crate::native) fn terminal_close_resumable(
     terminal_close_resumable_with(reader, session, surface_outlives_owner, attest_owner)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(test, target_os = "macos"))]
 pub(in crate::native) fn terminal_close_resumable_with(
     reader: &Reader,
     session: &terminal::TerminalSession,
@@ -398,7 +420,7 @@ pub(in crate::native) fn close_with_attestation(
     reason: Option<String>,
     deadline: Instant,
     observe: impl FnOnce(&NativeSessionOwner) -> OwnerAttestation,
-    closer: impl FnMut(&terminal::TerminalSession) -> Result<terminal::CloseResult>,
+    mut closer: impl FnMut(&terminal::TerminalSession) -> Result<terminal::CloseResult>,
 ) -> Result<terminal::CloseOutcome> {
     close_for_cause(
         store,
@@ -406,19 +428,23 @@ pub(in crate::native) fn close_with_attestation(
         CloseCause::Explicit,
         deadline,
         observe,
-        closer,
+        |surface, _| closer(surface),
     )
 }
 
 // Explicit close can settle a copy from its records. For a native session, Repair runs
 // before close and its failure takes precedence over the caller's reason in the closed status.
+// The closer gets the claimed handle and the Owner record as read right after the claim.
 pub(in crate::native) fn close_for_cause(
     store: &Store,
     reason: Option<String>,
     cause: CloseCause,
     deadline: Instant,
     observe: impl FnOnce(&NativeSessionOwner) -> OwnerAttestation,
-    closer: impl FnMut(&terminal::TerminalSession) -> Result<terminal::CloseResult>,
+    closer: impl FnMut(
+        &terminal::TerminalSession,
+        super::owner::Reading,
+    ) -> Result<terminal::CloseResult>,
 ) -> Result<terminal::CloseOutcome> {
     close_transaction_for(
         store,
@@ -460,7 +486,7 @@ fn close_transaction(
     store: &Store,
     reason: Option<String>,
     repair: impl FnOnce(&mut MarkerHistory) -> Result<bool>,
-    close_terminal: impl FnMut(&terminal::TerminalSession) -> Result<terminal::CloseResult>,
+    mut close_terminal: impl FnMut(&terminal::TerminalSession) -> Result<terminal::CloseResult>,
     deadline: std::time::Instant,
 ) -> Result<terminal::CloseOutcome> {
     close_transaction_for(
@@ -468,7 +494,7 @@ fn close_transaction(
         reason,
         CloseCause::Explicit,
         |marker, _| repair(marker),
-        close_terminal,
+        |surface, _| close_terminal(surface),
         deadline,
     )
 }
@@ -478,7 +504,10 @@ fn close_transaction_for(
     reason: Option<String>,
     cause: CloseCause,
     repair: impl FnOnce(&mut MarkerHistory, CloseRecords) -> Result<bool>,
-    mut close_terminal: impl FnMut(&terminal::TerminalSession) -> Result<terminal::CloseResult>,
+    mut close_terminal: impl FnMut(
+        &terminal::TerminalSession,
+        super::owner::Reading,
+    ) -> Result<terminal::CloseResult>,
     deadline: std::time::Instant,
 ) -> Result<terminal::CloseOutcome> {
     let _budget = budget::Scope::enter(deadline);
@@ -513,8 +542,8 @@ fn close_transaction_for(
         &mut marker,
         Some(cause),
         repair_error.or(reason),
-        |surface| {
-            let result = close_terminal(surface)?;
+        |surface, owner| {
+            let result = close_terminal(surface, owner)?;
             outcome = result.outcome;
             Ok(result)
         },
@@ -527,7 +556,7 @@ fn close_transaction_for(
 fn close_session_state_with_error<F>(
     store: &Store,
     close_error: Option<String>,
-    close_terminal: F,
+    mut close_terminal: F,
     deadline: Instant,
 ) -> Result<()>
 where
@@ -541,7 +570,7 @@ where
         &mut MarkerHistory::default(),
         Some(CloseCause::Explicit),
         close_error,
-        close_terminal,
+        |surface, _| close_terminal(surface),
         deadline,
     )
     .map(|_| ())
@@ -556,7 +585,7 @@ fn close_session_state_locked<F>(
     deadline: Instant,
 ) -> Result<bool>
 where
-    F: FnMut(&terminal::TerminalSession) -> Result<terminal::CloseResult>,
+    F: FnMut(&terminal::TerminalSession, super::owner::Reading) -> Result<terminal::CloseResult>,
 {
     let records = CloseRecords::acquire(store, marker)?;
     if let Some(copy) = records.evidence(store) {
@@ -583,7 +612,10 @@ fn close_native_locked(
     marker: &mut MarkerHistory,
     records: CloseRecords,
     mut close_error: Option<String>,
-    mut close_terminal: impl FnMut(&terminal::TerminalSession) -> Result<terminal::CloseResult>,
+    mut close_terminal: impl FnMut(
+        &terminal::TerminalSession,
+        super::owner::Reading,
+    ) -> Result<terminal::CloseResult>,
     deadline: Instant,
 ) -> Result<()> {
     let claim_path = store.record(CoreRecord::TurnClaim).path().to_owned();
@@ -689,7 +721,7 @@ fn close_native_locked(
         }
     };
     let result = match crate::native::session::close::budget::close_remaining(deadline)
-        .and_then(|_| close_terminal(&terminal))
+        .and_then(|_| close_terminal(&terminal, after_claim.owner))
         .and_then(|result| {
             let remaining = budget::close_remaining(deadline);
             // Windows Herdr has no teardown intent to replay the confirmed stops.
@@ -945,7 +977,9 @@ struct CloseRecords {
     status: Result<SessionStatus>,
     closed: Result<Option<SessionStatus>>,
     marker: Result<Option<MarkerFacts>>,
-    owner: OwnerRecord,
+    /// Handed to the closer whole after the handle is claimed: the close decision judges this
+    /// read instead of reading the record again; its fresh ownership proofs still read it.
+    owner: super::owner::Reading,
     active: HandleSlot,
     closing: HandleSlot,
 }
@@ -978,7 +1012,7 @@ impl CloseRecords {
                 .and_then(|m| m.as_ref())
                 .and_then(|m| m.completed)
                 .flatten(),
-            &self.owner,
+            &self.owner.record,
         )
     }
 
@@ -987,7 +1021,7 @@ impl CloseRecords {
         match marker {
             Err(error) if error.is::<CloseRecordChanged>() => Err(error),
             marker => Ok(Self {
-                owner: super::owner::observe(store),
+                owner: super::owner::reading(store),
                 status: store.status(),
                 closed: store.closed_if_present(),
                 marker,
@@ -1568,7 +1602,7 @@ fn repair_owner_from(
         if records.evidence(store).is_some() {
             return untouched(recovery_damage);
         }
-        launch::repair_locked(store, records.status, records.owner)?
+        launch::repair_locked(store, records.status, records.owner.record)?
     } else {
         launch::repair(store)?
     };
@@ -1582,7 +1616,7 @@ fn repair_owner_from(
     if copied || !repair_examines_owner(&status.state) {
         return untouched(recovery_damage);
     }
-    let Some(owner) = records.owner.decoded()? else {
+    let Some(owner) = records.owner.record.decoded()? else {
         return untouched(recovery_damage);
     };
     let owner = owner.owner;
@@ -1650,7 +1684,7 @@ fn repair_owner_from(
             marker,
             None,
             repair_error,
-            |surface| {
+            |surface, _| {
                 if surface.kind == terminal::TerminalKind::WindowsConsole
                     || core_retains_finished(surface.kind)
                 {

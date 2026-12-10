@@ -1,21 +1,21 @@
 //! Process evidence only. No records, locks, OS calls, or authority decisions.
 use std::fmt;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::native) enum ProcessObservation {
     Live(Attested),
     Gone(Gone),
     Unknown(String),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::native) enum Attested {
     Incarnation,
     /// PID-only compatibility, never an attestation.
     PidOnly,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::native) enum Gone {
     Exited,
     Reused(String),

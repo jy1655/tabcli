@@ -44,6 +44,7 @@ pub(in crate::native) struct RecordedOwner {
 }
 
 /// The read step: the Owner record's bytes under its read policy, `None` when it is absent.
+#[cfg(any(windows, test))]
 fn read(reader: &Reader) -> Result<Option<Vec<u8>>> {
     Ok(read_policy(reader.record(CoreRecord::Owner).path())?.ok())
 }
@@ -77,8 +78,100 @@ pub(super) fn decode(bytes: &[u8], session: &str) -> serde_json::Result<Recorded
 
 /// One observation of the Owner record of the Session whose directory `reader` opens.
 pub(in crate::native) fn observe(reader: &Reader) -> OwnerRecord {
+    reading(reader).record
+}
+
+/// One read of the Owner record, kept whole: its judgment and, for a missing record, the
+/// platform's report of the absence, which `recorded` reports.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+#[derive(Debug)]
+pub(in crate::native) struct Reading {
+    pub(in crate::native) record: OwnerRecord,
+    found: Found,
+    path: PathBuf,
+    absence: Option<std::io::Error>,
+}
+
+/// What one read of the Owner record found, to tell whether two reads found the same record:
+/// none, these exact bytes, or a record the read policy refused.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::native) enum Found {
+    Absent,
+    Bytes(Vec<u8>),
+    Unreadable,
+}
+
+/// Why a read found no recorded owner.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::native) enum Unrecorded {
+    Absent,
+    Unreadable,
+    Malformed,
+}
+
+/// The Owner record of the Session whose directory `reader` opens, read once under its read
+/// policy.
+pub(in crate::native) fn reading(reader: &Reader) -> Reading {
     let path = reader.record(CoreRecord::Owner).path().to_owned();
-    judge(read(reader), &path, session_of(reader))
+    let (bytes, found, absence) = match read_policy(&path) {
+        Ok(Ok(bytes)) => (Ok(Some(bytes.clone())), Found::Bytes(bytes), None),
+        Ok(Err(absence)) => (Ok(None), Found::Absent, Some(absence)),
+        Err(error) => (Err(error), Found::Unreadable, None),
+    };
+    Reading {
+        record: judge(bytes, &path, session_of(reader)),
+        found,
+        path,
+        absence,
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+impl Reading {
+    pub(in crate::native) fn found(&self) -> &Found {
+        &self.found
+    }
+
+    /// The recorded owner, or why the read found none with the error that reports it: a
+    /// missing record is `failed to read {path}` with the platform's report of the absence, an
+    /// unreadable one its read's own error, a malformed one `invalid JSON in {path}`.
+    pub(in crate::native) fn recorded(
+        self,
+    ) -> std::result::Result<RecordedOwner, (Unrecorded, anyhow::Error)> {
+        let Self {
+            record,
+            path,
+            absence,
+            ..
+        } = self;
+        match record {
+            OwnerRecord::Recorded(recorded) => Ok(recorded),
+            OwnerRecord::Absent => Err((
+                Unrecorded::Absent,
+                anyhow::Error::new(absence.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()))
+                    .context(format!("failed to read {}", path.display())),
+            )),
+            OwnerRecord::Unreadable(error) => Err((Unrecorded::Unreadable, error)),
+            OwnerRecord::Malformed { path, error } => Err((
+                Unrecorded::Malformed,
+                anyhow::Error::new(error).context(format!("invalid JSON in {}", path.display())),
+            )),
+        }
+    }
 }
 
 /// Whether the read found no Owner record. Only a missing record is absent: a linked,
@@ -98,14 +191,10 @@ pub(in crate::native) fn session_of(reader: &Reader) -> &str {
 
 /// The required Owner record: a missing one is `failed to read {path}` with the platform's
 /// report of the absence, a malformed one `invalid JSON in {path}`. Read by the macOS and
-/// Windows close paths; Linux has no managed surface yet.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+/// Windows close actions; on Linux only by tests.
+#[cfg(any(target_os = "macos", windows, all(test, target_os = "linux")))]
 pub(super) fn required(reader: &Reader) -> Result<RecordedOwner> {
-    let path = reader.record(CoreRecord::Owner).path().to_owned();
-    let bytes =
-        read_policy(&path)?.with_context(|| format!("failed to read {}", path.display()))?;
-    decode(&bytes, session_of(reader))
-        .with_context(|| format!("invalid JSON in {}", path.display()))
+    reading(reader).recorded().map_err(|(_, error)| error)
 }
 
 impl OwnerRecord {
@@ -157,7 +246,7 @@ pub(super) fn attest_recorded_owner(reader: &Reader) -> Result<Option<OwnerAttes
         .map(|recorded| attest_owner(&recorded.owner)))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::native) struct OwnerAttestation {
     pub process: ProcessObservation,
     pub control: ControlAttestation,
@@ -168,7 +257,7 @@ pub(in crate::native) struct OwnerAttestation {
 /// does not show the attested incarnation (no process at the PID, or another birth) is judged
 /// by `process_identity::classify` and reported as `process` (`Gone(Exited)` or
 /// `Gone(Reused)`), with `NotRecorded` here and the first read's `pid_alive`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::native) enum ControlAttestation {
     NotRecorded,
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]

@@ -269,8 +269,8 @@ impl Reader {
         let path = self.directory.join(STATUS_FILE);
         record::status(&read_regular_bytes(&path)?).map_err(|error| error.in_path(&path))
     }
-    // Read by the POSIX and Windows ownership paths.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    // Read by the macOS and Windows close actions, and by the Linux tests.
+    #[cfg(any(target_os = "macos", windows, all(test, target_os = "linux")))]
     pub(in crate::native) fn owner(&self) -> Result<NativeSessionOwner> {
         owner::required(self).map(|recorded| recorded.owner)
     }

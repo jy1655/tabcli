@@ -261,14 +261,15 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   `windows/mod.rs` for a managed console (see [Stored terminal handles](terminals.md#stored-terminal-handles)); screen and guarded key first answer with the kind's
   declared refusal. That module is compiled into every test build, so a test builds the lookup
   over recording adapters on every target.
-  Its `close_authority` module owns the observation seam (the Records read when the decision
-  asks, and the OS and surface observations), the decision and the dispatch, with a production
-  adapter and an in-memory test adapter; `ownership` keeps the owner record types with the
-  rules that judge an owner record (its binding to an expected Session as bound, unbound or
-  foreign; the five-field control record of the ownership proof and close authority; and
-  attestation's narrower rule, which compares control when any of the TTY device and the two
-  process groups is recorded), control proof and the owner stop, and the platform
-  adapters keep the surface close. Each reader maps the rules' answers itself.
+  Its `close_authority` module owns the observation seam (the Owner record the close
+  transaction read after claiming the handle, consulted where the decision first needs it; the
+  other Records, read when the decision asks; and the OS and surface observations), the decision
+  and the dispatch, with a production adapter and an in-memory test adapter; `ownership` keeps
+  the owner record types with the rules that judge an owner record (its binding to an expected
+  Session as bound, unbound or foreign; the five-field control record of the ownership proof
+  and close authority; and attestation's narrower rule, which compares control when any of the
+  TTY device and the two process groups is recorded), control proof and the owner stop, and the
+  platform adapters keep the surface close. Each reader maps the rules' answers itself.
   The owner stop (`stop_attested_owner`) is one sequence for the owner teardown and for every
   kind's close with a live owner: the close budget, the ownership proof, the shell check after
   it, the kind's record of the owner, the budget, the intent and the stop. Terminal.app and

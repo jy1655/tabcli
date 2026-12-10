@@ -17,20 +17,19 @@ const ID: &str = "session-close-table";
 const DEAD_PRESENT: &str = "surface is still present. End it, then run";
 
 // The Record reads of a row with an owner record before its first observation: the
-// teardown intent, the owner's presence by text, and the launch record.
-const OWNED: [&str; 3] = ["teardown-intent", "owner-present", "launch"];
-// A failed start that may qualify for the stable-id shortcut reads status, then the
-// owner, then observes that owner, after the launch record.
-const FAILED_START: [&str; 6] = [
+// teardown intent, the Owner record the close transaction read, and the launch record.
+const OWNED: [&str; 3] = ["teardown-intent", "read-owner", "launch"];
+// A failed start that may qualify for the stable-id shortcut reads status, then observes the
+// owner, after the launch record.
+const FAILED_START: [&str; 5] = [
     "teardown-intent",
-    "owner-present",
+    "read-owner",
     "launch",
     "status",
-    "owner",
     "owner-record",
 ];
 // A row without an owner record reads status once, in the no-owner branch.
-const OWNERLESS: [&str; 3] = ["teardown-intent", "owner-present", "status"];
+const OWNERLESS: [&str; 3] = ["teardown-intent", "read-owner", "status"];
 
 fn with(prefix: &[&'static str], rest: &[&'static str]) -> Vec<&'static str> {
     prefix.iter().chain(rest).copied().collect()
@@ -75,7 +74,9 @@ struct Row {
     backed: bool,
     surface_binding: Option<String>,
     observation_error: Option<(&'static str, usize)>,
-    observed: fn() -> OwnerAttestation,
+    // Every attestation of the owner, when the row states one; otherwise `live` and `reused`
+    // decide it.
+    observed: Option<fn() -> OwnerAttestation>,
     pid_alive: bool,
     live: bool,
     reused: bool,
@@ -107,7 +108,7 @@ impl Row {
             backed: false,
             surface_binding: Some(ID.into()),
             observation_error: None,
-            observed: || test_owner_attestation(false),
+            observed: None,
             pid_alive: false,
             live: false,
             reused: false,
@@ -235,19 +236,14 @@ impl Row {
             })
             .with_owner_record(|owner| {
                 assert_eq!(owner.pid, 123);
-                (self.observed)()
-            })
-            .with_pid_alive(|pid| {
-                assert_eq!(pid, 123);
-                self.pid_alive
-            })
-            .with_posix_owner_live(|owner| {
-                assert_eq!(owner.pid, 123);
-                match fault("mac-live") {
-                    Ok(()) if self.reused => {
-                        crate::native::session::owner::tests::reused_attestation()
-                    }
-                    Ok(()) => test_owner_attestation(self.live),
+                match fault("owner-record") {
+                    Ok(()) => match self.observed {
+                        Some(observed) => observed(),
+                        None if self.reused => {
+                            crate::native::session::owner::tests::reused_attestation()
+                        }
+                        None => test_owner_attestation(self.live),
+                    },
                     Err(error) => OwnerAttestation {
                         process: ProcessObservation::Unknown(format!("{error:#}")),
                         control: ControlAttestation::NotRecorded,
@@ -255,23 +251,9 @@ impl Row {
                     },
                 }
             })
-            // Read the real intent and owner binding, substituting only its final
-            // process observation. Do not let a test boolean invent an intent.
-            .with_resumable(|| {
-                fault("resumable")?;
-                let Some(directory) = &directory else {
-                    return Ok(false);
-                };
-                Ok(session::close::terminal_close_intent_owner(
-                    &Reader::open_unchecked(directory.path()),
-                    &handle,
-                    terminal::surface_outlives_owner(&handle),
-                )?
-                .is_some_and(|owner| {
-                    assert_eq!(owner.pid, 123);
-                    note("resume-pid-alive");
-                    !self.pid_alive
-                }))
+            .with_pid_alive(|pid| {
+                assert_eq!(pid, 123);
+                self.pid_alive
             })
             .with_attest(|| fault("attest"))
             .with_group_gone(|_| panic!("ordinary table row has no teardown intent"))
@@ -281,6 +263,12 @@ impl Row {
                 }
                 Ok(())
             });
+        // A Record-backed row reads the real close intent; an injected failure replaces it.
+        let observation = if matches!(self.observation_error, Some(("close-intent", _))) {
+            observation.with_close_intent(|| fault("close-intent").map(|()| false))
+        } else {
+            observation
+        };
         let result = observation.decide(ID, &handle, deadline);
         if let Some(calls) = calls {
             assert_eq!(observation.calls(), calls, "{:?}: {result:?}", self.kind);
@@ -319,7 +307,7 @@ fn r3_live_owner_absent_surface_requires_teardown() {
         let mut row = Row::new(kind);
         row.live = true;
         row.proof_error = true;
-        let mut calls = with(&OWNED, &["resumable", "owner", "mac-live"]);
+        let mut calls = with(&OWNED, &["close-intent", "owner-record"]);
         if kind == AppleTerminal {
             calls.extend(["birth", "instances"]);
         }
@@ -345,7 +333,7 @@ fn r3_ended_terminal_incarnation_requires_teardown() {
         Ok(TerminalCloseAuthority::OwnerTeardown),
         &with(
             &OWNED,
-            &["resumable", "owner", "mac-live", "birth", "birth", "attest"],
+            &["close-intent", "owner-record", "birth", "birth", "attest"],
         ),
     );
 }
@@ -361,7 +349,7 @@ fn r3_presence_present_unknown_or_error_preserves_original_proof_error() {
             if presence != "present" {
                 row.observation_error = Some(("presence", 1));
             }
-            let mut calls = with(&OWNED, &["resumable", "owner", "mac-live"]);
+            let mut calls = with(&OWNED, &["close-intent", "owner-record"]);
             if kind == AppleTerminal {
                 calls.extend(["birth", "instances"]);
             }
@@ -385,7 +373,7 @@ fn r3_absence_then_failed_attestation_writes_nothing() {
         row.live = true;
         row.proof_error = true;
         row.observation_error = Some(("attest", 1));
-        let mut calls = with(&OWNED, &["resumable", "owner", "mac-live"]);
+        let mut calls = with(&OWNED, &["close-intent", "owner-record"]);
         if kind == AppleTerminal {
             calls.extend(["birth", "instances"]);
         }
@@ -411,7 +399,7 @@ fn r1_c6_reused_projection_qualifies_only_failed_bound_startup_surface() {
         let mut row = Row::new(kind);
         row.state = SessionState::Failed;
         row.phase = Some(launch::Phase::Spawning);
-        row.observed = crate::native::session::owner::tests::reused_attestation;
+        row.observed = Some(crate::native::session::owner::tests::reused_attestation);
         row.check(Ok(TerminalCloseAuthority::SurfaceOnly), &FAILED_START);
     }
 }
@@ -436,7 +424,6 @@ fn failed_start_authorities(
                 }),
             })
             .with_owner_record(|_| attestation())
-            .with_posix_owner_live(|_| attestation())
             .with_presence(|| Ok(true))
             .with_proof(|| bail!("injected full ownership proof failure"))
             .with_evidence(terminal::close_evidence(kind));
@@ -511,41 +498,45 @@ fn failed_start_exited_or_reused_owner_surface_only() {
             let mut row = Row::new(kind);
             row.state = SessionState::Failed;
             row.phase = Some(launch::Phase::Spawning);
-            row.observed = observed;
+            row.observed = Some(observed);
             row.check(Ok(TerminalCloseAuthority::SurfaceOnly), &FAILED_START);
         }
     }
 }
 
+// The failed start's attestation is kept for the decision: a live verified owner goes to the
+// fresh ownership proof, and a live owner with only its PID recorded verifies no owner, so the
+// ordinary close needs the surface proven absent.
 #[test]
 fn failed_start_live_matching_or_unknown_owner_gains_no_shortcut() {
     for kind in [Iterm2, Ghostty] {
-        for observed in [
-            (|| OwnerAttestation {
-                process: ProcessObservation::Live(Attested::Incarnation),
-                control: ControlAttestation::Verified,
-                pid_alive: Some(true),
-            }) as fn() -> OwnerAttestation,
-            || OwnerAttestation {
-                process: ProcessObservation::Live(Attested::PidOnly),
-                control: ControlAttestation::NotRecorded,
-                pid_alive: Some(true),
-            },
+        for (observed, expected, rest) in [
+            (
+                (|| OwnerAttestation {
+                    process: ProcessObservation::Live(Attested::Incarnation),
+                    control: ControlAttestation::Verified,
+                    pid_alive: Some(true),
+                }) as fn() -> OwnerAttestation,
+                "injected full ownership proof failure",
+                &["close-intent", "proof", "presence"][..],
+            ),
+            (
+                || OwnerAttestation {
+                    process: ProcessObservation::Live(Attested::PidOnly),
+                    control: ControlAttestation::NotRecorded,
+                    pid_alive: Some(true),
+                },
+                DEAD_PRESENT,
+                &["close-intent", "presence"][..],
+            ),
         ] {
             let mut row = Row::new(kind);
             row.state = SessionState::Failed;
             row.phase = Some(launch::Phase::Pending);
-            row.observed = observed;
-            row.live = true;
+            row.observed = Some(observed);
             row.proof_error = true;
             row.present = true;
-            row.check(
-                Err("injected full ownership proof failure"),
-                &with(
-                    &FAILED_START,
-                    &["resumable", "owner", "mac-live", "proof", "presence"],
-                ),
-            );
+            row.check(Err(expected), &with(&FAILED_START, rest));
         }
     }
 }
@@ -567,10 +558,13 @@ fn failed_start_shortcut_requires_failed_bound_owner_and_unspawned_launch() {
         } else {
             OWNED.to_vec()
         };
-        if case == "foreign" {
-            calls.pop(); // the failed-start read already found a foreign owner
-        } else {
-            calls.extend(["resumable", "owner", "mac-live"]);
+        match case {
+            "foreign" => {
+                calls.pop(); // the failed-start judgment already found a foreign owner
+            }
+            // The failed start's attestation is kept for the dead-owner rules.
+            "ready" => calls.push("close-intent"),
+            _ => calls.extend(["close-intent", "owner-record"]),
         }
         calls.push("presence");
         row.check(Ok(TerminalCloseAuthority::Absent), &calls);
@@ -584,7 +578,7 @@ fn resumable_close_intent_native_surfaces_surface_only() {
         row.intent = true;
         row.check(
             Ok(TerminalCloseAuthority::SurfaceOnly),
-            &with(&OWNED, &["resumable", "resume-pid-alive"]),
+            &with(&OWNED, &["close-intent", "owner-record"]),
         );
     }
 }
@@ -597,16 +591,7 @@ fn close_intent_live_pid_does_not_resume() {
     row.live = true;
     row.check(
         Ok(TerminalCloseAuthority::LiveOwner),
-        &with(
-            &OWNED,
-            &[
-                "resumable",
-                "resume-pid-alive",
-                "owner",
-                "mac-live",
-                "proof",
-            ],
-        ),
+        &with(&OWNED, &["close-intent", "owner-record", "proof"]),
     );
 }
 
@@ -616,7 +601,7 @@ fn resumable_terminal_recorded_incarnation_surface_only_absent_or_error() {
     for case in ["live", "ended", "reused", "ambiguous"] {
         let mut row = Row::new(AppleTerminal);
         row.intent = true;
-        let mut calls = with(&OWNED, &["resumable", "resume-pid-alive", "owner", "birth"]);
+        let mut calls = with(&OWNED, &["close-intent", "owner-record", "birth"]);
         let expected = match case {
             "ended" => {
                 row.birth = None;
@@ -656,9 +641,8 @@ fn resumable_terminal_without_incarnation_absent_or_error() {
             &with(
                 &OWNED,
                 &[
-                    "resumable",
-                    "resume-pid-alive",
-                    "owner",
+                    "close-intent",
+                    "owner-record",
                     "instances",
                     "presence",
                     "instances",
@@ -689,13 +673,13 @@ fn dead_owner_incomplete_foreign_or_reused_pid_requires_absence() {
         if case == "reused" {
             row.check(
                 Ok(TerminalCloseAuthority::Absent),
-                &with(&OWNED, &["resumable", "owner", "mac-live", "presence"]),
+                &with(&OWNED, &["close-intent", "owner-record", "presence"]),
             );
             continue;
         }
         row.check(
             Ok(TerminalCloseAuthority::Absent),
-            &with(&OWNED, &["resumable", "owner", "presence"]),
+            &with(&OWNED, &["close-intent", "presence"]),
         );
     }
 }
@@ -731,7 +715,7 @@ fn dead_owner_unbound_or_without_all_five_control_fields_requires_absence() {
         }
         row.check(
             Ok(TerminalCloseAuthority::Absent),
-            &with(&OWNED, &["resumable", "owner", "presence"]),
+            &with(&OWNED, &["close-intent", "presence"]),
         );
     }
 }
@@ -746,7 +730,7 @@ fn failed_start_shortcut_refuses_an_unbound_owner() {
     row.owner.as_mut().unwrap().managed_session_id = None;
     row.check(
         Ok(TerminalCloseAuthority::Absent),
-        &with(&FAILED_START[..5], &["presence"]),
+        &with(&FAILED_START[..4], &["presence"]),
     );
 }
 
@@ -756,7 +740,7 @@ fn dead_owner_surface_absent_or_present() {
         for present in [false, true] {
             let mut row = Row::new(kind);
             row.present = present;
-            let mut calls = with(&OWNED, &["resumable", "owner", "mac-live"]);
+            let mut calls = with(&OWNED, &["close-intent", "owner-record"]);
             if kind == AppleTerminal {
                 calls.extend(["birth", "instances"]);
             }
@@ -789,7 +773,7 @@ fn macos_owner_with_a_stray_windows_identity_cannot_authorize_an_ordinary_close(
             });
         let calls = with(
             &OWNED,
-            &["resumable", "owner", "instances", "presence", "instances"],
+            &["close-intent", "instances", "presence", "instances"],
         );
         if present {
             row.check_error_chain(&["The recorded Terminal.app surface is still present. End it, then run `tabcli close-session session-close-table --explicit` again."], &calls);
@@ -811,7 +795,7 @@ fn recorded_app_absence_requires_a_bound_complete_owner_even_after_wrapper_pid_r
         if bound {
             row.check(
                 Ok(TerminalCloseAuthority::Absent),
-                &with(&OWNED, &["resumable", "owner", "mac-live", "birth"]),
+                &with(&OWNED, &["close-intent", "owner-record", "birth"]),
             );
         } else {
             row.owner.as_mut().unwrap().managed_session_id = Some("foreign".into());
@@ -819,7 +803,7 @@ fn recorded_app_absence_requires_a_bound_complete_owner_even_after_wrapper_pid_r
                 Err(DEAD_PRESENT),
                 &with(
                     &OWNED,
-                    &["resumable", "owner", "instances", "presence", "instances"],
+                    &["close-intent", "instances", "presence", "instances"],
                 ),
             );
         }
@@ -832,7 +816,7 @@ fn dead_terminal_owner_ended_incarnation_absent_without_surface_query() {
     row.birth = None;
     row.check(
         Ok(TerminalCloseAuthority::Absent),
-        &with(&OWNED, &["resumable", "owner", "mac-live", "birth"]),
+        &with(&OWNED, &["close-intent", "owner-record", "birth"]),
     );
 }
 
@@ -844,7 +828,7 @@ fn live_owner_full_proof_success_or_original_error() {
             row.live = true;
             row.proof_error = proof_error;
             row.present = true;
-            let mut calls = with(&OWNED, &["resumable", "owner", "mac-live"]);
+            let mut calls = with(&OWNED, &["close-intent", "owner-record"]);
             if kind == AppleTerminal {
                 calls.extend(["birth", "instances"]);
             }
@@ -879,7 +863,7 @@ fn live_terminal_owner_ended_incarnation_teardown() {
         Ok(TerminalCloseAuthority::OwnerTeardown),
         &with(
             &OWNED,
-            &["resumable", "owner", "mac-live", "birth", "birth", "attest"],
+            &["close-intent", "owner-record", "birth", "birth", "attest"],
         ),
     );
 }
@@ -956,28 +940,30 @@ fn ownerless_native_close_identity_startup_surface_only() {
 }
 
 #[test]
-fn resumability_error_stops_before_owner_liveness() {
+fn close_intent_error_stops_before_owner_liveness() {
     let mut row = Row::new(Ghostty);
     row.intent = true;
-    row.observation_error = Some(("resumable", 1));
+    row.observation_error = Some(("close-intent", 1));
     row.check_error_chain(
-        &["injected resumable failure", "injected resumable cause"],
-        &with(&OWNED, &["resumable"]),
+        &[
+            "injected close-intent failure",
+            "injected close-intent cause",
+        ],
+        &with(&OWNED, &["close-intent"]),
     );
 }
 
 #[test]
 fn posix_unknown_owner_can_settle_only_the_absent_surface() {
     let mut row = Row::new(AppleTerminal);
-    row.observation_error = Some(("mac-live", 1));
+    row.observation_error = Some(("owner-record", 1));
     row.check(
         Ok(TerminalCloseAuthority::Absent),
         &with(
             &OWNED,
             &[
-                "resumable",
-                "owner",
-                "mac-live",
+                "close-intent",
+                "owner-record",
                 "instances",
                 "presence",
                 "instances",
@@ -991,7 +977,7 @@ fn dead_owner_presence_error_never_grants_absence() {
     for kind in [Iterm2, Ghostty, Warp, WezTerm, AppleTerminal] {
         let mut row = Row::new(kind);
         row.observation_error = Some(("presence", 1));
-        let mut calls = with(&OWNED, &["resumable", "owner", "mac-live"]);
+        let mut calls = with(&OWNED, &["close-intent", "owner-record"]);
         if kind == AppleTerminal {
             calls.extend(["birth", "instances"]);
         }
@@ -1035,17 +1021,17 @@ fn terminal_process_birth_errors_preserve_reason_and_stop_at_observation() {
         (
             "resumable",
             1,
-            with(&OWNED, &["resumable", "resume-pid-alive", "owner", "birth"]),
+            with(&OWNED, &["close-intent", "owner-record", "birth"]),
         ),
         (
             "live",
             1,
-            with(&OWNED, &["resumable", "owner", "mac-live", "birth"]),
+            with(&OWNED, &["close-intent", "owner-record", "birth"]),
         ),
         (
             "dead",
             1,
-            with(&OWNED, &["resumable", "owner", "mac-live", "birth"]),
+            with(&OWNED, &["close-intent", "owner-record", "birth"]),
         ),
         (
             "dead",
@@ -1053,9 +1039,8 @@ fn terminal_process_birth_errors_preserve_reason_and_stop_at_observation() {
             with(
                 &OWNED,
                 &[
-                    "resumable",
-                    "owner",
-                    "mac-live",
+                    "close-intent",
+                    "owner-record",
                     "birth",
                     "instances",
                     "presence",
@@ -1088,23 +1073,14 @@ fn terminal_instance_errors_preserve_chain_and_stop_at_observation() {
             1,
             with(
                 &OWNED,
-                &[
-                    "resumable",
-                    "resume-pid-alive",
-                    "owner",
-                    "birth",
-                    "instances",
-                ],
+                &["close-intent", "owner-record", "birth", "instances"],
             ),
         ),
         (
             "resumable",
             false,
             1,
-            with(
-                &OWNED,
-                &["resumable", "resume-pid-alive", "owner", "instances"],
-            ),
+            with(&OWNED, &["close-intent", "owner-record", "instances"]),
         ),
         (
             "resumable",
@@ -1113,9 +1089,8 @@ fn terminal_instance_errors_preserve_chain_and_stop_at_observation() {
             with(
                 &OWNED,
                 &[
-                    "resumable",
-                    "resume-pid-alive",
-                    "owner",
+                    "close-intent",
+                    "owner-record",
                     "instances",
                     "presence",
                     "instances",
@@ -1128,7 +1103,7 @@ fn terminal_instance_errors_preserve_chain_and_stop_at_observation() {
             1,
             with(
                 &OWNED,
-                &["resumable", "owner", "mac-live", "birth", "instances"],
+                &["close-intent", "owner-record", "birth", "instances"],
             ),
         ),
         (
@@ -1137,7 +1112,7 @@ fn terminal_instance_errors_preserve_chain_and_stop_at_observation() {
             1,
             with(
                 &OWNED,
-                &["resumable", "owner", "mac-live", "birth", "instances"],
+                &["close-intent", "owner-record", "birth", "instances"],
             ),
         ),
         (
@@ -1147,9 +1122,8 @@ fn terminal_instance_errors_preserve_chain_and_stop_at_observation() {
             with(
                 &OWNED,
                 &[
-                    "resumable",
-                    "owner",
-                    "mac-live",
+                    "close-intent",
+                    "owner-record",
                     "birth",
                     "instances",
                     "presence",
@@ -1162,7 +1136,7 @@ fn terminal_instance_errors_preserve_chain_and_stop_at_observation() {
             "dead",
             false,
             1,
-            with(&OWNED, &["resumable", "owner", "mac-live", "instances"]),
+            with(&OWNED, &["close-intent", "owner-record", "instances"]),
         ),
         (
             "dead",
@@ -1171,9 +1145,8 @@ fn terminal_instance_errors_preserve_chain_and_stop_at_observation() {
             with(
                 &OWNED,
                 &[
-                    "resumable",
-                    "owner",
-                    "mac-live",
+                    "close-intent",
+                    "owner-record",
                     "instances",
                     "presence",
                     "instances",
@@ -1266,10 +1239,10 @@ fn check_unspawned_surface(
     let mut calls = if shape == "missing" {
         OWNERLESS.to_vec()
     } else {
-        with(&OWNED, &["resumable", "owner"])
+        with(&OWNED, &["close-intent"])
     };
     if attests {
-        calls.push("mac-live");
+        calls.push("owner-record");
     }
     let app_reads: &[&str] = match (kind, attests) {
         (AppleTerminal, true) => &["birth", "instances"],
@@ -1315,7 +1288,7 @@ fn iterm_recorded_close_intent_does_not_resume() {
     row.present = true;
     row.check(
         Err(DEAD_PRESENT),
-        &with(&OWNED, &["resumable", "owner", "mac-live", "presence"]),
+        &with(&OWNED, &["close-intent", "owner-record", "presence"]),
     );
 }
 
@@ -1326,7 +1299,7 @@ fn live_terminal_owner_without_incarnation_proceeds_to_proof() {
     row.live = true;
     row.check(
         Ok(TerminalCloseAuthority::LiveOwner),
-        &with(&OWNED, &["resumable", "owner", "mac-live", "proof"]),
+        &with(&OWNED, &["close-intent", "owner-record", "proof"]),
     );
 }
 
@@ -1339,7 +1312,7 @@ fn live_terminal_owner_reused_or_ambiguous_incarnation_refuses_before_proof() {
             row.birth = Some((101, 42));
             row.check_error_chain(
                 &["Terminal.app PID was reused; no close or absence authority was granted"],
-                &with(&OWNED, &["resumable", "owner", "mac-live", "birth"]),
+                &with(&OWNED, &["close-intent", "owner-record", "birth"]),
             );
         } else {
             row.instances
@@ -1348,7 +1321,7 @@ fn live_terminal_owner_reused_or_ambiguous_incarnation_refuses_before_proof() {
                 &["Terminal.app scripting target is ambiguous or changed; the recorded app must be the only running instance and the exact surface handle is retained"],
                 &with(
                     &OWNED,
-                    &["resumable", "owner", "mac-live", "birth", "instances"],
+                    &["close-intent", "owner-record", "birth", "instances"],
                 ),
             );
         }
@@ -1370,9 +1343,8 @@ fn dead_terminal_owner_without_incarnation_requires_stable_absence() {
             &with(
                 &OWNED,
                 &[
-                    "resumable",
-                    "owner",
-                    "mac-live",
+                    "close-intent",
+                    "owner-record",
                     "instances",
                     "presence",
                     "instances",
@@ -1401,7 +1373,7 @@ fn foreign_or_missing_surface_binding_refuses_before_surface_observation() {
                 }
                 _ => {
                     row.intent = path == "intent";
-                    with(&OWNED, &["resumable", "owner", "mac-live"])
+                    with(&OWNED, &["close-intent", "owner-record"])
                 }
             };
             row.check_error_chain(
@@ -1461,7 +1433,7 @@ fn production_reader_decision_changes_no_record() {
         row.backed = true;
         // A Record-backed row compares its directory byte for byte after the decision.
         let trace = row.check_with_error_chain(expected, None, None);
-        assert!(trace.iter().any(|call| call.name == "owner-present"));
+        assert!(trace.iter().any(|call| call.name == "read-owner"));
     }
 }
 
@@ -1472,11 +1444,11 @@ fn status_of(state: SessionState) -> String {
 }
 
 fn owner_of(session: &str) -> String {
-    format!("Ok(owner(pid 123, session Some({session:?})))")
+    format!("owner(pid 123, session Some({session:?}))")
 }
 
 #[test]
-fn failed_start_reads_launch_then_status_then_owner_and_reports_each_answer() {
+fn failed_start_reads_launch_then_status_and_reports_each_answer() {
     let mut row = Row::new(Ghostty);
     row.state = SessionState::Failed;
     row.phase = Some(launch::Phase::Spawning);
@@ -1485,10 +1457,9 @@ fn failed_start_reads_launch_then_status_then_owner_and_reports_each_answer() {
         trace,
         vec![
             Call::new("teardown-intent", "Ok(None)"),
-            Call::new("owner-present", "Ok(true)"),
+            Call::new("read-owner", &owner_of(ID)),
             Call::new("launch", "Ok(Some(launch(Spawning)))"),
             Call::new("status", &status_of(SessionState::Failed)),
-            Call::new("owner", &owner_of(ID)),
             Call::new("owner-record", "observed(alive Some(false), matches None)"),
         ]
     );
@@ -1507,84 +1478,19 @@ fn no_owner_reads_status_once_in_the_ownerless_branch() {
         trace,
         vec![
             Call::new("teardown-intent", "Ok(None)"),
-            Call::new("owner-present", "Ok(false)"),
+            Call::new(
+                "read-owner",
+                "absent(the in-memory observation has no owner record)"
+            ),
             Call::new("status", &status_of(SessionState::Launching)),
             Call::new("presence", "Ok(false)"),
         ]
     );
 }
 
-// The owner is read again before attestation. The decision uses that read: a changed
-// binding or a failed read permits only independent proof of absence.
-#[test]
-fn second_owner_read_is_fresh_and_its_answer_decides() {
-    for later in ["changed", "failed"] {
-        let row = Row::new(Ghostty);
-        let owner = row.owner.clone().unwrap();
-        let handle = handle(Ghostty, row.surface_binding.clone());
-        let reads = std::cell::Cell::new(0);
-        let deadline = crate::native::session::close::budget::close_deadline();
-        let observation = TestObservation::from_values(RecordValues {
-            owner: row.owner.clone(),
-            state: SessionState::Failed,
-            launch: Some(launch::Record {
-                schema: 1,
-                claim_token: "claim-table".into(),
-                deadline_unix_ms: 1,
-                phase: launch::Phase::Pending,
-            }),
-        })
-        .with_owner(|| {
-            reads.set(reads.get() + 1);
-            if reads.get() == 1 {
-                return Ok(owner.clone());
-            }
-            if later == "failed" {
-                bail!("injected owner read failure")
-            }
-            Ok(NativeSessionOwner {
-                managed_session_id: Some("foreign".into()),
-                ..owner.clone()
-            })
-        })
-        .with_owner_record(|_| OwnerAttestation {
-            process: ProcessObservation::Live(Attested::Incarnation),
-            control: ControlAttestation::Verified,
-            pid_alive: Some(true),
-        })
-        .with_presence(|| Ok(false))
-        .with_evidence(terminal::close_evidence(Ghostty))
-        .with_pid_alive(|_| false)
-        .with_posix_owner_live(|_| test_owner_attestation(false))
-        .with_attest(|| panic!("dead owner"))
-        .with_group_gone(|_| panic!("no teardown intent"))
-        .with_proof(|| panic!("dead owner"));
-        let result = observation.decide(ID, &handle, deadline);
-        assert_eq!(result.unwrap(), TerminalCloseAuthority::Absent);
-        let mut expected = vec![
-            Call::new("teardown-intent", "Ok(None)"),
-            Call::new("owner-present", "Ok(true)"),
-            Call::new("launch", "Ok(Some(launch(Pending)))"),
-            Call::new("status", &status_of(SessionState::Failed)),
-            Call::new("owner", &owner_of(ID)),
-            Call::new(
-                "owner-record",
-                "observed(alive Some(true), matches Some(true))",
-            ),
-            Call::new("resumable", "Ok(false)"),
-        ];
-        if later == "failed" {
-            expected.push(Call::new("owner", "Err(injected owner read failure)"));
-        } else {
-            expected.extend([Call::new("owner", &owner_of("foreign"))]);
-        }
-        expected.push(Call::new("presence", "Ok(false)"));
-        assert_eq!(observation.trace(), expected, "{later}");
-    }
-}
-
-// The teardown intent is the first read. One that does not validate ends the decision
-// before any other Record is read; one that does is honoured without a resumable check.
+// The teardown intent is the first read, and it consults the Owner record the close transaction
+// read. One that does not validate ends the decision before any other Record is read; one that
+// does is honoured without a close-intent check.
 #[test]
 fn teardown_intent_is_read_first_and_decides_the_dead_owner_route() {
     for intent in ["damaged", "valid"] {
@@ -1614,8 +1520,8 @@ fn teardown_intent_is_read_first_and_decides_the_dead_owner_route() {
         let observation = TestObservation::on_records(directory.path(), ID, &handle, deadline)
             .with_presence(|| panic!("a teardown intent needs no surface observation"))
             .with_pid_alive(|_| false)
-            .with_posix_owner_live(|_| test_owner_attestation(false))
-            .with_resumable(|| panic!("a teardown intent is never resumable"))
+            .with_owner_record(|_| test_owner_attestation(false))
+            .with_close_intent(|| panic!("a teardown intent is never resumable"))
             .with_attest(|| panic!("dead owner"))
             .with_group_gone(|group| {
                 assert_eq!(group, 123);
@@ -1641,10 +1547,9 @@ fn teardown_intent_is_read_first_and_decides_the_dead_owner_route() {
                         "teardown-intent",
                         "Ok(Some(teardown(group 123, \"the owner was ended\")))"
                     ),
-                    Call::new("owner-present", "Ok(true)"),
+                    Call::new("read-owner", &owner_of(ID)),
                     Call::new("launch", "Ok(None)"),
-                    Call::new("owner", &owner_of(ID)),
-                    Call::new("mac-live", "Gone(Exited)"),
+                    Call::new("owner-record", "observed(alive Some(false), matches None)"),
                     Call::new("pid-alive", "false"),
                     Call::new("group-gone", "Ok(true)"),
                 ]

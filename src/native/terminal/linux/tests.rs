@@ -140,7 +140,7 @@ fn creation_proven_host_close_is_independent_of_owner_and_intents() {
                     launch: None,
                 })
                 .with_teardown_intent(|| panic!("{intent}: independent host must not read intent"))
-                .with_owner_present(|| panic!("independent host must not read owner"))
+                .with_read_owner(|| panic!("independent host must not read owner"))
                 .with_created_host(|| {
                     Ok(Some(match outcome {
                         "live" => ProcessObservation::Live(Attested::Incarnation),
@@ -425,7 +425,10 @@ fn linux_owner_stop_publishes_intent_rechecks_and_resumes_without_resignalling()
                     record_incarnation: |_: &mut NativeSessionOwner| Ok(()),
                     stop: |groups: OwnerGroups<()>| {
                         assert_eq!(groups.owner, 42);
-                        assert!(close::terminal_teardown_intent(&store, &surface)?.is_some());
+                        assert!(
+                            close::terminal_teardown_intent(&store, &surface, &|| store.owner())?
+                                .is_some()
+                        );
                         signals.set(signals.get() + 1);
                         Ok(())
                     },
@@ -438,7 +441,7 @@ fn linux_owner_stop_publishes_intent_rechecks_and_resumes_without_resignalling()
             assert_eq!((proofs.get(), signals.get()), (1, 0));
             // Resume performs no stop. Both the exact intent and gone group are needed.
             let observation = TestObservation::on_records(&dir, "session-stop", &surface, deadline)
-                .with_posix_owner_live(|_| OwnerAttestation {
+                .with_owner_record(|_| OwnerAttestation {
                     process: ProcessObservation::Gone(Gone::Exited),
                     control: ControlAttestation::NotRecorded,
                     pid_alive: Some(false),
@@ -460,7 +463,7 @@ fn linux_owner_stop_publishes_intent_rechecks_and_resumes_without_resignalling()
             assert_eq!((proofs.get(), signals.get()), (2, 1));
         }
         assert!(
-            close::terminal_teardown_intent(&store, &surface)
+            close::terminal_teardown_intent(&store, &surface, &|| store.owner())
                 .unwrap()
                 .is_some()
         );
@@ -605,4 +608,78 @@ fn shell_and_host_birth_wires_round_trip_without_reinterpreting_legacy_birth() {
         a.process,
         ProcessObservation::Gone(Gone::Reused(_))
     ));
+}
+
+// A tmux close decides from the server it created, and consults no Owner. A writer that ignores
+// the lifecycle lock records an owner after the close transaction read none: the close decides
+// again, from the same server, and closes the live server's session or settles a gone one.
+#[test]
+fn a_tmux_close_decides_from_its_server_whatever_the_owner_record_becomes() {
+    use super::super::CloseOutcome;
+    use super::super::close_authority::{CloseCause, test_support::TestObservation};
+    use std::cell::RefCell;
+    const ID: &str = "session-test";
+    for (server, expected) in [
+        (
+            ProcessObservation::Live(Attested::Incarnation),
+            CloseOutcome::Closed,
+        ),
+        (
+            ProcessObservation::Gone(Gone::Exited),
+            CloseOutcome::Missing,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(ID);
+        std::fs::create_dir(&directory).unwrap();
+        let store = Store::open_unchecked(&directory);
+        update_status(&directory, SessionState::Ready, None, None).unwrap();
+        let surface = TerminalSession::new(super::super::TerminalKind::Tmux, "pane".into())
+            .with_binding(Some(ID.into()));
+        store
+            .record(CoreRecord::Terminal)
+            .write_json(&surface)
+            .unwrap();
+        let closes = RefCell::new(Vec::new());
+        let deadline = close::budget::close_deadline();
+        let outcome = close::close_for_cause(
+            &store,
+            None,
+            CloseCause::Explicit,
+            deadline,
+            |_| panic!("no owner is recorded for Repair"),
+            |surface, reading| {
+                store
+                    .write_owner(&NativeSessionOwner {
+                        managed_session_id: Some(ID.into()),
+                        ..owner()
+                    })
+                    .unwrap();
+                TestObservation::on_close(
+                    &directory,
+                    ID,
+                    surface,
+                    CloseCause::Explicit,
+                    deadline,
+                    reading,
+                )
+                .with_created_host(|| Ok(Some(server.clone())))
+                .close_posix(
+                    || panic!("a tmux close stops no owner"),
+                    |_| panic!("a tmux close stops no owner"),
+                    |close| {
+                        closes.borrow_mut().push(format!("{close:?}"));
+                        Ok(CloseOutcome::Closed)
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            closes.borrow().len(),
+            usize::from(expected == CloseOutcome::Closed)
+        );
+        assert_eq!(store.status().unwrap().state, SessionState::Closed);
+    }
 }

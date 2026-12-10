@@ -1,7 +1,10 @@
 //! Close authority: one decision over one observation seam, dispatched to the actions.
 //!
-//! The decision consults nothing but `CloseObservation`: the session's Records (read
-//! when the decision asks, in the order it asks) and the OS and surface observations.
+//! The decision consults nothing but `CloseObservation`: the Owner record as the close
+//! transaction read it after claiming the handle, the session's other Records (read when the
+//! decision asks, in the order it asks), and the OS and surface observations. It judges the
+//! Owner record once (`close_owner`) and keeps a decided attestation of its process for the
+//! rest of the decision; an undecided one is asked again.
 //! `Production` is the adapter that reads the session directory and observes the system;
 //! tests use the in-memory adapter in `test_support`. The actions stay in `ownership`
 //! (Terminal.app owner teardown) and the platform adapters (surface close).
@@ -9,9 +12,9 @@ use super as terminal;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::CloseOutcome;
 use super::TerminalSession;
-use super::ownership::verify_terminal_surface_ownership_with_timeout;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use super::ownership::{NativeSessionOwner, OwnerBinding};
+use super::ownership::NativeSessionOwner;
+use super::ownership::verify_terminal_surface_ownership_with_timeout;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::ownership::{
     owner_group_gone, teardown_absent_owner_with, terminate_owned_foreground_group_until,
@@ -26,7 +29,7 @@ use crate::native::process_identity::ProcessObservation;
 use crate::native::session::SessionStatus;
 use crate::native::session::close::budget::close_remaining;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use crate::native::session::owner::{OwnerAttestation, OwnerRecord, attest_owner};
+use crate::native::session::owner::{OwnerAttestation, attest_owner};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::native::session::{self, Store};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -38,6 +41,8 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 use std::{path::Path, time::Instant};
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod close_owner;
 pub(in crate::native) mod owner_exit;
 #[cfg(test)]
 pub(in crate::native) mod test_support;
@@ -72,29 +77,61 @@ pub(in crate::native) enum TerminalCloseAuthority {
 )]
 pub(in crate::native) use owner_exit::CreationEvidence;
 
-/// What `CloseObservation::read_owner` found at the Owner record: one typed read, under the
-/// record's read policy. A record that cannot be read is the read's error.
+/// The Owner record as `CloseObservation::read_owner` hands it over: one read under the
+/// record's read policy, with the error that reports each way of finding no recorded owner.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[derive(Debug)]
-pub(in crate::native) enum OwnerRead {
-    Absent,
-    /// The bytes are not an Owner record.
-    Malformed,
+pub(in crate::native) enum OwnerReading {
+    /// No record: `failed to read {path}`, with the platform's report of the absence.
+    Absent(anyhow::Error),
+    /// The bytes are not an Owner record: `invalid JSON in {path}`, with the decoder's report.
+    Malformed(anyhow::Error),
+    /// The read policy refused the record, or its I/O failed.
+    Unreadable(anyhow::Error),
     Recorded(Box<NativeSessionOwner>),
 }
 
+/// What the close transaction's read of the Owner record found, to tell whether the record has
+/// changed since. Under the lifecycle lock only a writer that ignores the lock can change it.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(in crate::native) struct AcquiredOwner(crate::native::session::owner::Found);
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl AcquiredOwner {
+    /// The record at `directory` is still the one the transaction read.
+    fn unchanged(&self, directory: &Path) -> bool {
+        *crate::native::session::owner::reading(&Reader::open_unchecked(directory)).found()
+            == self.0
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl From<crate::native::session::owner::Reading> for OwnerReading {
+    fn from(reading: crate::native::session::owner::Reading) -> Self {
+        use crate::native::session::owner::Unrecorded;
+        match reading.recorded() {
+            Ok(recorded) => Self::Recorded(Box::new(recorded.owner)),
+            Err((Unrecorded::Absent, error)) => Self::Absent(error),
+            Err((Unrecorded::Malformed, error)) => Self::Malformed(error),
+            Err((Unrecorded::Unreadable, error)) => Self::Unreadable(error),
+        }
+    }
+}
+
 /// Why a close runs. Only `close-session --explicit` (and the sessions it lists with
-/// `--with-started-from`) may act on a gone owner's terminal by its creation record; a close
-/// that cleans up after another command keeps the earlier authorities only.
+/// `--with-started-from`) may act on a gone owner's terminal by its creation record or end a live
+/// attested owner whose surface is proven absent; a close that cleans up after another command
+/// keeps the earlier authorities only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::native) enum CloseCause {
     Explicit,
     Cleanup,
 }
 
-// Everything the decision consults. The Record accessors read when they are called, so
-// the decision's call order is the Record-read order; the observations are the distinct
-// OS and surface proofs that the production adapter keeps apart.
+// Everything the decision consults. `read_owner` hands over the Owner record the close
+// transaction read; the other Record accessors read when they are called, so the decision's
+// call order is their read order. The observations are the distinct OS and surface proofs that
+// the production adapter keeps apart.
 pub(in crate::native) trait CloseObservation {
     /// Why the close runs, as its caller states it.
     #[cfg_attr(
@@ -116,22 +153,24 @@ pub(in crate::native) trait CloseObservation {
     ) -> Result<Option<crate::native::process_identity::ProcessObservation>> {
         Ok(None)
     }
+    /// The saved teardown intent, validated against `current`, the recorded owner, which it
+    /// asks only for a kind whose core does not keep its terminals.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn teardown_intent(&self) -> Result<Option<session::close::TerminalTeardownIntent>>;
+    fn teardown_intent(
+        &self,
+        current: &dyn Fn() -> Result<NativeSessionOwner>,
+    ) -> Result<Option<session::close::TerminalTeardownIntent>>;
+    /// The Owner record as the close transaction read it after claiming the handle.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn owner_present(&self) -> Result<bool>;
-    /// The Owner record in one typed read: absent, malformed or recorded; unreadable is the
-    /// error.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn read_owner(&self) -> Result<OwnerRead>;
+    fn read_owner(&self) -> OwnerReading;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn launch(&self) -> Result<Option<launch::Record>>;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn status(&self) -> Result<SessionStatus>;
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn owner(&self) -> Result<NativeSessionOwner>;
+    /// Whether the close intent of a close that ended its owner names `current`, the recorded
+    /// owner (an unreadable record is its read's error), with this exact handle.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn resumable(&self) -> Result<bool>;
+    fn close_intent_names(&self, current: Result<Option<&NativeSessionOwner>>) -> Result<bool>;
     fn surface_present(&self) -> Result<bool>;
     fn ownership_proof(&self) -> Result<()>;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -141,8 +180,6 @@ pub(in crate::native) trait CloseObservation {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn pid_alive(&self, pid: u32) -> bool;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn posix_owner_live(&self, owner: &NativeSessionOwner) -> OwnerAttestation;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn attest_owner(&self) -> Result<()>;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn group_gone(&self, group: u32) -> Result<bool>;
@@ -150,14 +187,19 @@ pub(in crate::native) trait CloseObservation {
     fn evidence(&self) -> &dyn terminal::close_evidence::CloseEvidence;
 }
 
-// The production adapter: the session directory, read at each call, and the system.
-// It holds no Record and takes no lock; the closer constructs it after the handle claim.
+// The production adapter: the session directory, read at each call, and the system. It holds
+// only the Owner record the close transaction read after claiming the handle, and takes no
+// lock; the closer constructs it after the handle claim.
 pub(in crate::native) struct Production<'a> {
     directory: &'a Path,
     expected_session_id: &'a str,
     session: &'a TerminalSession,
     deadline: Instant,
     cause: CloseCause,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    owner: std::cell::RefCell<Option<OwnerReading>>,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    acquired: Option<AcquiredOwner>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     posix_adapters: &'a dyn terminal::posix::Adapters,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -181,6 +223,10 @@ impl<'a> Production<'a> {
             session,
             deadline,
             cause: CloseCause::Explicit,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            owner: std::cell::RefCell::new(None),
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            acquired: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             posix_adapters: terminal::posix_installed(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -195,6 +241,50 @@ impl<'a> Production<'a> {
     pub(in crate::native) fn for_cause(mut self, cause: CloseCause) -> Self {
         self.cause = cause;
         self
+    }
+
+    /// The adapter of a close: its cause, and the Owner record as the close transaction read it
+    /// after claiming the handle, which the decision consults. An adapter built with `new` has
+    /// none, and reads the session directory when the decision first consults the Owner.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(in crate::native) fn closing(
+        directory: &'a Path,
+        expected_session_id: &'a str,
+        session: &'a TerminalSession,
+        cause: CloseCause,
+        deadline: Instant,
+        reading: crate::native::session::owner::Reading,
+    ) -> Self {
+        let mut production =
+            Self::new(directory, expected_session_id, session, deadline).for_cause(cause);
+        production.acquired = Some(AcquiredOwner(reading.found().clone()));
+        *production.owner.borrow_mut() = Some(reading.into());
+        production
+    }
+
+    /// What the close acts on: the decision over `observation` (this adapter, or a test's
+    /// observation over it). If the Owner record is no longer the one the close transaction
+    /// read, the close decides again over the current record, as a decision that reads the
+    /// record where it consults it would.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(in crate::native) fn authority(
+        &self,
+        observation: &dyn CloseObservation,
+    ) -> Result<TerminalCloseAuthority> {
+        let decide = || {
+            decide(
+                observation,
+                self.expected_session_id,
+                self.session,
+                self.deadline,
+            )
+        };
+        let authority = decide()?;
+        match &self.acquired {
+            // The reading was taken; the second decision reads the directory.
+            Some(acquired) if !acquired.unchanged(self.directory) => decide(),
+            _ => Ok(authority),
+        }
     }
 
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -238,26 +328,17 @@ impl CloseObservation for Production<'_> {
         terminal::close_evidence::created_host_incarnation(self.expected_session_id, self.session)
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn teardown_intent(&self) -> Result<Option<session::close::TerminalTeardownIntent>> {
-        session::close::terminal_teardown_intent(&self.reader(), self.session)
+    fn teardown_intent(
+        &self,
+        current: &dyn Fn() -> Result<NativeSessionOwner>,
+    ) -> Result<Option<session::close::TerminalTeardownIntent>> {
+        session::close::terminal_teardown_intent(&self.reader(), self.session, current)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn owner_present(&self) -> Result<bool> {
-        // Only actual absence can qualify a startup for ownerless surface close.
-        Ok(!matches!(self.read_owner()?, OwnerRead::Absent))
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn read_owner(&self) -> Result<OwnerRead> {
-        Ok(
-            match crate::native::session::owner::observe(&self.reader()) {
-                OwnerRecord::Absent => OwnerRead::Absent,
-                OwnerRecord::Unreadable(error) => return Err(error),
-                OwnerRecord::Malformed { .. } => OwnerRead::Malformed,
-                OwnerRecord::Recorded(recorded) => OwnerRead::Recorded(Box::new(recorded.owner)),
-            },
-        )
+    fn read_owner(&self) -> OwnerReading {
+        let handed_over = self.owner.borrow_mut().take();
+        handed_over.unwrap_or_else(|| crate::native::session::owner::reading(&self.reader()).into())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -270,27 +351,13 @@ impl CloseObservation for Production<'_> {
         self.reader().status()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    fn owner(&self) -> Result<NativeSessionOwner> {
-        self.reader().owner()
-    }
-
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn resumable(&self) -> Result<bool> {
-        #[cfg(test)]
-        if self.scripted_dead_owner {
-            // Keep the Record reads. Refuse before an exact intent can inspect a real owner.
-            return session::close::terminal_close_resumable_with(
-                &self.reader(),
-                self.session,
-                terminal::surface_outlives_owner(self.session),
-                |_| panic!("scripted Herdr dead-owner Close cannot attest a resumable Close"),
-            );
-        }
-        session::close::terminal_close_resumable(
+    fn close_intent_names(&self, current: Result<Option<&NativeSessionOwner>>) -> Result<bool> {
+        session::close::terminal_close_intent_names(
             &self.reader(),
             self.session,
             terminal::surface_outlives_owner(self.session),
+            current,
         )
     }
 
@@ -366,11 +433,6 @@ impl CloseObservation for Production<'_> {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn posix_owner_live(&self, owner: &NativeSessionOwner) -> OwnerAttestation {
-        (self.observe_owner)(owner)
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn attest_owner(&self) -> Result<()> {
         #[cfg(test)]
         self.require_installed_observation("verify the live owner");
@@ -431,25 +493,30 @@ fn unowned_close(
     )
 }
 
-#[cfg(any(windows, all(test, any(target_os = "macos", target_os = "linux"))))]
-pub(in crate::native::terminal) fn windows_live_herdr_teardown(
+/// A live attested owner whose ownership proof failed: whether the close may end it because its
+/// surface is proven absent. Only an explicit close may, on every OS; any other close keeps the
+/// proof's error, and `absent` is not asked.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(in crate::native::terminal) fn live_owner_teardown(
     proof: Result<()>,
     cause: CloseCause,
-    present: impl FnOnce() -> Result<bool>,
+    absent: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
     match proof {
         Ok(()) => Ok(false),
-        Err(_) if cause == CloseCause::Explicit && matches!(present(), Ok(false)) => Ok(true),
+        Err(_) if cause == CloseCause::Explicit && matches!(absent(), Ok(true)) => Ok(true),
         Err(error) => Err(error),
     }
 }
 
-// The decision. Its Record reads and their order are part of its contract: teardown
-// intent first, owner presence by text, the launch record before the failed-start tests,
-// then status and owner in that branch, resumability as a fresh call, the owner again
-// before attestation, and status only in the no-owner branch. A kind whose core keeps its
-// terminals reads the owner record once and, for a record bound to this session, its
-// attestation, in `owner_exit::core_kept`.
+// The decision. It consults the Owner record the close transaction read only where it needs
+// the Owner, and judges it once: none on the created-host route, and for a kind whose core
+// keeps its terminals none before the handle's binding is verified (`owner_exit::core_kept`).
+// A decided attestation of the recorded process is kept for the rest of the decision; an
+// undecided one is asked again (`close_owner`). The other Records are read in the order the
+// decision asks: teardown intent first, the launch record before the failed-start tests, then
+// status in that branch, the close intent before the dead-owner rules, and status only in the
+// no-owner branch.
 pub(in crate::native) fn decide(
     observation: &dyn CloseObservation,
     expected_session_id: &str,
@@ -493,14 +560,15 @@ pub(in crate::native) fn decide(
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
+        let close_owner = close_owner::CloseOwner::new(observation, expected_session_id);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let teardown_intent = observation.teardown_intent()?;
+        let teardown_intent = observation.teardown_intent(&|| close_owner.required().cloned())?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let has_teardown_intent = teardown_intent.is_some();
         #[cfg(windows)]
         let has_teardown_intent = false;
         let core_kept_owner = if owner_exit::core_retains_finished(session.kind) {
-            match owner_exit::core_kept(observation, expected_session_id, session)? {
+            match owner_exit::core_kept(observation, &close_owner, expected_session_id, session)? {
                 owner_exit::CoreKept::Created(evidence) => {
                     return Ok(TerminalCloseAuthority::CreatedSurface(evidence));
                 }
@@ -528,7 +596,7 @@ pub(in crate::native) fn decide(
             )
         };
         if core_kept_owner.is_some()
-            || match observation.owner_present() {
+            || match close_owner.present() {
                 Err(_) if ordinary => return unowned(None),
                 present => present?,
             }
@@ -545,16 +613,15 @@ pub(in crate::native) fn decide(
                 && terminal::facts(session.kind).failed_start_identity
             {
                 let status: SessionStatus = observation.status()?;
-                let owner = match observation.owner() {
-                    Err(_) if ordinary => return unowned(None),
-                    owner => owner?,
-                };
-                if ordinary && owner.binding(expected_session_id) != OwnerBinding::Bound {
+                if let Err(error) = close_owner.required() {
+                    return if ordinary { unowned(None) } else { Err(error) };
+                }
+                if ordinary && !close_owner.bound() {
                     return unowned(None);
                 }
-                let observed = observation.observe_owner_record(&owner);
+                let observed = close_owner.attestation();
                 if status.state == SessionState::Failed
-                    && owner.binding(expected_session_id) == OwnerBinding::Bound
+                    && close_owner.bound()
                     && matches!(observed.process, ProcessObservation::Gone(_))
                 {
                     session.verify_managed_session(expected_session_id)?;
@@ -568,13 +635,20 @@ pub(in crate::native) fn decide(
             // terminals needs no intent: a gone owner's close proves the terminal by its
             // creation record on every OS (`owner_exit`).
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if core_kept_owner.is_none() && !has_teardown_intent && observation.resumable()? {
+            if core_kept_owner.is_none()
+                && !has_teardown_intent
+                && observation.close_intent_names(close_owner.recorded())?
+                && matches!(
+                    close_owner.attestation().process,
+                    ProcessObservation::Gone(_)
+                )
+            {
                 session.verify_managed_session(expected_session_id)?;
                 return Ok(
-                    match observation
-                        .evidence()
-                        .resumable_authority(&|| observation.owner(), Box::new(surface_present))?
-                    {
+                    match observation.evidence().resumable_authority(
+                        &|| close_owner.required().cloned(),
+                        Box::new(surface_present),
+                    )? {
                         terminal::close_evidence::ResumableAuthority::Absent => {
                             TerminalCloseAuthority::Absent
                         }
@@ -589,20 +663,14 @@ pub(in crate::native) fn decide(
                 let (owner, attestation) = match core_kept_owner {
                     Some(observed) => observed,
                     None => {
-                        let owner = match observation.owner() {
+                        let owner = match close_owner.required() {
                             Err(_) if ordinary => return unowned(None),
-                            owner => owner?,
+                            owner => owner?.clone(),
                         };
-                        if ordinary
-                            && (owner.binding(expected_session_id) != OwnerBinding::Bound
-                                || crate::native::session::owner::record_conflicts(&owner)
-                                || !owner.control_record().is_complete()
-                                || owner.terminal_tty.as_deref().is_none_or(str::is_empty))
-                        {
+                        if ordinary && !close_owner.controls_terminal() {
                             return unowned(None);
                         }
-                        let attestation = observation.posix_owner_live(&owner);
-                        (owner, attestation)
+                        (owner, close_owner.attestation())
                     }
                 };
                 if ordinary {
@@ -644,14 +712,14 @@ pub(in crate::native) fn decide(
                 } else {
                     ownership_proof()
                 };
-                if let Err(error) = proof {
+                if proof.is_err() {
                     close_remaining(deadline)?;
-                    let absent = observation
+                }
+                if live_owner_teardown(proof, observation.cause(), || {
+                    observation
                         .evidence()
-                        .surface_absent(Some(&owner), Box::new(surface_present));
-                    if !matches!(absent, Ok(true)) {
-                        return Err(error);
-                    }
+                        .surface_absent(Some(&owner), Box::new(surface_present))
+                })? {
                     observation.attest_owner()?;
                     return Ok(TerminalCloseAuthority::OwnerTeardown);
                 }
@@ -660,14 +728,12 @@ pub(in crate::native) fn decide(
             #[cfg(windows)]
             {
                 if ordinary && session.kind == terminal::TerminalKind::WindowsConsole {
-                    let owner = match observation.owner() {
-                        Ok(owner) if owner.binding(expected_session_id) == OwnerBinding::Bound => {
-                            owner
-                        }
+                    let owner = match close_owner.required() {
+                        Ok(owner) if close_owner.bound() => owner,
                         _ => return unowned(None),
                     };
-                    let reason = match observation.console_owner(&owner) {
-                        ProcessObservation::Gone(_) => return unowned(Some(&owner)),
+                    let reason = match observation.console_owner(owner) {
+                        ProcessObservation::Gone(_) => return unowned(Some(owner)),
                         ProcessObservation::Unknown(reason) => reason,
                         ProcessObservation::Live(
                             crate::native::process_identity::Attested::PidOnly,
@@ -675,9 +741,7 @@ pub(in crate::native) fn decide(
                             "The recorded owner PID {} is live, but its process identity was not recorded",
                             owner.pid
                         ),
-                        ProcessObservation::Live(_)
-                            if crate::native::session::owner::record_conflicts(&owner) =>
-                        {
+                        ProcessObservation::Live(_) if !close_owner.trusted() => {
                             "The recorded owner has conflicting platform identities".to_owned()
                         }
                         ProcessObservation::Live(_) => {
@@ -698,11 +762,9 @@ pub(in crate::native) fn decide(
                     && session.kind == terminal::TerminalKind::Herdr
                 {
                     return Ok(
-                        if windows_live_herdr_teardown(
-                            ownership_proof(),
-                            observation.cause(),
-                            surface_present,
-                        )? {
+                        if live_owner_teardown(ownership_proof(), observation.cause(), || {
+                            surface_present().map(|present| !present)
+                        })? {
                             TerminalCloseAuthority::WindowsHerdrTeardown(Box::new(owner))
                         } else {
                             TerminalCloseAuthority::LiveOwner
@@ -761,12 +823,14 @@ fn refuse_without_transport<T>(
     )
 }
 
+/// `owner` is the Owner record as the close transaction read it after claiming the handle.
 pub(in crate::native) fn close_owned_surface(
     directory: &Path,
     id: &str,
     session: &TerminalSession,
     cause: CloseCause,
     deadline: std::time::Instant,
+    owner: crate::native::session::owner::Reading,
 ) -> Result<terminal::CloseResult> {
     // Check the binding before refusing an unavailable surface.
     if let Some(os) = terminal::OsTerminals::CURRENT
@@ -776,19 +840,16 @@ pub(in crate::native) fn close_owned_surface(
         session.verify_managed_session(id)?;
         return Err(os.unavailable(session.kind));
     }
-    let observation = Production::new(directory, id, session, deadline).for_cause(cause);
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let observation = Production::closing(directory, id, session, cause, deadline, owner);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return observation.close_posix_surface();
     #[cfg(windows)]
-    return close_windows_owned_surface_with(
-        || decide(&observation, id, session, deadline),
-        terminal::windows_installed(),
-        directory,
-        session,
-        deadline,
-    );
+    return observation.close_windows_surface(&observation, terminal::windows_installed());
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
+        let _ = owner;
+        let observation = Production::new(directory, id, session, deadline).for_cause(cause);
         let authority = decide(&observation, id, session, deadline)?;
         if authority == TerminalCloseAuthority::Absent {
             return Ok(terminal::CloseOutcome::Missing.into());
@@ -863,6 +924,25 @@ pub(in crate::native) fn close_windows_owned_surface_with(
     Ok(terminal::CloseOutcome::Missing.into())
 }
 
+#[cfg(windows)]
+impl Production<'_> {
+    /// The Windows close: the authority over `observation` (this adapter, or a test's
+    /// observation over it), dispatched through `adapters`.
+    pub(in crate::native) fn close_windows_surface(
+        &self,
+        observation: &dyn CloseObservation,
+        adapters: &dyn terminal::windows_dispatch::Adapters,
+    ) -> Result<terminal::CloseResult> {
+        close_windows_owned_surface_with(
+            || self.authority(observation),
+            adapters,
+            self.directory,
+            self.session,
+            self.deadline,
+        )
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Production<'_> {
     pub(in crate::native::terminal) fn close_posix_surface(&self) -> Result<terminal::CloseResult> {
@@ -873,23 +953,16 @@ impl Production<'_> {
             deadline,
             ..
         } = *self;
-        close_owned_surface_with(
-            || decide(self, id, session, deadline),
+        self.close_posix_surface_over(
+            self,
             || {
                 #[cfg(test)]
                 self.require_installed_observation("tear down the owner");
-                teardown_absent_owner_with(
-                    &Store::open_unchecked(directory),
-                    id,
-                    session,
-                    || verified_posix_terminal_owner(directory, id, session, None),
-                    |group| {
-                        terminate_owned_foreground_group_until(group, deadline).context(
-                            "could not confirm disappearance of the absent surface owner's group",
-                        )
-                    },
-                    deadline,
-                )
+                verified_posix_terminal_owner(directory, id, session, None)
+            },
+            |group| {
+                terminate_owned_foreground_group_until(group, deadline)
+                    .context("could not confirm disappearance of the absent surface owner's group")
             },
             |close| {
                 terminal::posix::close_owned_session(
@@ -901,7 +974,36 @@ impl Production<'_> {
                     deadline,
                 )
             },
-            deadline,
+        )
+    }
+
+    /// The macOS and Linux close: the authority over `observation` (this adapter, or a test's
+    /// observation over it), dispatched to the owner teardown, with the owner's attestation and
+    /// its group stop given, or to `close_surface`.
+    pub(in crate::native::terminal) fn close_posix_surface_over(
+        &self,
+        observation: &dyn CloseObservation,
+        attest: impl FnMut() -> Result<(
+            NativeSessionOwner,
+            terminal::ownership::NativeProcessIdentity,
+        )>,
+        stop: impl FnOnce(u32) -> Result<()>,
+        close_surface: impl FnOnce(OwnedSurfaceClose) -> Result<CloseOutcome>,
+    ) -> Result<terminal::CloseResult> {
+        close_owned_surface_with(
+            || self.authority(observation),
+            || {
+                teardown_absent_owner_with(
+                    &Store::open_unchecked(self.directory),
+                    self.expected_session_id,
+                    self.session,
+                    attest,
+                    stop,
+                    self.deadline,
+                )
+            },
+            close_surface,
+            self.deadline,
         )
     }
 }
@@ -944,6 +1046,14 @@ pub(in crate::native::terminal) fn close_owned_surface_with(
 mod tests;
 
 #[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+mod close_owner_tests;
+
+// Its rows need a kind outside a core that keeps its terminals: on Linux, tmux decides from its
+// created server before consulting the Owner, and Herdr is core-kept.
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod acquired_owner_tests;
+
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 mod projected_authority_tests {
     use super::test_support::{RecordValues, TestObservation};
     use super::*;
@@ -966,7 +1076,21 @@ mod projected_authority_tests {
         );
     }
 
-    fn assert_failed_start_route(attestation: impl Fn() -> OwnerAttestation, surface_only: bool) {
+    /// Where a failed start goes after the first attestation of its live owner.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FailedStart {
+        /// The owner is gone: the startup surface alone.
+        Shortcut,
+        /// The fresh ownership proof decides; `kept` when the first answer is decided and is
+        /// not asked again.
+        Proof { kept: bool },
+        /// A live owner with only its PID recorded: on macOS and Linux the ordinary close
+        /// without a verified owner, which needs the surface proven absent.
+        PidOnly,
+    }
+
+    // The first attestation is the row's; an owner asked again answers live and verified.
+    fn assert_failed_start_route(attestation: impl Fn() -> OwnerAttestation, route: FailedStart) {
         for kind in [
             terminal::TerminalKind::Iterm2,
             terminal::TerminalKind::Ghostty,
@@ -984,6 +1108,7 @@ mod projected_authority_tests {
                     terminal_process_group: Some(4242),
                     ..owner
                 };
+                let asked = std::cell::Cell::new(0);
                 let observation = TestObservation::from_values(RecordValues {
                     owner: Some(owner),
                     state: SessionState::Failed,
@@ -994,7 +1119,18 @@ mod projected_authority_tests {
                         phase: launch::Phase::Spawning,
                     }),
                 })
-                .with_owner_record(|_| attestation())
+                .with_owner_record(|_| {
+                    asked.set(asked.get() + 1);
+                    if asked.get() == 1 {
+                        attestation()
+                    } else {
+                        OwnerAttestation {
+                            process: ProcessObservation::Live(Attested::Incarnation),
+                            control: ControlAttestation::Verified,
+                            pid_alive: Some(true),
+                        }
+                    }
+                })
                 .with_presence(|| Ok(true))
                 .with_proof(|| {
                     if proof_succeeds {
@@ -1007,13 +1143,7 @@ mod projected_authority_tests {
                 let observation = observation
                     .with_console_owner(|_| ProcessObservation::Live(Attested::Incarnation));
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
-                let observation = observation
-                    .with_evidence(terminal::close_evidence(kind))
-                    .with_posix_owner_live(|_| OwnerAttestation {
-                        process: ProcessObservation::Live(Attested::Incarnation),
-                        control: ControlAttestation::Verified,
-                        pid_alive: Some(true),
-                    });
+                let observation = observation.with_evidence(terminal::close_evidence(kind));
                 let result = observation.decide(
                     "session-test",
                     &surface,
@@ -1022,17 +1152,34 @@ mod projected_authority_tests {
                 let mut calls = vec![];
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 calls.push("teardown-intent");
-                calls.extend(["owner-present", "launch", "status", "owner", "owner-record"]);
-                if !surface_only {
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    calls.extend(["resumable", "owner", "mac-live"]);
-                    #[cfg(windows)]
-                    if kind == terminal::TerminalKind::WindowsConsole {
-                        calls.extend(["owner", "console-owner"]);
-                    }
-                    calls.push("proof");
-                    if !proof_succeeds && !cfg!(windows) {
-                        calls.push("presence");
+                calls.extend(["read-owner", "launch", "status", "owner-record"]);
+                #[cfg(windows)]
+                let route = match route {
+                    FailedStart::PidOnly => FailedStart::Proof { kept: true },
+                    route => route,
+                };
+                match route {
+                    FailedStart::Shortcut => {}
+                    FailedStart::PidOnly => calls.extend(["close-intent", "presence"]),
+                    FailedStart::Proof { kept } => {
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        {
+                            calls.push("close-intent");
+                            if !kept {
+                                calls.push("owner-record");
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = kept;
+                            if kind == terminal::TerminalKind::WindowsConsole {
+                                calls.push("console-owner");
+                            }
+                        }
+                        calls.push("proof");
+                        if !proof_succeeds && !cfg!(windows) {
+                            calls.push("presence");
+                        }
                     }
                 }
                 assert_eq!(
@@ -1041,15 +1188,24 @@ mod projected_authority_tests {
                     "{kind:?}, {:?}, proof succeeds {proof_succeeds}: {result:?}",
                     attestation()
                 );
-                if surface_only {
-                    assert_eq!(result.unwrap(), TerminalCloseAuthority::SurfaceOnly);
-                } else if proof_succeeds {
-                    assert_eq!(result.unwrap(), TerminalCloseAuthority::LiveOwner);
-                } else {
-                    assert_eq!(
+                match route {
+                    FailedStart::Shortcut => {
+                        assert_eq!(result.unwrap(), TerminalCloseAuthority::SurfaceOnly)
+                    }
+                    FailedStart::PidOnly => assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!(
+                            "The recorded {} surface is still present. End it, then run `tabcli close-session session-test --explicit` again.",
+                            kind.display_name()
+                        )
+                    ),
+                    FailedStart::Proof { .. } if proof_succeeds => {
+                        assert_eq!(result.unwrap(), TerminalCloseAuthority::LiveOwner)
+                    }
+                    FailedStart::Proof { .. } => assert_eq!(
                         result.unwrap_err().to_string(),
                         "injected full ownership proof failure"
-                    );
+                    ),
                 }
             }
         }
@@ -1057,11 +1213,20 @@ mod projected_authority_tests {
 
     #[test]
     fn failed_start_typed_evidence_selects_shortcut_or_fresh_proof() {
-        for control in [
-            (|| ControlAttestation::Verified) as fn() -> ControlAttestation,
-            || ControlAttestation::NotRecorded,
-            || ControlAttestation::Changed("owner TTY changed".into()),
-            || ControlAttestation::Unknown("control inspection failed".into()),
+        for (control, kept) in [
+            (
+                (|| ControlAttestation::Verified) as fn() -> ControlAttestation,
+                true,
+            ),
+            (|| ControlAttestation::NotRecorded, true),
+            (
+                || ControlAttestation::Changed("owner TTY changed".into()),
+                false,
+            ),
+            (
+                || ControlAttestation::Unknown("control inspection failed".into()),
+                false,
+            ),
         ] {
             assert_failed_start_route(
                 || OwnerAttestation {
@@ -1069,7 +1234,7 @@ mod projected_authority_tests {
                     control: control(),
                     pid_alive: Some(true),
                 },
-                false,
+                FailedStart::Proof { kept },
             );
         }
         assert_failed_start_route(
@@ -1078,7 +1243,7 @@ mod projected_authority_tests {
                 control: ControlAttestation::NotRecorded,
                 pid_alive: Some(true),
             },
-            false,
+            FailedStart::PidOnly,
         );
         for pid_alive in [Some(false), Some(true), None] {
             assert_failed_start_route(
@@ -1087,7 +1252,7 @@ mod projected_authority_tests {
                     control: ControlAttestation::NotRecorded,
                     pid_alive,
                 },
-                false,
+                FailedStart::Proof { kept: false },
             );
         }
         assert_failed_start_route(
@@ -1096,11 +1261,11 @@ mod projected_authority_tests {
                 control: ControlAttestation::NotRecorded,
                 pid_alive: Some(false),
             },
-            true,
+            FailedStart::Shortcut,
         );
         assert_failed_start_route(
             crate::native::session::owner::tests::reused_attestation,
-            true,
+            FailedStart::Shortcut,
         );
     }
 
@@ -1314,9 +1479,7 @@ mod projected_authority_tests {
                     let observation = observation
                         .with_owner_record(|_| attestation(process))
                         .with_evidence(terminal::close_evidence(kind))
-                        .with_resumable(|| Ok(false))
-                        .with_pid_alive(|_| true)
-                        .with_posix_owner_live(|_| attestation(process));
+                        .with_pid_alive(|_| true);
                     let result = observation.decide("session-test", &surface, deadline);
                     #[cfg(windows)]
                     let result = match result {
@@ -1444,7 +1607,7 @@ mod projected_authority_tests {
         );
         assert_eq!(
             observation.calls(),
-            ["owner-present", "launch", "owner", "console-owner", "proof"]
+            ["read-owner", "launch", "console-owner", "proof"]
         );
     }
 
@@ -1646,13 +1809,9 @@ mod projected_authority_tests {
         let mut calls = Vec::new();
         #[cfg(unix)]
         calls.push("teardown-intent");
-        calls.push("owner-present");
+        calls.push("read-owner");
         if malformed {
-            calls.extend([
-                "launch",
-                if stable_id { "status" } else { "resumable" },
-                "owner",
-            ]);
+            calls.extend(["launch", if stable_id { "status" } else { "close-intent" }]);
         } else {
             calls.push("status");
         }
@@ -1748,7 +1907,7 @@ mod projected_authority_tests {
             })
             .with_cause(cause)
             .with_pid_alive(|_| false)
-            .with_posix_owner_live(exited_between_reads)
+            .with_owner_record(exited_between_reads)
             .with_evidence(terminal::close_evidence(kind))
             .with_presence(|| Ok(false));
             assert_eq!(
@@ -1796,7 +1955,6 @@ mod projected_authority_tests {
                 }),
             })
             .with_owner_record(exited_between_reads)
-            .with_posix_owner_live(exited_between_reads)
             .with_evidence(terminal::close_evidence(kind))
             .with_presence(|| Ok(true))
             .with_proof(|| panic!("a gone owner gives no ownership proof"));
@@ -2140,10 +2298,19 @@ mod projected_authority_tests {
                 }),
             })
             .with_cause(cause)
-            .with_owner_record(move |_| attestation(process))
+            .with_owner_record(move |_| OwnerAttestation {
+                control: if matches!(process(), ProcessObservation::Live(Attested::Incarnation)) {
+                    ControlAttestation::Verified
+                } else {
+                    ControlAttestation::NotRecorded
+                },
+                ..attestation(process)
+            })
             .with_presence(|| panic!("no Herdr row asks presence"));
             let observation = if matches!(record, Record::Damaged) {
-                observation.with_read_owner(|| Ok(OwnerRead::Malformed))
+                observation.with_read_owner(|| {
+                    OwnerReading::Malformed(anyhow::anyhow!("invalid JSON in the owner record"))
+                })
             } else {
                 observation
             };
@@ -2158,15 +2325,6 @@ mod projected_authority_tests {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let observation = observation
                 .with_evidence(terminal::close_evidence(terminal::TerminalKind::Herdr))
-                .with_posix_owner_live(move |_| OwnerAttestation {
-                    control: if matches!(process(), ProcessObservation::Live(Attested::Incarnation))
-                    {
-                        ControlAttestation::Verified
-                    } else {
-                        ControlAttestation::NotRecorded
-                    },
-                    ..attestation(process)
-                })
                 .with_pid_alive(|_| panic!("the PID probe decides nothing for a Herdr terminal"));
             let answer = match observation.decide(
                 "session-test",
@@ -2194,9 +2352,6 @@ mod projected_authority_tests {
         .with_owner_record(|_| panic!("a foreign handle observes no owner"))
         .with_presence(|| panic!("a foreign handle asks no presence"))
         .with_proof(|| panic!("a foreign handle asks no proof"));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let observation =
-            observation.with_posix_owner_live(|_| panic!("a foreign handle observes no owner"));
         assert!(
             observation
                 .decide(
@@ -2205,6 +2360,11 @@ mod projected_authority_tests {
                     crate::native::session::close::budget::close_deadline(),
                 )
                 .is_err()
+        );
+        assert!(
+            !observation.calls().contains(&"read-owner"),
+            "{:?}",
+            observation.calls()
         );
     }
 
@@ -2243,31 +2403,27 @@ mod projected_authority_tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let observation = observation
             .with_pid_alive(|_| panic!("failed-start route"))
-            .with_posix_owner_live(|_| panic!("failed-start route"))
-            .with_resumable(|| panic!("failed-start route"))
+            .with_close_intent(|| panic!("failed-start route"))
             .with_attest(|| panic!("failed-start route"))
             .with_group_gone(|_| panic!("failed-start route"));
         let authority = observation
             .decide("session-test", &surface, deadline)
             .unwrap();
         assert_eq!(authority, TerminalCloseAuthority::SurfaceOnly);
-        // The failed-start projection reads the launch record, the status and the owner
-        // in that order, from the real Records, and observes the owner once.
+        // The failed-start projection consults the Owner record, then reads the launch record
+        // and the status in that order, from the real Records, and observes the owner once.
         let mut reads = vec![];
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         reads.push("teardown-intent");
-        reads.extend(["owner-present", "launch", "status", "owner", "owner-record"]);
+        reads.extend(["read-owner", "launch", "status", "owner-record"]);
         assert_eq!(observation.calls(), reads);
     }
 
-    // A kind whose core keeps its terminals reads the owner record
-    // once, as one typed result. The scripted presence stands for an earlier read that found the
-    // record, and the directory now in its place for the record replaced before a later read:
-    // with one read, that read meets the replacement. Its failure verifies no live owner, so the
-    // close takes the creation record, with the failure kept for the
-    // refusal of a running terminal.
+    // A kind whose core keeps its terminals consults the Owner record the close transaction read
+    // once. One that could not be read verifies no live owner, so the close takes the creation
+    // record, with the read's failure kept for the refusal of a running terminal.
     #[test]
-    fn a_core_kept_terminal_reads_its_owner_record_once() {
+    fn a_core_kept_terminal_consults_its_owner_record_once() {
         let root = tempfile::tempdir().unwrap();
         let store = crate::native::session::Store::open_unchecked(root.path());
         crate::native::session::update_status(root.path(), SessionState::Ready, None, None)
@@ -2278,7 +2434,6 @@ mod projected_authority_tests {
         let deadline = crate::native::session::close::budget::close_deadline();
         let observation =
             TestObservation::on_records(root.path(), "session-test", &surface, deadline)
-                .with_owner_present(|| Ok(true))
                 .with_presence(|| panic!("an unreadable owner record asks no presence"))
                 .with_proof(|| panic!("an unreadable owner record asks no proof"));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2297,10 +2452,6 @@ mod projected_authority_tests {
         assert_eq!(
             calls.iter().filter(|call| **call == "read-owner").count(),
             1,
-            "{calls:?}"
-        );
-        assert!(
-            !calls.contains(&"owner-present") && !calls.contains(&"owner"),
             "{calls:?}"
         );
     }

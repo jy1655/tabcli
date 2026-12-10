@@ -150,13 +150,11 @@ pub(super) enum CoreKept {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(super) fn core_kept(
     observation: &dyn super::CloseObservation,
+    close_owner: &super::close_owner::CloseOwner<'_>,
     expected_session_id: &str,
     session: &TerminalSession,
 ) -> Result<CoreKept> {
-    use super::OwnerRead;
     use crate::native::process_identity::Attested;
-    use crate::native::session::owner::record_conflicts;
-    use terminal::ownership::OwnerBinding;
 
     session.verify_managed_session(expected_session_id)?;
     let cause = observation.cause();
@@ -167,7 +165,7 @@ pub(super) fn core_kept(
             unverified,
         }))
     };
-    let owner = match observation.read_owner() {
+    let owner = match close_owner.recorded() {
         Err(error) => {
             return created(
                 None,
@@ -175,19 +173,16 @@ pub(super) fn core_kept(
             );
         }
         // No record (a wrapper may still be registering), or one that cannot be decoded.
-        Ok(OwnerRead::Absent | OwnerRead::Malformed) => return created(None, None),
-        Ok(OwnerRead::Recorded(owner)) => *owner,
+        Ok(None) => return created(None, None),
+        Ok(Some(owner)) => owner,
     };
-    if owner.binding(expected_session_id) != OwnerBinding::Bound || record_conflicts(&owner) {
+    if !close_owner.trusted() {
         return created(None, None);
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let attestation = observation.posix_owner_live(&owner);
-    #[cfg(windows)]
-    let attestation = observation.observe_owner_record(&owner);
+    let attestation = close_owner.attestation();
     match &attestation.process {
         ProcessObservation::Live(Attested::Incarnation) => {
-            Ok(CoreKept::LiveOwner(Box::new((owner, attestation))))
+            Ok(CoreKept::LiveOwner(Box::new((owner.clone(), attestation))))
         }
         ProcessObservation::Unknown(reason) => created(
             None,
@@ -212,14 +207,11 @@ pub(super) fn explicit_close(
     use super::TerminalCloseAuthority;
     use crate::native::process_identity::Gone;
     use anyhow::Context as _;
-    use terminal::ownership::OwnerBinding;
 
     session.verify_managed_session(expected_session_id)?;
     if matches!(process, ProcessObservation::Gone(Gone::Reused(_)))
         || observation.pid_alive(owner.pid)
-        || owner.binding(expected_session_id) != OwnerBinding::Bound
-        || !owner.control_record().is_complete()
-        || owner.terminal_tty.as_deref().is_none_or(str::is_empty)
+        || !super::close_owner::controls_terminal(owner, expected_session_id)
     {
         bail!(
             "dead native-session owner identity is incomplete, foreign, or its PID is reused; no terminal observation or close was sent"

@@ -2573,7 +2573,8 @@ fn warp_close_retry_preserves_authority_after_partial_surface_cleanup() {
     .unwrap_err();
 
     assert!(!session_close::repair_dead_owner(&Store::open_unchecked(directory.path())).unwrap());
-    // Guard the production authority call so a regression never probes a real app.
+    // The test restatement of the decision's resume rule; it keeps a regression from probing
+    // a real app.
     assert!(
         session_close::terminal_close_resumable(
             &Reader::open_unchecked(directory.path()),
@@ -2650,7 +2651,8 @@ fn wezterm_close_retry_preserves_authority_after_partial_surface_cleanup() {
     .unwrap_err();
 
     assert!(!session_close::repair_dead_owner(&Store::open_unchecked(directory.path())).unwrap());
-    // Guard the production authority call so a regression never probes a real app.
+    // The test restatement of the decision's resume rule; it keeps a regression from probing
+    // a real app.
     assert!(
         session_close::terminal_close_resumable(
             &Reader::open_unchecked(directory.path()),
@@ -2776,10 +2778,8 @@ fn teardown_intent_validates_only_a_bound_owner_with_all_five_control_fields() {
             "characterization teardown",
         )
         .unwrap();
-        let result = session_close::terminal_teardown_intent(
-            &Reader::open_unchecked(directory.path()),
-            &handle,
-        );
+        let reader = Reader::open_unchecked(directory.path());
+        let result = session_close::terminal_teardown_intent(&reader, &handle, &|| reader.owner());
         if case == "bound complete" {
             let teardown = result.unwrap().unwrap();
             assert_eq!(

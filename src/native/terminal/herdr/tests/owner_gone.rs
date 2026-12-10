@@ -306,6 +306,19 @@ impl Fixture {
         pid_alive: bool,
         cause: CloseCause,
     ) -> Result<CloseOutcome> {
+        self.close_after(|_| {}, observe, pid_alive, cause)
+    }
+
+    /// The close through the transaction and the production close adapter of this OS, which the
+    /// transaction hands its Owner reading. At the closer's entry `replace` writes what a writer
+    /// that ignores the lifecycle lock would.
+    fn close_after(
+        &self,
+        replace: impl Fn(&Store),
+        observe: Observe,
+        pid_alive: bool,
+        cause: CloseCause,
+    ) -> Result<CloseOutcome> {
         let deadline = session::close::budget::close_deadline();
         let attest = |_: &NativeSessionOwner| observe();
         #[cfg(unix)]
@@ -313,14 +326,15 @@ impl Fixture {
             use crate::native::terminal::close_authority::Production;
             let pid_is_alive = move |_| pid_alive;
             let adapters = Adapter::with_core(self.core.clone());
-            session::close::close_with_attestation(
+            session::close::close_for_cause(
                 &self.store(),
                 None,
+                cause,
                 deadline,
                 attest,
-                |surface| {
-                    Production::new(&self.directory, SESSION, surface, deadline)
-                        .for_cause(cause)
+                |surface, reading| {
+                    replace(&self.store());
+                    Production::closing(&self.directory, SESSION, surface, cause, deadline, reading)
                         .with_posix_dead_owner_observations(&adapters, &attest, &pid_is_alive)
                         .close_posix_surface()
                 },
@@ -328,35 +342,34 @@ impl Fixture {
         }
         #[cfg(windows)]
         {
-            use crate::native::terminal::close_authority::{
-                close_windows_owned_surface_with, decide, test_support::TestObservation,
-            };
+            use crate::native::terminal::close_authority::test_support::TestObservation;
             let _ = pid_alive;
             let dispatch = crate::native::terminal::windows_dispatch::Dispatch::new(
                 Adapter::with_core(self.console.clone()),
                 Adapter::with_core(self.core.clone()),
             );
-            session::close::close_with_attestation(
+            session::close::close_for_cause(
                 &self.store(),
                 None,
+                cause,
                 deadline,
                 attest,
-                |surface| {
-                    let observation =
-                        TestObservation::on_records(&self.directory, SESSION, surface, deadline)
-                            .with_cause(cause)
-                            .with_owner_record(move |_| observe())
-                            .with_presence(|| panic!("a gone owner's close asks no presence"))
-                            // The installed proof refuses an owner that is not live; a gone
-                            // owner's close never asks for it.
-                            .with_proof(|| Err(anyhow!("the owner is not proven live (scripted)")));
-                    close_windows_owned_surface_with(
-                        || decide(&observation, SESSION, surface, deadline),
-                        &dispatch,
+                |surface, reading| {
+                    replace(&self.store());
+                    TestObservation::on_close(
                         &self.directory,
+                        SESSION,
                         surface,
+                        cause,
                         deadline,
+                        reading,
                     )
+                    .with_owner_record(move |_| observe())
+                    .with_presence(|| panic!("a gone owner's close asks no presence"))
+                    // The installed proof refuses an owner that is not live; a gone
+                    // owner's close never asks for it.
+                    .with_proof(|| Err(anyhow!("the owner is not proven live (scripted)")))
+                    .close_windows(&dispatch)
                 },
             )
         }
@@ -2326,7 +2339,7 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
             let observation =
                 TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
                     .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
-                    .with_posix_owner_live(|_| live_other())
+                    .with_owner_record(|_| live_other())
                     .with_proof(|| {
                         crate::native::terminal::posix::verify_surface(
                             &adapters,
@@ -2376,10 +2389,8 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
             Adapter::with_core(fixture.console.clone()),
             Adapter::with_core(fixture.core.clone()),
         );
-        use crate::native::terminal::{
-            close_authority::windows_live_herdr_teardown, windows_dispatch,
-        };
-        let projected = windows_live_herdr_teardown(
+        use crate::native::terminal::{close_authority::live_owner_teardown, windows_dispatch};
+        let projected = live_owner_teardown(
             windows_dispatch::verify_surface(&dispatch, &surface, None),
             CloseCause::Explicit,
             || {
@@ -2389,6 +2400,7 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
                     &surface,
                     Duration::from_secs(60),
                 )
+                .map(|present| !present)
             },
         );
         match label {
@@ -2422,8 +2434,10 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
     }
 }
 
+// Only an explicit close ends a live attested owner whose terminal is proven absent, on every
+// OS; the cleanup after a refused reopen keeps the proof's error and the handle.
 #[test]
-fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
+fn cleanup_of_an_absent_live_herdr_terminal_never_ends_its_owner() {
     use crate::native::terminal::{close_authority, windows_dispatch};
     let fixture = Fixture::new("ready", &complete_owner());
     fixture.remove();
@@ -2435,8 +2449,7 @@ fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
     let proof = || windows_dispatch::verify_surface(&dispatch, &surface, None);
     let presence = || panic!("cleanup cannot request presence for teardown");
     let error =
-        close_authority::windows_live_herdr_teardown(proof(), CloseCause::Cleanup, presence)
-            .unwrap_err();
+        close_authority::live_owner_teardown(proof(), CloseCause::Cleanup, presence).unwrap_err();
     assert_eq!(error.to_string(), "Herdr terminal t7 no longer exists");
     #[cfg(windows)]
     {
@@ -2454,6 +2467,413 @@ fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
         let error = close_authority::decide(&observation, SESSION, &surface, deadline).unwrap_err();
         assert_eq!(error.to_string(), "Herdr terminal t7 no longer exists");
     }
+    assert_eq!(fixture.mutations(), (0, 0));
+}
+
+/// The live identity the owner stop reads for `owner`, whose process groups are its PID.
+#[cfg(unix)]
+fn live_identity(
+    owner: &NativeSessionOwner,
+) -> crate::native::terminal::ownership::NativeProcessIdentity {
+    #[cfg(target_os = "macos")]
+    let birth = crate::native::terminal::ownership::ProcessBirth::Macos(
+        owner.process_start_seconds.unwrap(),
+        owner.process_start_microseconds.unwrap(),
+    );
+    #[cfg(target_os = "linux")]
+    let birth = crate::native::terminal::ownership::ProcessBirth::Linux(owner.linux_birth.unwrap());
+    crate::native::terminal::ownership::NativeProcessIdentity {
+        pid: owner.pid,
+        parent_pid: 1,
+        terminal_tty_device: owner.terminal_tty_device.unwrap(),
+        process_group: owner.pid,
+        terminal_process_group: owner.pid,
+        birth,
+    }
+}
+
+/// Another valid owner bound to this session, with its own process, TTY and groups.
+#[cfg(unix)]
+fn other_owner() -> NativeSessionOwner {
+    NativeSessionOwner {
+        pid: 4343,
+        terminal_tty: Some("/dev/ttys043".into()),
+        terminal_tty_device: Some(43),
+        process_group: Some(4343),
+        terminal_process_group: Some(4343),
+        #[cfg(target_os = "macos")]
+        process_start_seconds: Some(1_790_000_001),
+        #[cfg(target_os = "linux")]
+        linux_birth: Some(crate::native::terminal::LinuxBirth {
+            boot_id: "00112233-4455-6677-8899-aabbccddeeff".parse().unwrap(),
+            starttime_ticks: 43,
+        }),
+        ..complete_owner()
+    }
+}
+
+/// A Herdr close through the transaction and the production close adapter and dispatch, on this
+/// fixture's scripted core. At the closer's entry `replace` writes what a lock-ignoring writer
+/// would. The decision observes an owner's process as `observe` answers for it; the owner stop
+/// attests as `attest` answers, and its group stops are recorded in `stops`.
+#[cfg(unix)]
+fn close_herdr(
+    fixture: &Fixture,
+    cause: CloseCause,
+    replace: impl Fn(&Store),
+    observe: impl Fn(&NativeSessionOwner) -> OwnerAttestation,
+    mut attest: impl FnMut() -> Result<(
+        NativeSessionOwner,
+        crate::native::terminal::ownership::NativeProcessIdentity,
+    )>,
+    stops: &std::cell::RefCell<Vec<u32>>,
+    trace: &std::cell::RefCell<Vec<crate::native::terminal::close_authority::test_support::Call>>,
+) -> Result<CloseOutcome> {
+    use crate::native::terminal::close_authority::test_support::TestObservation;
+    use crate::native::terminal::posix;
+    let deadline = later();
+    let adapters = Adapter::with_core(fixture.core.clone());
+    session::close::close_for_cause(
+        &fixture.store(),
+        None,
+        cause,
+        deadline,
+        |_| live_other(),
+        |surface, reading| {
+            replace(&fixture.store());
+            TestObservation::on_close(
+                &fixture.directory,
+                SESSION,
+                surface,
+                cause,
+                deadline,
+                reading,
+            )
+            .with_trace(trace)
+            .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
+            .with_owner_record(&observe)
+            .with_proof(|| {
+                posix::verify_surface(&adapters, &fixture.directory, surface, None).map(|_| ())
+            })
+            .with_presence(|| {
+                posix::surface_present(
+                    &adapters,
+                    &fixture.directory,
+                    surface,
+                    Duration::from_secs(1),
+                )
+            })
+            // The fresh re-verification of the owner the decision judged.
+            .with_attest(|| Ok(()))
+            .close_posix(
+                &mut attest,
+                |group| {
+                    stops.borrow_mut().push(group);
+                    Ok(())
+                },
+                |close| {
+                    posix::close_owned_session(
+                        &adapters,
+                        &fixture.directory,
+                        SESSION,
+                        surface,
+                        close,
+                        deadline,
+                    )
+                },
+            )
+        },
+    )
+}
+
+/// The Owner records the decisions consulted, in order.
+#[cfg(unix)]
+fn owners_read(
+    trace: &std::cell::RefCell<Vec<crate::native::terminal::close_authority::test_support::Call>>,
+) -> Vec<String> {
+    trace
+        .borrow()
+        .iter()
+        .filter(|call| call.name == "read-owner")
+        .map(|call| call.result.clone())
+        .collect()
+}
+
+#[cfg(unix)]
+fn shown(owner: &NativeSessionOwner) -> String {
+    use crate::native::terminal::close_authority::test_support::Show;
+    owner.show()
+}
+
+// The exited owner of a session whose terminal the core reports absent, through the production
+// close of each OS: its record is bound to another session after the transaction read it. The
+// decision judges the record it was handed (the owner gone), finds the record changed, and
+// decides again over the replacement, which names no owner of this session: the absent terminal
+// settles by its creation record without the ended owner's diagnosis.
+#[test]
+fn a_production_close_decides_again_over_an_owner_record_changed_after_the_read() {
+    let foreign = NativeSessionOwner {
+        managed_session_id: Some("session-foreign".into()),
+        ..complete_owner()
+    };
+    let fixture = Fixture::new("ready", &complete_owner());
+    fixture.remove();
+    let result = fixture.close_after(
+        |store| store.write_owner(&foreign).unwrap(),
+        exited,
+        false,
+        CloseCause::Explicit,
+    );
+    assert_eq!(result.unwrap(), CloseOutcome::Missing);
+    fixture.assert_closed("replaced exited owner");
+    assert_eq!(
+        fixture.store().closed_if_present().unwrap().unwrap().error,
+        None
+    );
+
+    // Unchanged, the closed record carries the ended owner's diagnosis.
+    let fixture = Fixture::new("ready", &complete_owner());
+    fixture.remove();
+    assert_eq!(fixture.close(exited, false).unwrap(), CloseOutcome::Missing);
+    assert_eq!(
+        fixture
+            .store()
+            .closed_if_present()
+            .unwrap()
+            .unwrap()
+            .error
+            .as_deref(),
+        Some("native session process 4242 is no longer running")
+    );
+}
+
+// The live owner A of a session whose terminal the core reports absent is replaced, after the
+// close transaction read the record, by another valid owner B bound to the same session. The
+// decision judges A and selects the owner teardown, finds the record changed, and decides again
+// over B: the teardown attests B and stops B's group, the owner the second decision judged.
+#[cfg(unix)]
+#[test]
+fn a_teardown_whose_owner_record_changed_after_the_read_stops_the_owner_judged_again() {
+    use std::cell::RefCell;
+    let fixture = Fixture::new("ready", &complete_owner());
+    fixture.remove();
+    let other = other_owner();
+    let stops = RefCell::new(Vec::new());
+    let trace = RefCell::new(Vec::new());
+    let result = close_herdr(
+        &fixture,
+        CloseCause::Explicit,
+        |store| store.write_owner(&other).unwrap(),
+        |_| live_other(),
+        || Ok((other.clone(), live_identity(&other))),
+        &stops,
+        &trace,
+    );
+    assert_eq!(result.unwrap(), CloseOutcome::Missing);
+    assert_eq!(*stops.borrow(), [4343]);
+    assert_eq!(
+        owners_read(&trace),
+        [shown(&complete_owner()), shown(&other)]
+    );
+    fixture.assert_closed("replaced live owner");
+}
+
+// The owner teardown of an unchanged record: its first attestation names the owner the decision
+// judged, and the second, after the teardown intent, another valid owner bound to the session.
+// The stop refuses as it always has; the handle is restored and the teardown intent stays.
+#[cfg(unix)]
+#[test]
+fn a_teardown_whose_second_attestation_names_another_owner_keeps_its_intent() {
+    use std::cell::RefCell;
+    let fixture = Fixture::new("ready", &complete_owner());
+    fixture.remove();
+    let other = other_owner();
+    let attested = std::cell::Cell::new(0);
+    let stops = RefCell::new(Vec::new());
+    let trace = RefCell::new(Vec::new());
+    let result = close_herdr(
+        &fixture,
+        CloseCause::Explicit,
+        |_| {},
+        |_| live_other(),
+        || {
+            attested.set(attested.get() + 1);
+            if attested.get() == 1 {
+                Ok((complete_owner(), live_identity(&complete_owner())))
+            } else {
+                fixture.store().write_owner(&other).unwrap();
+                Ok((other.clone(), live_identity(&other)))
+            }
+        },
+        &stops,
+        &trace,
+    );
+    assert_eq!(
+        result.map_err(|error| error_text(&error)),
+        Err("the teardown owner changed after intent publication; no signal was sent".to_owned())
+    );
+    assert!(stops.borrow().is_empty());
+    assert!(
+        fixture
+            .store()
+            .record(CoreRecord::TerminalCloseIntent)
+            .bytes()
+            .unwrap()
+            .is_some()
+    );
+    fixture.assert_retained("second attestation", SessionState::Ready);
+    assert_eq!(owners_read(&trace), [shown(&complete_owner())]);
+}
+
+// The live owner of a session whose terminal the core reports absent, its record unchanged: an
+// explicit close ends the owner's group; the cleanup after a refused reopen keeps the ownership
+// proof's error and stops nothing (the owner's decision of 2026-12-10, option (b)).
+#[cfg(unix)]
+#[test]
+fn a_teardown_with_its_owner_record_unchanged_follows_the_close_cause() {
+    use std::cell::RefCell;
+    for cause in [CloseCause::Explicit, CloseCause::Cleanup] {
+        let fixture = Fixture::new("ready", &complete_owner());
+        fixture.remove();
+        let stops = RefCell::new(Vec::new());
+        let trace = RefCell::new(Vec::new());
+        let result = close_herdr(
+            &fixture,
+            cause,
+            |_| {},
+            |_| live_other(),
+            || Ok((complete_owner(), live_identity(&complete_owner()))),
+            &stops,
+            &trace,
+        );
+        assert_eq!(owners_read(&trace), [shown(&complete_owner())], "{cause:?}");
+        if cause == CloseCause::Explicit {
+            assert_eq!(result.unwrap(), CloseOutcome::Missing);
+            assert_eq!(*stops.borrow(), [4242]);
+            fixture.assert_closed("explicit");
+        } else {
+            assert_eq!(
+                result.map_err(|error| error_text(&error)),
+                Err("Herdr terminal t7 no longer exists".to_owned())
+            );
+            assert!(stops.borrow().is_empty());
+            fixture.assert_retained("cleanup", SessionState::Ready);
+        }
+    }
+}
+
+// The exited owner of a session whose terminal the core reports absent: its record is bound to
+// another session after the transaction read it, or before the handle is claimed. The close
+// settles the absent terminal by its creation record, judged on the replacement, which names no
+// owner of this session, so the closed record carries no ended owner's diagnosis.
+#[cfg(unix)]
+#[test]
+fn a_creation_record_close_is_judged_on_an_owner_record_changed_after_the_read() {
+    use std::cell::RefCell;
+    let foreign = NativeSessionOwner {
+        managed_session_id: Some("session-foreign".into()),
+        ..complete_owner()
+    };
+    for at_claim in [false, true] {
+        let fixture = Fixture::new("ready", &complete_owner());
+        fixture.remove();
+        let stops = RefCell::new(Vec::new());
+        let trace = RefCell::new(Vec::new());
+        let run = || {
+            close_herdr(
+                &fixture,
+                CloseCause::Explicit,
+                |store| {
+                    if !at_claim {
+                        store.write_owner(&foreign).unwrap()
+                    }
+                },
+                |_| exited(),
+                || panic!("a creation-record close stops no owner"),
+                &stops,
+                &trace,
+            )
+        };
+        let result = if at_claim {
+            let path = fixture.directory.clone();
+            let replacement = foreign.clone();
+            crate::native::session::primitives::with_step_at(
+                "claiming the terminal handle for close",
+                move || {
+                    Store::open_unchecked(&path)
+                        .write_owner(&replacement)
+                        .unwrap()
+                },
+                run,
+            )
+        } else {
+            run()
+        };
+        assert_eq!(
+            result.unwrap(),
+            CloseOutcome::Missing,
+            "at claim {at_claim}"
+        );
+        fixture.assert_closed("replaced exited owner");
+        assert_eq!(
+            fixture.store().closed_if_present().unwrap().unwrap().error,
+            None,
+            "at claim {at_claim}"
+        );
+        assert_eq!(
+            owners_read(&trace),
+            if at_claim {
+                vec![shown(&foreign)]
+            } else {
+                vec![shown(&complete_owner()), shown(&foreign)]
+            },
+            "at claim {at_claim}"
+        );
+    }
+}
+
+// The macOS and Linux decision for the cleanup after a refused reopen, with a live attested
+// owner whose terminal the verified core reports absent: as on Windows, the cleanup keeps the
+// ownership proof's error, asks no presence and ends nothing. No command reaches it there
+// today: reopen is Claude's alone, and Claude admits it only on native Windows.
+#[cfg(unix)]
+#[test]
+fn posix_cleanup_of_an_absent_live_herdr_terminal_keeps_its_owner() {
+    use crate::native::terminal::close_authority::{decide, test_support::TestObservation};
+    use crate::native::terminal::posix;
+    let fixture = Fixture::new("ready", &complete_owner());
+    fixture.remove();
+    let surface = fixture.store().terminal().unwrap();
+    let deadline = later();
+    let adapters = Adapter::with_core(fixture.core.clone());
+    let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
+        .with_cause(CloseCause::Cleanup)
+        .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
+        .with_owner_record(|_| live_other())
+        .with_proof(|| {
+            posix::verify_surface(&adapters, &fixture.directory, &surface, None).map(|_| ())
+        })
+        .with_presence(|| {
+            posix::surface_present(
+                &adapters,
+                &fixture.directory,
+                &surface,
+                Duration::from_secs(1),
+            )
+        })
+        .with_attest(|| Ok(()));
+    let result = decide(&observation, SESSION, &surface, deadline);
+    assert_eq!(
+        result.map_err(|error| error_text(&error)),
+        Err("Herdr terminal t7 no longer exists".to_owned()),
+        "{:?}",
+        observation.calls()
+    );
+    let calls = observation.calls();
+    assert!(
+        !calls.contains(&"presence") && !calls.contains(&"attest"),
+        "{calls:?}"
+    );
     assert_eq!(fixture.mutations(), (0, 0));
 }
 
@@ -2505,7 +2925,7 @@ fn an_owner_that_exits_between_its_two_reads_takes_the_creation_record() {
     reads.borrow_mut().clear();
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
         .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
-        .with_posix_owner_live(attest)
+        .with_owner_record(attest)
         .with_proof(|| panic!("the creation record asks no ownership proof"))
         .with_presence(|| panic!("the creation record asks no presence"));
     let answer = decide(&observation, SESSION, &surface, deadline);
@@ -2608,7 +3028,7 @@ fn absent_live_owner_replay_signals(owner: &NativeSessionOwner) -> usize {
     let adapters = Adapter::with_core(fixture.core.clone());
     let signals = Cell::new(0);
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
-        .with_posix_owner_live(observe)
+        .with_owner_record(observe)
         .with_proof(|| Err(anyhow!("surface absent")))
         .with_presence(|| {
             posix::surface_present(
@@ -2692,7 +3112,7 @@ fn saved_teardown_with_the_wrong_handle_and_no_owner_keeps_the_handle() {
 #[test]
 fn saved_teardown_reads_the_owner_once_when_the_first_read_fails() {
     use crate::native::terminal::close_authority::{
-        OwnerRead, TerminalCloseAuthority, decide, test_support::TestObservation,
+        OwnerReading, TerminalCloseAuthority, decide, test_support::TestObservation,
     };
     use std::cell::Cell;
     let owner = complete_owner();
@@ -2706,11 +3126,11 @@ fn saved_teardown_reads_the_owner_once_when_the_first_read_fails() {
         .with_read_owner(|| {
             reads.set(reads.get() + 1);
             if reads.get() == 1 {
-                anyhow::bail!("first owner read failed");
+                return OwnerReading::Unreadable(anyhow!("first owner read failed"));
             }
-            Ok(OwnerRead::Recorded(Box::new(owner.clone())))
+            OwnerReading::Recorded(Box::new(owner.clone()))
         })
-        .with_posix_owner_live(|_| live_other());
+        .with_owner_record(|_| live_other());
     let result = decide(&observation, SESSION, &surface, deadline);
     assert_eq!(reads.get(), 1);
     assert!(
@@ -2731,7 +3151,7 @@ fn saved_teardown_refuses_a_different_attested_live_owner() {
     fixture.store().write_owner(&owner).unwrap();
     let deadline = later();
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
-        .with_posix_owner_live(|_| live_other())
+        .with_owner_record(|_| live_other())
         .with_proof(|| panic!("a different live owner cannot replay the intent"));
     let error = decide(&observation, SESSION, &surface, deadline).unwrap_err();
     assert!(error_text(&error).contains("does not match the attested owner"));
@@ -2755,7 +3175,8 @@ fn ghostty_saved_teardown_still_requires_the_recorded_owner() {
             deadline,
         );
     assert!(observation.decide(SESSION, &surface, deadline).is_err());
-    assert_eq!(observation.calls(), ["teardown-intent"]);
+    // The intent's check consults the Owner record the close transaction read.
+    assert_eq!(observation.calls(), ["teardown-intent", "read-owner"]);
 }
 
 #[cfg(unix)]
@@ -2875,7 +3296,7 @@ fn a_live_owner_without_its_control_record_is_refused_by_the_full_proof() {
     let adapters = Adapter::with_core(fixture.core.clone());
     let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
         .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
-        .with_posix_owner_live(|_| live_other())
+        .with_owner_record(|_| live_other())
         .with_proof(|| {
             let tty = crate::native::terminal::posix::verify_surface(
                 &adapters,

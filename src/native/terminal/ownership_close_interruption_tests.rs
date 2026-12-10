@@ -97,9 +97,8 @@ impl Processes {
                         } else {
                             terminal::close_evidence(surface.kind)
                         })
-                        .with_owner_record(|_| panic!("not a failed startup"))
                         .with_pid_alive(|_| self.owner_live.get())
-                        .with_posix_owner_live(|_| test_owner_attestation(self.owner_live.get()))
+                        .with_owner_record(|_| test_owner_attestation(self.owner_live.get()))
                         .with_proof(|| bail!("surface proof failed"))
                         .with_attest(|| self.attest(store, live).map(|_| ()))
                         .with_group_gone(|group| {
@@ -195,9 +194,10 @@ fn interrupted_close_replays(point: Point, after_signal: Group) {
         );
 
         if point != Point::ClosedTombstoneWritten {
-            let intent = session::close::terminal_teardown_intent(&store, &surface)
-                .unwrap()
-                .unwrap();
+            let intent =
+                session::close::terminal_teardown_intent(&store, &surface, &|| store.owner())
+                    .unwrap()
+                    .unwrap();
             assert_eq!(intent.process_group, 4242);
             assert_eq!(intent.reason, OWNER_TEARDOWN_REASON);
         } else {
