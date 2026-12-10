@@ -432,11 +432,8 @@ fn unowned_close(
     )
 }
 
-/// A live attested owner whose ownership proof failed: whether the close may end it because its
-/// surface is proven absent. Only an explicit close may, on every OS; any other close keeps the
-/// proof's error, and `present` is not asked.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(in crate::native::terminal) fn live_owner_teardown(
+#[cfg(any(windows, all(test, any(target_os = "macos", target_os = "linux"))))]
+pub(in crate::native::terminal) fn windows_live_herdr_teardown(
     proof: Result<()>,
     cause: CloseCause,
     present: impl FnOnce() -> Result<bool>,
@@ -648,16 +645,20 @@ pub(in crate::native) fn decide(
                 } else {
                     ownership_proof()
                 };
-                if proof.is_err() {
+                if let Err(error) = proof {
                     close_remaining(deadline)?;
-                }
-                if live_owner_teardown(proof, observation.cause(), || {
-                    observation
+                    let absent = observation
                         .evidence()
-                        .surface_absent(Some(&owner), Box::new(surface_present))
-                        .map(|absent| !absent)
-                })? {
+                        .surface_absent(Some(&owner), Box::new(surface_present));
+                    if !matches!(absent, Ok(true)) {
+                        return Err(error);
+                    }
                     observation.attest_owner()?;
+                    // Only an explicit close ends it, as on Windows
+                    // (`windows_live_herdr_teardown`).
+                    if observation.cause() != CloseCause::Explicit {
+                        return Err(error);
+                    }
                     return Ok(TerminalCloseAuthority::OwnerTeardown);
                 }
                 return Ok(TerminalCloseAuthority::LiveOwner);
@@ -703,7 +704,7 @@ pub(in crate::native) fn decide(
                     && session.kind == terminal::TerminalKind::Herdr
                 {
                     return Ok(
-                        if live_owner_teardown(
+                        if windows_live_herdr_teardown(
                             ownership_proof(),
                             observation.cause(),
                             surface_present,

@@ -2376,8 +2376,10 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
             Adapter::with_core(fixture.console.clone()),
             Adapter::with_core(fixture.core.clone()),
         );
-        use crate::native::terminal::{close_authority::live_owner_teardown, windows_dispatch};
-        let projected = live_owner_teardown(
+        use crate::native::terminal::{
+            close_authority::windows_live_herdr_teardown, windows_dispatch,
+        };
+        let projected = windows_live_herdr_teardown(
             windows_dispatch::verify_surface(&dispatch, &surface, None),
             CloseCause::Explicit,
             || {
@@ -2421,7 +2423,7 @@ fn live_herdr_owner_requires_teardown_only_on_proven_absence() {
 }
 
 #[test]
-fn cleanup_of_an_absent_live_herdr_terminal_never_ends_its_owner() {
+fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
     use crate::native::terminal::{close_authority, windows_dispatch};
     let fixture = Fixture::new("ready", &complete_owner());
     fixture.remove();
@@ -2433,7 +2435,8 @@ fn cleanup_of_an_absent_live_herdr_terminal_never_ends_its_owner() {
     let proof = || windows_dispatch::verify_surface(&dispatch, &surface, None);
     let presence = || panic!("cleanup cannot request presence for teardown");
     let error =
-        close_authority::live_owner_teardown(proof(), CloseCause::Cleanup, presence).unwrap_err();
+        close_authority::windows_live_herdr_teardown(proof(), CloseCause::Cleanup, presence)
+            .unwrap_err();
     assert_eq!(error.to_string(), "Herdr terminal t7 no longer exists");
     #[cfg(windows)]
     {
