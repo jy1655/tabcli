@@ -529,12 +529,16 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   policy: an adapter states that it does not answer the dialog, or builds the policy for one
   launch from that launch's facts (session directory, workspace, bypass), which answers the key
   for a screen, the provider's start report under bypass and its deadline diagnostic, and the
-  settle time (an adapter's applied marker is a separate fact); and `consent/wait.rs` owns the
-  one trust wait. Consent snapshots the caller's environment once per boundary and asks each
+  settle time (an adapter's applied marker is a separate fact), and states what it records from
+  those facts before the provider is spawned (the wrapper asks for this under the lifecycle lock
+  after the spawn fence, for a fresh launch and a reopen); and `consent/wait.rs` owns the one
+  trust wait. Consent snapshots the caller's environment once per boundary and asks each
   adapter for a workspace's trust against the adapter's own home, or the recorded source store
-  for a recheck; it knows no provider path. Provider stores are still read through consent's
-  store reader and never written by TAB. The wait checks the ended-session rule first and
-  serves the Codex paste gate and the Agy delivery gate with their own readiness and messages.
+  for a recheck, and asks the target adapter whether its own rules let consent stand for a
+  folder; it knows no provider path and no rule of one provider. Provider stores are still read
+  through consent's store reader and never written by TAB. The wait checks the ended-session rule
+  first and serves the Codex paste gate and the Agy delivery gate with their own readiness and
+  messages.
   The Session consent observation exposes known consent states and preserves raw diagnostic JSON,
   including unrecognized applied values. Unknown or damaged diagnostic records are not authorization; the
   strict consent record and current-source revalidation remain separate. Doctor retains its

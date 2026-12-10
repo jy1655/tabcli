@@ -581,8 +581,9 @@ fn inherited(
         Err(error) => return unread(anyhow::Error::msg(error)),
     };
     match provider::workspace_trust(cli, workspace, env, Some(&source.store)) {
-        // An absent Claude entry needs no further scope check because the worktree verifier
-        // requires the worktree's .git to be a regular file and rejects links.
+        // The source's reading of the worktree decides only a decline or unreadable evidence.
+        // Whether consent can stand for each tree with the session's provider is asked of that
+        // provider, as the target, by the authority.
         Ok(Trust::Absent | Trust::Trusted(_)) => Ok(Some((source, main_identity))),
         Ok(Trust::Declined) => Ok(None),
         Err(error) => evidence(error, "the source's trust of the worktree cannot be read"),

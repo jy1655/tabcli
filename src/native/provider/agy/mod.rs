@@ -115,6 +115,12 @@ fn agy_trust_prompt_key(screen: &str, workspace: &Path) -> Option<terminal::Dial
 struct AgyLaunchDialog;
 
 impl crate::native::consent::LaunchDialogAnswerer for AgyLaunchDialog {
+    // The policy reads only the screen and the launch workspace at the dialog: nothing to record
+    // before spawn.
+    fn before_spawn(&self, _launch: crate::native::consent::LaunchFacts<'_>) -> Result<()> {
+        Ok(())
+    }
+
     fn policy<'a>(
         &'a self,
         launch: crate::native::consent::LaunchFacts<'a>,
@@ -414,6 +420,17 @@ impl NativeProviderAdapter for AgyAdapter {
         Ok(matches!(
             self.workspace_trust(workspace, env, store)?,
             super::super::consent::Trust::Trusted(_)
+        ))
+    }
+
+    // Agy keeps consent out of no folder beyond its store's answer.
+    fn consent_target(
+        &self,
+        workspace: &Path,
+        env: &super::super::consent::Environment,
+    ) -> Result<super::super::consent::ConsentTarget> {
+        Ok(super::super::consent::ConsentTarget::from_store(
+            self.workspace_trust(workspace, env, None)?,
         ))
     }
 

@@ -253,6 +253,7 @@ fn native_session_runs_the_adapters_complete_plan_with_its_environment() {
             "if [ \"$1\" = \"--version\" ]; then printf '2.1.302 (Claude Code)\\n'; exit 0; fi\n",
             "printf '%s\\n' \"$@\" > \"$AGENT_BRIDGE_NATIVE_SESSION_DIR/argv.txt\"\n",
             "pwd > \"$AGENT_BRIDGE_NATIVE_SESSION_DIR/cwd.txt\"\n",
+            "[ -e \"$AGENT_BRIDGE_NATIVE_SESSION_DIR/claude-dialog-scope.json\" ] && : > \"$AGENT_BRIDGE_NATIVE_SESSION_DIR/scope-at-start\"\n",
             &format!(
                 "env | grep -E '^({recorded})=' > \"$AGENT_BRIDGE_NATIVE_SESSION_DIR/env.txt\"\n"
             ),
@@ -345,6 +346,9 @@ fn native_session_runs_the_adapters_complete_plan_with_its_environment() {
             .trim(),
         workspace.canonicalize().unwrap().to_string_lossy()
     );
+    // The scope record of Claude's launch dialog was in the Session's directory when its
+    // provider started.
+    assert!(directory.join("scope-at-start").is_file());
     let environment = fs::read_to_string(directory.join("env.txt")).unwrap();
     let variable = |name: &str| {
         environment

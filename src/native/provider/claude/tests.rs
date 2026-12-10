@@ -13,17 +13,16 @@ pub(super) fn scoped_dialog_key(
 ) -> Option<terminal::DialogKey> {
     use crate::native::consent::{Bypass, LaunchDialogSupport, LaunchFacts};
     let session = tempfile::tempdir().unwrap();
-    trust::record_dialog_scope(session.path(), workspace).unwrap();
     let LaunchDialogSupport::Answered(answerer) = ADAPTER.launch_dialog() else {
         panic!("Claude answers its launch dialog");
     };
-    answerer
-        .policy(LaunchFacts {
-            directory: session.path(),
-            workspace,
-            bypass: if bypass { Bypass::On } else { Bypass::Off },
-        })
-        .dialog_key(screen)
+    let facts = LaunchFacts {
+        directory: session.path(),
+        workspace,
+        bypass: if bypass { Bypass::On } else { Bypass::Off },
+    };
+    answerer.before_spawn(facts).unwrap();
+    answerer.policy(facts).dialog_key(screen)
 }
 
 #[cfg(windows)]
@@ -711,18 +710,49 @@ fn input_admission_refuses_before_messaging_and_journals_not_sent() {
     }
 }
 
-fn assert_pre_spawn_scope(
+// A Claude plan's watcher writes nothing when the wrapper starts and stops it: Claude's launch
+// dialog records its scope in its own step before spawn.
+fn assert_plan_records_nothing(
     watcher: Box<dyn crate::native::provider::CompletionWatcher>,
     directory: &Path,
-    replace_manifest: impl FnOnce(&Path),
 ) {
-    let reader = Reader::open_unchecked(directory);
+    let listing = || {
+        let mut names = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let before = listing();
+    watcher.start(directory).unwrap().stop().unwrap();
+    assert_eq!(listing(), before);
+}
+
+// The launch dialog's step before spawn records the launch workspace and its scope from the facts
+// it receives, once, and reads no manifest: the one on disk is a FIFO on Unix and absent
+// elsewhere.
+#[test]
+fn the_launch_dialog_records_the_scope_before_spawn_from_the_launch_facts() {
+    use crate::native::consent::{Bypass, LaunchDialogSupport, LaunchFacts};
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("session-dialogscope");
+    std::fs::create_dir(&directory).unwrap();
+    launch_preflight(&directory);
+    let reader = Reader::open_unchecked(&directory);
     let record = reader.private("claude-dialog-scope.json");
     let workspace = reader.manifest().unwrap().workspace;
+    replace_manifest_with_fifo(reader.record(CoreRecord::Manifest).path());
+    let LaunchDialogSupport::Answered(answerer) = ADAPTER.launch_dialog() else {
+        panic!("Claude answers its launch dialog");
+    };
+    let facts = LaunchFacts {
+        directory: &directory,
+        workspace: &workspace,
+        bypass: Bypass::On,
+    };
     assert!(record.bytes().unwrap().is_none());
-    replace_manifest(reader.record(CoreRecord::Manifest).path());
-    let active = watcher.start(directory).unwrap();
-    active.stop().unwrap();
+    answerer.before_spawn(facts).unwrap();
     assert_eq!(
         record.json::<serde_json::Value>().unwrap(),
         serde_json::json!({
@@ -731,13 +761,10 @@ fn assert_pre_spawn_scope(
             "scope": "no_repository"
         })
     );
-}
-
-fn replace_manifest_with_symlink(path: &Path) {
-    let target = path.with_extension("original");
-    std::fs::rename(path, &target).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, path).unwrap();
+    assert_eq!(
+        answerer.before_spawn(facts).unwrap_err().to_string(),
+        "Claude's launch dialog scope was already recorded"
+    );
 }
 
 fn replace_manifest_with_fifo(path: &Path) {
@@ -1526,7 +1553,6 @@ fn resume_plan_uses_the_official_resume_with_private_settings_and_managed_name_o
         ResumeContext {
             bridge_executable: Path::new("/opt/agent-bridge"),
             directory: &session,
-            workspace: &session,
             provider_session_id: REOPEN_TEST_CONVERSATION,
             yolo: false,
             model: None,
@@ -1551,7 +1577,7 @@ fn resume_plan_uses_the_official_resume_with_private_settings_and_managed_name_o
             session.join("claude-question-mod").into_os_string(),
         ]
     );
-    assert_pre_spawn_scope(plan.watcher, &session, replace_manifest_with_fifo);
+    assert_plan_records_nothing(plan.watcher, &session);
     assert_eq!(plan.environment_removals, claude_launch_removals());
     for forbidden in [
         "--dangerously-skip-permissions",
@@ -1581,7 +1607,6 @@ fn resume_is_refused_off_native_windows_and_for_non_uuid_identity() {
         ResumeContext {
             bridge_executable: Path::new("/opt/agent-bridge"),
             directory: &session,
-            workspace: &session,
             provider_session_id: REOPEN_TEST_CONVERSATION,
             yolo: false,
             model: None,
@@ -1753,7 +1778,7 @@ fn launch_plan_is_the_complete_command_for_every_policy_and_platform() {
                         InitialPromptDisposition::AwaitingDelivery,
                         "{label}"
                     );
-                    assert_pre_spawn_scope(plan.watcher, &directory, replace_manifest_with_symlink);
+                    assert_plan_records_nothing(plan.watcher, &directory);
                     assert_eq!(plan.environment_removals, claude_launch_removals());
                     // Claude puts no trust-bearing option in its command: its spawn reads no
                     // consent, as 0.4.49 admitted it.
@@ -1785,7 +1810,6 @@ fn resume_plan_is_the_complete_command_for_every_policy() {
                     ResumeContext {
                         bridge_executable: Path::new("/opt/agent-bridge"),
                         directory: &session,
-                        workspace: &session,
                         provider_session_id: REOPEN_TEST_CONVERSATION,
                         yolo,
                         model,

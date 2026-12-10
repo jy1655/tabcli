@@ -44,6 +44,23 @@ pub(super) fn workspace_trust(
     Ok(trust)
 }
 
+// Whether TAB's consent can stand for exactly `workspace` with Claude as the target: Claude's own
+// store first, then its Git scope for an accepted and an absent entry alike. For a folder whose
+// scope a parent repository sets, Claude would approve that repository, not the folder: consent is
+// kept out. Scope that cannot be verified is unreadable evidence.
+pub(super) fn consent_target(
+    workspace: &Path,
+    env: &consent::Environment,
+) -> Result<consent::ConsentTarget> {
+    let trust = store_trust(workspace, env, None)?;
+    if workspace_scope(workspace)? == WorkspaceScope::ParentRepository {
+        return Ok(consent::ConsentTarget::Excludes(
+            PARENT_REPOSITORY_SCOPE.to_owned(),
+        ));
+    }
+    Ok(consent::ConsentTarget::from_store(trust))
+}
+
 // What Claude's own store says of exactly `workspace`, from the store alone: unlike
 // `workspace_trust`, no probe of `.git` in the path's ancestors and no `git`, so nothing touches
 // the path. Consent's worktree screen asks only this.
@@ -125,7 +142,7 @@ struct DialogScope {
 }
 
 // The wrapper holds the lifecycle lock through this first write and the provider spawn.
-pub(in crate::native) fn record_dialog_scope(directory: &Path, workspace: &Path) -> Result<()> {
+fn record_dialog_scope(directory: &Path, workspace: &Path) -> Result<()> {
     let path = directory.join(DIALOG_SCOPE_FILE);
     match path.symlink_metadata() {
         Ok(_) => bail!("Claude's launch dialog scope was already recorded"),
@@ -161,6 +178,12 @@ fn read_dialog_scope(directory: &Path) -> Option<DialogScope> {
 pub(super) struct ClaudeLaunchDialog;
 
 impl consent::LaunchDialogAnswerer for ClaudeLaunchDialog {
+    // The launch workspace and its scope, recorded before Claude can cache a scope of its own;
+    // the policy answers only while current scope matches this record.
+    fn before_spawn(&self, launch: consent::LaunchFacts<'_>) -> Result<()> {
+        record_dialog_scope(launch.directory, launch.workspace)
+    }
+
     fn policy<'a>(
         &'a self,
         launch: consent::LaunchFacts<'a>,
@@ -336,11 +359,11 @@ fn permission(text: &str) -> bool {
         && (rule.is_empty() || (rule.len() > 2 && rule.ends_with(')')))
 }
 
-pub(in crate::native) fn require_exact_claude_trust_scope(workspace: &Path) -> Result<()> {
+const PARENT_REPOSITORY_SCOPE: &str = "Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog";
+
+fn require_exact_claude_trust_scope(workspace: &Path) -> Result<()> {
     if workspace_scope(workspace)? == WorkspaceScope::ParentRepository {
-        bail!(
-            "Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog"
-        );
+        bail!(PARENT_REPOSITORY_SCOPE);
     }
     Ok(())
 }

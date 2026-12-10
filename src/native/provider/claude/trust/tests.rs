@@ -161,6 +161,119 @@ fn listed_claude_workspace_with_its_own_git_file_preserves_exact_store_evidence(
     assert_eq!(workspace_trust(&workspace, &env, None).unwrap(), expected);
 }
 
+// As a target of another provider's consent, a folder needs exact scope whether Claude's store
+// lists it or not: the nearest `.git` entry sets the scope, and a parent's keeps consent out.
+#[test]
+fn consent_target_requires_exact_scope_with_or_without_an_entry() {
+    for listed in [false, true] {
+        let (directory, workspace) = nested_workspace();
+        let env = consent::Environment::at_home(directory.path());
+        if listed {
+            list_workspace(&workspace, &env);
+        }
+        let answer = || consent_target(&workspace, &env);
+        assert_eq!(
+            answer().unwrap(),
+            consent::ConsentTarget::Excludes(PARENT_SCOPE.to_owned()),
+            "listed={listed}"
+        );
+        let git = workspace.join(".git");
+        std::fs::write(&git, "gitdir: unused/registration\n").unwrap();
+        assert_eq!(
+            answer().unwrap(),
+            consent::ConsentTarget::Receives,
+            "listed={listed}"
+        );
+        std::fs::remove_file(&git).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        assert_eq!(
+            answer().unwrap(),
+            consent::ConsentTarget::Receives,
+            "listed={listed}"
+        );
+        std::fs::remove_dir(&git).unwrap();
+        std::fs::remove_dir(workspace.parent().unwrap().join(".git")).unwrap();
+        assert_eq!(
+            answer().unwrap(),
+            consent::ConsentTarget::Receives,
+            "listed={listed}"
+        );
+        // A link at the folder's own `.git` is unreadable scope evidence.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(directory.path(), &git).unwrap();
+            assert_eq!(
+                answer().unwrap_err().to_string(),
+                "cannot verify Claude's Git workspace trust scope; use its own trust dialog",
+                "listed={listed}"
+            );
+        }
+    }
+}
+
+// Below a parent repository, evidence that cannot be read stays unreadable and is never consent
+// kept out: Claude's store is read first, and the folder's own `.git` entry before any
+// ancestor's.
+#[test]
+fn unreadable_evidence_below_a_parent_repository_stays_unreadable() {
+    let (directory, workspace) = nested_workspace();
+    let env = consent::Environment::at_home(directory.path());
+    let store = trust_store(&env).unwrap();
+    crate::native::session::primitives::write_private(&store, b"{").unwrap();
+    let store_error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+    assert_eq!(
+        consent_target(&workspace, &env).unwrap_err().to_string(),
+        store_error.to_string()
+    );
+    std::fs::remove_file(&store).unwrap();
+    assert_eq!(
+        consent_target(&workspace, &env).unwrap(),
+        consent::ConsentTarget::Excludes(PARENT_SCOPE.to_owned())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        const UNVERIFIED: &str =
+            "cannot verify Claude's Git workspace trust scope; use its own trust dialog";
+        let git = workspace.join(".git");
+        std::os::unix::fs::symlink(directory.path(), &git).unwrap();
+        assert_eq!(
+            consent_target(&workspace, &env).unwrap_err().to_string(),
+            UNVERIFIED
+        );
+        std::fs::remove_file(&git).unwrap();
+        let name = std::ffi::CString::new(git.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            consent_target(&workspace, &env).unwrap_err().to_string(),
+            UNVERIFIED
+        );
+        std::fs::remove_file(&git).unwrap();
+        // A folder without search permission: the answer follows what this process can see of
+        // the folder's own `.git`. A process that may not search it gets the I/O error; one that
+        // may search it anyway (root, for example) sees no `.git` there, and the parent repository
+        // sets the scope.
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let probe = std::fs::symlink_metadata(&git).map_err(|error| error.kind());
+        let answer = consent_target(&workspace, &env);
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+        match probe {
+            Err(std::io::ErrorKind::PermissionDenied) => assert_eq!(
+                answer
+                    .unwrap_err()
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::PermissionDenied)
+            ),
+            Err(std::io::ErrorKind::NotFound) => assert_eq!(
+                answer.unwrap(),
+                consent::ConsentTarget::Excludes(PARENT_SCOPE.to_owned())
+            ),
+            probe => panic!("the folder's own .git was observed as {probe:?}"),
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn listed_workspace_with_a_git_symlink_refuses_scope() {

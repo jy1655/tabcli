@@ -140,7 +140,6 @@ pub(super) struct LaunchPlan {
 pub(super) struct ResumeContext<'a> {
     pub(super) bridge_executable: &'a Path,
     pub(super) directory: &'a Path,
-    pub(super) workspace: &'a Path,
     pub(super) provider_session_id: &'a str,
     pub(super) yolo: bool,
     pub(super) model: Option<&'a str>,
@@ -193,8 +192,8 @@ pub(super) trait ActiveWatcher {
     fn stop(self: Box<Self>) -> Result<()>;
 }
 
-// The watcher of a provider whose turn completion the hook reports by itself (Codex and
-// Claude): starting and stopping it does nothing.
+// The watcher of a provider whose turn completion the hook reports by itself (Claude):
+// starting and stopping it does nothing.
 #[derive(Debug)]
 pub(super) struct NoWatcher;
 
@@ -390,6 +389,17 @@ trait NativeProviderAdapter: Sync {
         env: &super::consent::Environment,
         store: Option<&Path>,
     ) -> Result<bool>;
+    // Whether TAB's workspace consent can stand for exactly `workspace` with this provider as the
+    // target of the session's consent: its own store's answer for that folder, from its home in
+    // `env`, and any rule of its own that keeps consent out of a folder. Only consent's authority
+    // asks it, for the workspace and its main working tree; source discovery, rechecks,
+    // inheritance and the worktree screen read `workspace_trust` and `store_lists_trusted`.
+    // `Err` is evidence that cannot be read. No default: each adapter states its rule.
+    fn consent_target(
+        &self,
+        workspace: &Path,
+        env: &super::consent::Environment,
+    ) -> Result<super::consent::ConsentTarget>;
     fn result_timeout_diagnostic(&self) -> Option<super::diagnostics::ResultTimeoutDiagnostic>;
     fn diagnose(&self, context: super::diagnostics::Context<'_>) -> Vec<super::diagnostics::Check>;
     // Caller-environment variables removed from every short-lived provider query that
@@ -490,6 +500,14 @@ pub(super) fn store_lists_trusted(
     store: Option<&Path>,
 ) -> Result<bool> {
     adapter(provider).store_lists_trusted(workspace, env, store)
+}
+
+pub(super) fn consent_target(
+    provider: FirstPartyCli,
+    workspace: &Path,
+    env: &super::consent::Environment,
+) -> Result<super::consent::ConsentTarget> {
+    adapter(provider).consent_target(workspace, env)
 }
 
 // The Codex memory workspace that the launch admission protects. Only the Codex adapter
@@ -1030,6 +1048,39 @@ mod tests {
                 unevaluated: &["claude_native_readiness"],
             }
         );
+    }
+
+    // Each adapter answers for itself whether TAB's consent can stand for a folder with it as the
+    // target. For a folder below another folder's `.git`, with no store: Codex, Agy and Pi keep
+    // consent out of no folder beyond their stores, and Claude would approve the parent
+    // repository.
+    #[test]
+    fn adapters_declare_their_consent_target_rule() {
+        use super::super::consent::{ConsentTarget, Environment};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let repository = root.join("repository");
+        let workspace = repository.join("workspace");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(repository.join(".git")).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let env = Environment::at_home(&home);
+        for provider in agent_bridge::supported_clis().iter().copied() {
+            let expected = if provider == FirstPartyCli::Claude {
+                ConsentTarget::Excludes(
+                    "Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog"
+                        .to_owned(),
+                )
+            } else {
+                ConsentTarget::Receives
+            };
+            assert_eq!(
+                consent_target(provider, &workspace, &env).unwrap(),
+                expected,
+                "{provider:?}"
+            );
+        }
     }
 
     #[test]
