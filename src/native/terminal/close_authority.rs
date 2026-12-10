@@ -91,51 +91,17 @@ pub(in crate::native) enum OwnerReading {
     Recorded(Box<NativeSessionOwner>),
 }
 
-/// The Owner record the close transaction read after claiming the handle, as the close checks
-/// it before it acts: the record must still be the one the transaction read, and the POSIX owner
-/// teardown stops only its owner. Under the lifecycle lock only a writer that ignores the lock
-/// can change it, and the close then refuses and keeps the handle.
+/// What the close transaction's read of the Owner record found, to tell whether the record has
+/// changed since. Under the lifecycle lock only a writer that ignores the lock can change it.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(in crate::native) struct AcquiredOwner {
-    found: crate::native::session::owner::Found,
-    #[cfg_attr(windows, allow(dead_code))]
-    owner: Option<NativeSessionOwner>,
-}
+pub(in crate::native) struct AcquiredOwner(crate::native::session::owner::Found);
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl AcquiredOwner {
-    fn of(reading: &crate::native::session::owner::Reading) -> Self {
-        Self {
-            found: reading.found().clone(),
-            owner: match &reading.record {
-                crate::native::session::owner::OwnerRecord::Recorded(recorded) => {
-                    Some(recorded.owner.clone())
-                }
-                _ => None,
-            },
-        }
-    }
-
-    fn changed() -> anyhow::Error {
-        crate::native::session::close::CloseRecordChanged("owner record").into()
-    }
-
     /// The record at `directory` is still the one the transaction read.
-    fn unchanged(&self, directory: &Path) -> Result<()> {
-        let now = crate::native::session::owner::reading(&Reader::open_unchecked(directory));
-        if *now.found() != self.found {
-            return Err(Self::changed());
-        }
-        Ok(())
-    }
-
-    /// `owner`, as an owner stop attested it, is the owner of the record the transaction read.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn names(&self, owner: &NativeSessionOwner) -> Result<()> {
-        if self.owner.as_ref() != Some(owner) {
-            return Err(Self::changed());
-        }
-        Ok(())
+    fn unchanged(&self, directory: &Path) -> bool {
+        *crate::native::session::owner::reading(&Reader::open_unchecked(directory)).found()
+            == self.0
     }
 }
 
@@ -277,38 +243,48 @@ impl<'a> Production<'a> {
         self
     }
 
-    /// The Owner record as the close transaction read it after claiming the handle: the
-    /// decision consults it, and the close checks it before acting (`authority`). An adapter
-    /// given none reads the session directory when the decision first consults the Owner, and
-    /// checks nothing.
+    /// The adapter of a close: its cause, and the Owner record as the close transaction read it
+    /// after claiming the handle, which the decision consults. An adapter built with `new` has
+    /// none, and reads the session directory when the decision first consults the Owner.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(in crate::native) fn with_owner_reading(
-        mut self,
+    pub(in crate::native) fn closing(
+        directory: &'a Path,
+        expected_session_id: &'a str,
+        session: &'a TerminalSession,
+        cause: CloseCause,
+        deadline: Instant,
         reading: crate::native::session::owner::Reading,
     ) -> Self {
-        self.acquired = Some(AcquiredOwner::of(&reading));
-        *self.owner.borrow_mut() = Some(reading.into());
-        self
+        let mut production =
+            Self::new(directory, expected_session_id, session, deadline).for_cause(cause);
+        production.acquired = Some(AcquiredOwner(reading.found().clone()));
+        *production.owner.borrow_mut() = Some(reading.into());
+        production
     }
 
     /// What the close acts on: the decision over `observation` (this adapter, or a test's
-    /// observation over it), refused if the Owner record is no longer the one the close
-    /// transaction read.
+    /// observation over it). If the Owner record is no longer the one the close transaction
+    /// read, the close decides again over the current record, as a decision that reads the
+    /// record where it consults it would.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(in crate::native) fn authority(
         &self,
         observation: &dyn CloseObservation,
     ) -> Result<TerminalCloseAuthority> {
-        let authority = decide(
-            observation,
-            self.expected_session_id,
-            self.session,
-            self.deadline,
-        )?;
-        if let Some(acquired) = &self.acquired {
-            acquired.unchanged(self.directory)?;
+        let decide = || {
+            decide(
+                observation,
+                self.expected_session_id,
+                self.session,
+                self.deadline,
+            )
+        };
+        let authority = decide()?;
+        match &self.acquired {
+            // The reading was taken; the second decision reads the directory.
+            Some(acquired) if !acquired.unchanged(self.directory) => decide(),
+            _ => Ok(authority),
         }
-        Ok(authority)
     }
 
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -864,23 +840,16 @@ pub(in crate::native) fn close_owned_surface(
         session.verify_managed_session(id)?;
         return Err(os.unavailable(session.kind));
     }
-    let observation = Production::new(directory, id, session, deadline).for_cause(cause);
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let observation = observation.with_owner_reading(owner);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let _ = owner;
+    let observation = Production::closing(directory, id, session, cause, deadline, owner);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return observation.close_posix_surface();
     #[cfg(windows)]
-    return close_windows_owned_surface_with(
-        || observation.authority(&observation),
-        terminal::windows_installed(),
-        directory,
-        session,
-        deadline,
-    );
+    return observation.close_windows_surface(&observation, terminal::windows_installed());
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
+        let _ = owner;
+        let observation = Production::new(directory, id, session, deadline).for_cause(cause);
         let authority = decide(&observation, id, session, deadline)?;
         if authority == TerminalCloseAuthority::Absent {
             return Ok(terminal::CloseOutcome::Missing.into());
@@ -955,34 +924,27 @@ pub(in crate::native) fn close_windows_owned_surface_with(
     Ok(terminal::CloseOutcome::Missing.into())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(windows)]
 impl Production<'_> {
-    /// The owner teardown that `OwnerTeardown` grants on macOS and Linux. It stops only the
-    /// owner of the record the close transaction read, at each attestation of the stop.
-    pub(in crate::native::terminal) fn owner_teardown(
+    /// The Windows close: the authority over `observation` (this adapter, or a test's
+    /// observation over it), dispatched through `adapters`.
+    pub(in crate::native) fn close_windows_surface(
         &self,
-        mut attest: impl FnMut() -> Result<(
-            NativeSessionOwner,
-            terminal::ownership::NativeProcessIdentity,
-        )>,
-        stop: impl FnOnce(u32) -> Result<()>,
+        observation: &dyn CloseObservation,
+        adapters: &dyn terminal::windows_dispatch::Adapters,
     ) -> Result<terminal::CloseResult> {
-        teardown_absent_owner_with(
-            &Store::open_unchecked(self.directory),
-            self.expected_session_id,
+        close_windows_owned_surface_with(
+            || self.authority(observation),
+            adapters,
+            self.directory,
             self.session,
-            || {
-                let attested = attest()?;
-                if let Some(acquired) = &self.acquired {
-                    acquired.names(&attested.0)?;
-                }
-                Ok(attested)
-            },
-            stop,
             self.deadline,
         )
     }
+}
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Production<'_> {
     pub(in crate::native::terminal) fn close_posix_surface(&self) -> Result<terminal::CloseResult> {
         let Self {
             directory,
@@ -991,19 +953,16 @@ impl Production<'_> {
             deadline,
             ..
         } = *self;
-        close_owned_surface_with(
-            || self.authority(self),
+        self.close_posix_surface_over(
+            self,
             || {
                 #[cfg(test)]
                 self.require_installed_observation("tear down the owner");
-                self.owner_teardown(
-                    || verified_posix_terminal_owner(directory, id, session, None),
-                    |group| {
-                        terminate_owned_foreground_group_until(group, deadline).context(
-                            "could not confirm disappearance of the absent surface owner's group",
-                        )
-                    },
-                )
+                verified_posix_terminal_owner(directory, id, session, None)
+            },
+            |group| {
+                terminate_owned_foreground_group_until(group, deadline)
+                    .context("could not confirm disappearance of the absent surface owner's group")
             },
             |close| {
                 terminal::posix::close_owned_session(
@@ -1015,7 +974,36 @@ impl Production<'_> {
                     deadline,
                 )
             },
-            deadline,
+        )
+    }
+
+    /// The macOS and Linux close: the authority over `observation` (this adapter, or a test's
+    /// observation over it), dispatched to the owner teardown, with the owner's attestation and
+    /// its group stop given, or to `close_surface`.
+    pub(in crate::native::terminal) fn close_posix_surface_over(
+        &self,
+        observation: &dyn CloseObservation,
+        attest: impl FnMut() -> Result<(
+            NativeSessionOwner,
+            terminal::ownership::NativeProcessIdentity,
+        )>,
+        stop: impl FnOnce(u32) -> Result<()>,
+        close_surface: impl FnOnce(OwnedSurfaceClose) -> Result<CloseOutcome>,
+    ) -> Result<terminal::CloseResult> {
+        close_owned_surface_with(
+            || self.authority(observation),
+            || {
+                teardown_absent_owner_with(
+                    &Store::open_unchecked(self.directory),
+                    self.expected_session_id,
+                    self.session,
+                    attest,
+                    stop,
+                    self.deadline,
+                )
+            },
+            close_surface,
+            self.deadline,
         )
     }
 }

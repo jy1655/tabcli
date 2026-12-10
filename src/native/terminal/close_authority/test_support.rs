@@ -232,6 +232,29 @@ impl<'a> TestObservation<'a> {
         }
     }
 
+    /// Record-backed, over the production adapter of a close (`Production::closing`): its cause
+    /// and the Owner record as the close transaction read it.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(in crate::native) fn on_close(
+        directory: &'a Path,
+        expected_session_id: &'a str,
+        session: &'a TerminalSession,
+        cause: super::CloseCause,
+        deadline: Instant,
+        reading: crate::native::session::owner::Reading,
+    ) -> Self {
+        let mut observation = Self::empty(Some(Production::closing(
+            directory,
+            expected_session_id,
+            session,
+            cause,
+            deadline,
+            reading,
+        )));
+        observation.cause = cause;
+        observation
+    }
+
     /// Record-backed: every member that the test does not inject reads the session
     /// directory or observes the system exactly as production does.
     pub(in crate::native) fn on_records(
@@ -348,42 +371,32 @@ impl<'a> TestObservation<'a> {
         self
     }
 
-    /// Record-backed: the Owner record as the close transaction read it, handed to the
-    /// production adapter as `close_owned_surface` hands it over. The decision consults it, and
-    /// `authority` checks it.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(in crate::native) fn with_owner_reading(
-        mut self,
-        reading: crate::native::session::owner::Reading,
-    ) -> Self {
-        let production = self
-            .production
-            .take()
-            .expect("an Owner reading is handed to a Record-backed observation");
-        self.production = Some(production.with_owner_reading(reading));
-        self
-    }
-
-    /// What production acts on: the decision over this observation, checked by the production
-    /// adapter against the Owner reading it was handed.
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(in crate::native) fn authority(&self) -> Result<TerminalCloseAuthority> {
-        self.production("authority").authority(self)
-    }
-
-    /// The production adapter's owner teardown, with the owner's attestation and the group stop
-    /// injected.
+    /// The production adapter's macOS and Linux close over this observation, with the owner's
+    /// attestation, its group stop and the surface close injected.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(in crate::native) fn owner_teardown(
+    pub(in crate::native) fn close_posix(
         &self,
         attest: impl FnMut() -> Result<(
             NativeSessionOwner,
             crate::native::terminal::ownership::NativeProcessIdentity,
         )>,
         stop: impl FnOnce(u32) -> Result<()>,
+        close_surface: impl FnOnce(
+            crate::native::terminal::posix::OwnedSurfaceClose,
+        ) -> Result<crate::native::terminal::CloseOutcome>,
     ) -> Result<crate::native::terminal::CloseResult> {
-        self.production("owner-teardown")
-            .owner_teardown(attest, stop)
+        self.production("close")
+            .close_posix_surface_over(self, attest, stop, close_surface)
+    }
+
+    /// The production adapter's Windows close over this observation, through `adapters`.
+    #[cfg(windows)]
+    pub(in crate::native) fn close_windows(
+        &self,
+        adapters: &dyn crate::native::terminal::windows_dispatch::Adapters,
+    ) -> Result<crate::native::terminal::CloseResult> {
+        self.production("close")
+            .close_windows_surface(self, adapters)
     }
 
     /// The Owner record as the close transaction read it, handed over when the decision first

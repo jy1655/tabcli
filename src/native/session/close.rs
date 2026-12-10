@@ -815,9 +815,8 @@ fn restore_terminal_handle(closing_path: &Path, terminal_path: &Path) -> Result<
         })
 }
 
-/// A Record changed under the close: a writer that ignores the lifecycle lock replaced it.
 #[derive(Debug)]
-pub(in crate::native) struct CloseRecordChanged(pub(in crate::native) &'static str);
+struct CloseRecordChanged(&'static str);
 
 impl std::fmt::Display for CloseRecordChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

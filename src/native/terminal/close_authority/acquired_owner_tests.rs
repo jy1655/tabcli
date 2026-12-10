@@ -1,9 +1,10 @@
-// The close acts only on the Owner record its transaction read after claiming the handle. Each
-// row runs the real close transaction (`close_for_cause`), hands the closer's reading to the
-// production adapter, decides and checks through it (`authority`), and acts through the
-// production dispatch over recording actions. A writer that ignores the lifecycle lock replaces
-// the record at the closer's entry: after the transaction's read and before the decision first
-// consults the Owner.
+// The close decision judges the Owner record that the close transaction read after claiming the
+// handle, and decides again over the current record if a writer that ignores the lifecycle lock
+// changed it. Each row runs the real close transaction (`close_for_cause`) and the production
+// close adapter (`TestObservation::on_close`, which builds it as `close_owned_surface` does) and
+// its dispatch (`close_windows` and `close_posix`), with only the system observations and the
+// external actions scripted. `base-equivalence.md` in the router's reports compares every row
+// with the same sequence on `03fcb69`.
 use super::test_support::{Call, Show, TestObservation};
 use super::*;
 use crate::native::process_identity::{Attested, Gone};
@@ -13,7 +14,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 const ID: &str = "session-test";
-const CHANGED: &str = "owner record changed during close. Retry to use the current records";
 
 fn owner() -> NativeSessionOwner {
     NativeSessionOwner {
@@ -64,6 +64,22 @@ fn live() -> OwnerAttestation {
     }
 }
 
+fn kind() -> terminal::TerminalKind {
+    if cfg!(windows) {
+        terminal::TerminalKind::WindowsConsole
+    } else {
+        terminal::TerminalKind::Ghostty
+    }
+}
+
+/// The ordinary close's refusal of a present surface without a verified owner.
+fn still_present(kind: terminal::TerminalKind) -> String {
+    format!(
+        "The recorded {} surface is still present. End it, then run `tabcli close-session {ID} --explicit` again.",
+        kind.display_name()
+    )
+}
+
 /// A session directory named after the session, with its handle, status, launch record and
 /// Owner record, as the close transaction finds them.
 fn session(
@@ -112,11 +128,12 @@ impl terminal::windows_dispatch::Adapters for Actions {
     }
 }
 
-/// `close-session --explicit` through the transaction. At the closer's entry `replace` writes
-/// what a lock-ignoring writer would; the decision observes an owner's process as `observe`
-/// answers for it, and the surface as present.
+/// A close through the transaction for `cause`. At the closer's entry `replace` writes what a
+/// lock-ignoring writer would; the decision observes an owner's process as `observe` answers
+/// for it, and the surface as present.
 fn close(
     directory: &Path,
+    cause: CloseCause,
     replace: impl Fn(&Store),
     observe: impl Fn(&NativeSessionOwner) -> OwnerAttestation,
     trace: &RefCell<Vec<Call>>,
@@ -127,75 +144,79 @@ fn close(
     crate::native::session::close::close_for_cause(
         &store,
         None,
-        CloseCause::Explicit,
+        cause,
         deadline,
         |_| live(),
         |surface, reading| {
             replace(&store);
-            let observation = TestObservation::on_records(directory, ID, surface, deadline)
-                .with_trace(trace)
-                .with_owner_reading(reading)
-                .with_owner_record(&observe)
-                .with_presence(|| Ok(true))
-                .with_proof(|| bail!("injected full ownership proof failure"));
+            let observation =
+                TestObservation::on_close(directory, ID, surface, cause, deadline, reading)
+                    .with_trace(trace)
+                    .with_owner_record(&observe)
+                    .with_presence(|| Ok(true))
+                    .with_proof(|| bail!("injected full ownership proof failure"));
             #[cfg(windows)]
             {
-                let observation = observation.with_console_owner(|owner| observe(owner).process);
-                close_windows_owned_surface_with(
-                    || observation.authority(),
-                    actions,
-                    directory,
-                    surface,
-                    deadline,
-                )
+                observation
+                    .with_console_owner(|owner| observe(owner).process)
+                    .close_windows(actions)
             }
             #[cfg(target_os = "macos")]
             {
-                let observation = observation
+                observation
                     .with_evidence(terminal::close_evidence(surface.kind))
                     .with_pid_alive(|_| false)
                     .with_group_gone(|_| Ok(true))
-                    .with_attest(|| bail!("injected re-verification failure"));
-                close_owned_surface_with(
-                    || observation.authority(),
-                    || {
-                        actions.0.borrow_mut().push("owner teardown".into());
-                        Ok(terminal::CloseOutcome::Missing.into())
-                    },
-                    |close| {
-                        actions.0.borrow_mut().push(
-                            match close {
-                                terminal::posix::OwnedSurfaceClose::LiveOwner => "live-owner close",
-                                terminal::posix::OwnedSurfaceClose::SurfaceOnly => {
-                                    "surface-only close"
+                    .with_attest(|| bail!("injected re-verification failure"))
+                    .close_posix(
+                        || bail!("no owner teardown"),
+                        |_| panic!("no owner teardown"),
+                        |close| {
+                            actions.0.borrow_mut().push(
+                                match close {
+                                    terminal::posix::OwnedSurfaceClose::LiveOwner => {
+                                        "live-owner close"
+                                    }
+                                    terminal::posix::OwnedSurfaceClose::SurfaceOnly => {
+                                        "surface-only close"
+                                    }
+                                    terminal::posix::OwnedSurfaceClose::CreatedSurface(_) => {
+                                        "creation-record close"
+                                    }
                                 }
-                                terminal::posix::OwnedSurfaceClose::CreatedSurface(_) => {
-                                    "creation-record close"
-                                }
-                            }
-                            .into(),
-                        );
-                        Ok(terminal::CloseOutcome::Closed)
-                    },
-                    deadline,
-                )
+                                .into(),
+                            );
+                            Ok(terminal::CloseOutcome::Closed)
+                        },
+                    )
             }
         },
     )
 }
 
-// Asserts the refusal: the changed record's error, no action, and the handle as it was.
+/// The Owner records the decisions consulted, in order.
+fn owners_read(trace: &RefCell<Vec<Call>>) -> Vec<String> {
+    trace
+        .borrow()
+        .iter()
+        .filter(|call| call.name == "read-owner")
+        .map(|call| call.result.clone())
+        .collect()
+}
+
+// A refusal: no action, and the handle as it was.
 fn assert_refused(
     directory: &Path,
     handle: &Option<Vec<u8>>,
     result: Result<terminal::CloseOutcome>,
+    expected: &str,
     actions: &Actions,
     label: &str,
 ) {
     let store = Store::open_unchecked(directory);
     assert_eq!(
         result.map_err(|error| format!("{error:#}")),
-        Err(CHANGED.to_owned()),
+        Err(expected.to_owned()),
         "{label}: {:?}",
         actions.0.borrow()
     );
@@ -205,28 +226,16 @@ fn assert_refused(
         handle,
         "{label}"
     );
-    assert!(
-        store
-            .record(CoreRecord::TerminalClosing)
-            .bytes()
-            .unwrap()
-            .is_none(),
-        "{label}"
-    );
 }
 
-// A failed start whose recorded owner has exited, with its surface present. The transaction
-// reads the record bound to this session; a writer then binds it to another session. The
-// decision judges the record it was handed (the owner gone, the startup surface alone), and the
-// close refuses because the record changed, before any action.
+// A failed start whose recorded owner has exited, its surface present. After the transaction
+// read the record, a writer binds it to another session. The decision judges the record it was
+// handed (the owner gone: the startup surface alone), finds the record changed, and decides
+// again over the replacement, which verifies no owner: the present surface refuses the close.
 #[test]
-fn a_failed_start_closes_nothing_when_its_owner_record_changed_after_the_read() {
-    #[cfg(windows)]
-    let kind = terminal::TerminalKind::WindowsConsole;
-    #[cfg(target_os = "macos")]
-    let kind = terminal::TerminalKind::Ghostty;
+fn a_failed_start_whose_owner_record_changed_after_the_read_is_decided_on_the_replacement() {
     let (_root, directory, _) = session(
-        kind,
+        kind(),
         &owner(),
         SessionState::Failed,
         Some(launch::Phase::Spawning),
@@ -239,68 +248,104 @@ fn a_failed_start_closes_nothing_when_its_owner_record_changed_after_the_read() 
     let actions = Actions::default();
     let result = close(
         &directory,
+        CloseCause::Explicit,
         |store| store.write_owner(&foreign()).unwrap(),
-        |observed| {
-            assert_eq!(
-                observed,
-                &owner(),
-                "the decision observes the record it was handed"
-            );
-            exited()
-        },
+        |_| exited(),
         &trace,
         &actions,
     );
-    assert_refused(&directory, &handle, result, &actions, "failed start");
-    // The decision consulted the record the transaction read, not the replacement.
-    assert!(
-        trace
-            .borrow()
-            .contains(&Call::new("read-owner", &owner().show())),
-        "{:?}",
-        trace.borrow()
+    assert_refused(
+        &directory,
+        &handle,
+        result,
+        &still_present(kind()),
+        &actions,
+        "failed start",
     );
+    assert_eq!(owners_read(&trace), [owner().show(), foreign().show()]);
+}
 
-    // The same close without the replacement grants the startup surface and reaches the
-    // dispatch.
+// The same failed start with its record unchanged, for each cause: the decision judges the
+// record it was handed, once, and grants the startup surface alone.
+#[test]
+fn a_failed_start_with_its_owner_record_unchanged_closes_its_startup_surface() {
+    for cause in [CloseCause::Explicit, CloseCause::Cleanup] {
+        let (_root, directory, _) = session(
+            kind(),
+            &owner(),
+            SessionState::Failed,
+            Some(launch::Phase::Spawning),
+        );
+        let trace = RefCell::new(Vec::new());
+        let actions = Actions::default();
+        let result = close(&directory, cause, |_| {}, |_| exited(), &trace, &actions);
+        #[cfg(windows)]
+        {
+            assert!(result.is_err(), "{cause:?}");
+            assert_eq!(*actions.0.borrow(), ["WindowsConsole adapter"], "{cause:?}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(result.unwrap(), terminal::CloseOutcome::Closed, "{cause:?}");
+            assert_eq!(*actions.0.borrow(), ["surface-only close"], "{cause:?}");
+        }
+        assert_eq!(owners_read(&trace), [owner().show()], "{cause:?}");
+    }
+}
+
+// A writer binds the record to another session before the handle is claimed: the transaction
+// reads the replacement after the claim, and the decision judges it once.
+#[test]
+fn a_record_changed_before_the_claim_is_the_one_the_close_judges() {
     let (_root, directory, _) = session(
-        kind,
+        kind(),
         &owner(),
         SessionState::Failed,
         Some(launch::Phase::Spawning),
     );
+    let handle = Store::open_unchecked(&directory)
+        .record(CoreRecord::Terminal)
+        .bytes()
+        .unwrap();
+    let trace = RefCell::new(Vec::new());
     let actions = Actions::default();
-    let result = close(
-        &directory,
-        |_| {},
-        |_| exited(),
-        &RefCell::new(Vec::new()),
-        &actions,
+    let path = directory.clone();
+    let result = crate::native::session::primitives::with_step_at(
+        "claiming the terminal handle for close",
+        move || {
+            Store::open_unchecked(&path)
+                .write_owner(&foreign())
+                .unwrap()
+        },
+        || {
+            close(
+                &directory,
+                CloseCause::Explicit,
+                |_| {},
+                |_| exited(),
+                &trace,
+                &actions,
+            )
+        },
     );
-    #[cfg(windows)]
-    {
-        assert!(result.is_err());
-        assert_eq!(*actions.0.borrow(), ["WindowsConsole adapter"]);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        assert_eq!(result.unwrap(), terminal::CloseOutcome::Closed);
-        assert_eq!(*actions.0.borrow(), ["surface-only close"]);
-    }
+    assert_refused(
+        &directory,
+        &handle,
+        result,
+        &still_present(kind()),
+        &actions,
+        "changed before the claim",
+    );
+    assert_eq!(owners_read(&trace), [foreign().show()]);
 }
 
-// A close that resumes the exact close intent naming its exited owner: the record that intent
-// names is replaced before the decision consults it. The decision judges the record it was
-// handed, which the intent names, and the close refuses because the record changed.
+// A close that would resume the exact close intent naming its exited owner: the record the
+// intent names is replaced after the transaction read it. The second decision, over the
+// replacement, resumes nothing, and the present surface refuses the close.
 #[cfg(target_os = "macos")]
 #[test]
-fn an_exact_close_intent_closes_nothing_when_its_owner_record_changed_after_the_read() {
-    let (_root, directory, surface) = session(
-        terminal::TerminalKind::Ghostty,
-        &owner(),
-        SessionState::Ready,
-        None,
-    );
+fn an_exact_close_intent_whose_owner_record_changed_after_the_read_is_decided_on_the_replacement() {
+    let (_root, directory, surface) = session(kind(), &owner(), SessionState::Ready, None);
     let store = Store::open_unchecked(&directory);
     crate::native::session::close::record_terminal_close_intent(&store, ID, &surface, &owner())
         .unwrap();
@@ -309,93 +354,31 @@ fn an_exact_close_intent_closes_nothing_when_its_owner_record_changed_after_the_
     let actions = Actions::default();
     let result = close(
         &directory,
+        CloseCause::Explicit,
         |store| store.write_owner(&foreign()).unwrap(),
-        |observed| {
-            assert_eq!(
-                observed,
-                &owner(),
-                "the decision observes the record it was handed"
-            );
-            exited()
-        },
+        |_| exited(),
         &trace,
         &actions,
     );
-    assert_refused(&directory, &handle, result, &actions, "exact intent");
-    assert!(
-        trace
-            .borrow()
-            .contains(&Call::new("close-intent", "Ok(true)")),
-        "{:?}",
-        trace.borrow()
-    );
-}
-
-// A close that replays its teardown intent: the intent names the owner whose record the
-// transaction read, and is validated against that record, not the replacement. The decision
-// finds the owner exited and its group gone, and the close refuses because the record changed.
-#[cfg(target_os = "macos")]
-#[test]
-fn a_teardown_intent_is_judged_against_the_record_the_close_read() {
-    let (_root, directory, surface) = session(
-        terminal::TerminalKind::Ghostty,
-        &owner(),
-        SessionState::Ready,
-        None,
-    );
-    let store = Store::open_unchecked(&directory);
-    crate::native::session::close::record_terminal_teardown_intent(
-        &store,
-        ID,
-        &surface,
-        &owner(),
-        4242,
-        "owner teardown",
-    )
-    .unwrap();
-    let handle = store.record(CoreRecord::Terminal).bytes().unwrap();
-    let intent = store
-        .record(CoreRecord::TerminalCloseIntent)
-        .bytes()
-        .unwrap();
-    let trace = RefCell::new(Vec::new());
-    let actions = Actions::default();
-    let result = close(
+    assert_refused(
         &directory,
-        |store| store.write_owner(&foreign()).unwrap(),
-        |observed| {
-            assert_eq!(
-                observed,
-                &owner(),
-                "the decision observes the record it was handed"
-            );
-            exited()
-        },
-        &trace,
+        &handle,
+        result,
+        &still_present(kind()),
         &actions,
+        "exact intent",
     );
-    assert_refused(&directory, &handle, result, &actions, "teardown intent");
-    assert_eq!(
-        store
-            .record(CoreRecord::TerminalCloseIntent)
-            .bytes()
-            .unwrap(),
-        intent
-    );
-    assert!(
-        trace.borrow().iter().any(|call| call.name == "group-gone"),
-        "{:?}",
-        trace.borrow()
-    );
+    assert_eq!(owners_read(&trace), [owner().show(), foreign().show()]);
 }
 
 // The live owner A of a Terminal.app session whose app incarnation has ended is replaced by
-// another valid, live owner B bound to the same session. The decision judges A: its ended app
-// proves the surface absent, and the fresh re-verification passes for B. The close refuses
-// because the record changed: it records no teardown intent and stops no group.
+// another valid, live owner B bound to the same session. The decision judges A (its ended app
+// proves the surface absent) and selects the owner teardown, then finds the record changed and
+// decides again over B: B's app runs, the proof fails and the surface is present, so the close
+// keeps the proof's error and stops nothing.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_teardown_stops_no_owner_when_the_owner_record_changed_after_the_read() {
+fn a_teardown_whose_owner_record_changed_after_the_read_is_decided_on_the_replacement() {
     use terminal::ownership::{MacTerminalAppIdentity, NativeProcessIdentity, ProcessBirth};
     use terminal::posix_ownership::{ProcessReads, verified_posix_terminal_owner_with};
     let app = |pid, start_seconds| MacTerminalAppIdentity {
@@ -417,7 +400,7 @@ fn a_teardown_stops_no_owner_when_the_owner_record_changed_after_the_read() {
         terminal_app: Some(app(457, 200)),
         ..owner()
     };
-    let (_root, directory, surface) = session(
+    let (_root, directory, _) = session(
         terminal::TerminalKind::AppleTerminal,
         &a,
         SessionState::Ready,
@@ -442,7 +425,6 @@ fn a_teardown_stops_no_owner_when_the_owner_record_changed_after_the_read() {
                 birth: ProcessBirth::Macos(1_790_000_001, 42),
             }
         } else {
-            assert_eq!(pid, 4000, "the re-verification reads B and its shell");
             NativeProcessIdentity {
                 pid,
                 parent_pid: 1,
@@ -459,6 +441,7 @@ fn a_teardown_stops_no_owner_when_the_owner_record_changed_after_the_read() {
         tty_device: &tty_device,
     };
     let stops = RefCell::new(Vec::new());
+    let trace = RefCell::new(Vec::new());
     let deadline = crate::native::session::close::budget::close_deadline();
     let result = crate::native::session::close::close_for_cause(
         &store,
@@ -471,32 +454,27 @@ fn a_teardown_stops_no_owner_when_the_owner_record_changed_after_the_read() {
             let verify = || {
                 verified_posix_terminal_owner_with(&directory, ID, surface, None, reads).map(|_| ())
             };
-            let observation = TestObservation::on_records(&directory, ID, surface, deadline)
-                .with_owner_reading(reading)
-                .with_evidence(&evidence)
-                .with_owner_record(|observed| {
-                    assert_eq!(
-                        observed, &a,
-                        "the decision observes the record it was handed"
-                    );
-                    live()
-                })
-                .with_proof(|| panic!("an ended app grants no ownership proof"))
-                .with_presence(|| panic!("an ended app proves the surface absent"))
-                .with_attest(verify);
-            close_owned_surface_with(
-                || observation.authority(),
-                || {
-                    observation.owner_teardown(
-                        || verified_posix_terminal_owner_with(&directory, ID, surface, None, reads),
-                        |group| {
-                            stops.borrow_mut().push(group);
-                            Ok(())
-                        },
-                    )
-                },
-                |_| panic!("a teardown sends no surface close"),
+            TestObservation::on_close(
+                &directory,
+                ID,
+                surface,
+                CloseCause::Explicit,
                 deadline,
+                reading,
+            )
+            .with_trace(&trace)
+            .with_evidence(&evidence)
+            .with_owner_record(|_| live())
+            .with_proof(|| bail!("injected full ownership proof failure"))
+            .with_presence(|| Ok(true))
+            .with_attest(verify)
+            .close_posix(
+                || verified_posix_terminal_owner_with(&directory, ID, surface, None, reads),
+                |group| {
+                    stops.borrow_mut().push(group);
+                    Ok(())
+                },
+                |_| panic!("a refused teardown sends no surface close"),
             )
         },
     );
@@ -506,14 +484,10 @@ fn a_teardown_stops_no_owner_when_the_owner_record_changed_after_the_read() {
         "stopped {:?}: {result:?}",
         stops.borrow()
     );
-    assert_eq!(result, Err(CHANGED.to_owned()));
-    assert!(
-        store
-            .record(CoreRecord::TerminalCloseIntent)
-            .bytes()
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        result,
+        Err("injected full ownership proof failure".to_owned())
     );
+    assert_eq!(owners_read(&trace), [a.show(), b.show()]);
     assert_eq!(store.record(CoreRecord::Terminal).bytes().unwrap(), handle);
-    let _ = surface;
 }

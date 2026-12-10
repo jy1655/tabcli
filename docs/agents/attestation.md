@@ -41,9 +41,8 @@
 - Only an explicit close ends a live attested owner whose surface is proven absent, on every OS.
   The cleanup after a refused reopen keeps the ownership proof's error and the handle.
 - The close decision judges the owner record that the close transaction read after claiming the
-  handle. The close acts only while the record is still that one: a record that a writer ignoring
-  the lifecycle lock changed refuses the close and keeps the handle, and the macOS and Linux owner
-  teardown stops only that record's owner.
+  handle. If, once decided, the record is no longer that one (a writer that ignores the lifecycle
+  lock changed it), the close decides again over the record then present.
 - An owned Windows console close whose root has ended (exited, or its PID reused) reads and
   attests the bound owner record again after the close decision: a live incarnation is the
   console's presence and the close goes on through it, a gone one (including one whose PID is

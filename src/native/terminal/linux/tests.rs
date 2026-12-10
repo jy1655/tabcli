@@ -609,3 +609,77 @@ fn shell_and_host_birth_wires_round_trip_without_reinterpreting_legacy_birth() {
         ProcessObservation::Gone(Gone::Reused(_))
     ));
 }
+
+// A tmux close decides from the server it created, and consults no Owner. A writer that ignores
+// the lifecycle lock records an owner after the close transaction read none: the close decides
+// again, from the same server, and closes the live server's session or settles a gone one.
+#[test]
+fn a_tmux_close_decides_from_its_server_whatever_the_owner_record_becomes() {
+    use super::super::CloseOutcome;
+    use super::super::close_authority::{CloseCause, test_support::TestObservation};
+    use std::cell::RefCell;
+    const ID: &str = "session-test";
+    for (server, expected) in [
+        (
+            ProcessObservation::Live(Attested::Incarnation),
+            CloseOutcome::Closed,
+        ),
+        (
+            ProcessObservation::Gone(Gone::Exited),
+            CloseOutcome::Missing,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(ID);
+        std::fs::create_dir(&directory).unwrap();
+        let store = Store::open_unchecked(&directory);
+        update_status(&directory, SessionState::Ready, None, None).unwrap();
+        let surface = TerminalSession::new(super::super::TerminalKind::Tmux, "pane".into())
+            .with_binding(Some(ID.into()));
+        store
+            .record(CoreRecord::Terminal)
+            .write_json(&surface)
+            .unwrap();
+        let closes = RefCell::new(Vec::new());
+        let deadline = close::budget::close_deadline();
+        let outcome = close::close_for_cause(
+            &store,
+            None,
+            CloseCause::Explicit,
+            deadline,
+            |_| panic!("no owner is recorded for Repair"),
+            |surface, reading| {
+                store
+                    .write_owner(&NativeSessionOwner {
+                        managed_session_id: Some(ID.into()),
+                        ..owner()
+                    })
+                    .unwrap();
+                TestObservation::on_close(
+                    &directory,
+                    ID,
+                    surface,
+                    CloseCause::Explicit,
+                    deadline,
+                    reading,
+                )
+                .with_created_host(|| Ok(Some(server.clone())))
+                .close_posix(
+                    || panic!("a tmux close stops no owner"),
+                    |_| panic!("a tmux close stops no owner"),
+                    |close| {
+                        closes.borrow_mut().push(format!("{close:?}"));
+                        Ok(CloseOutcome::Closed)
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            closes.borrow().len(),
+            usize::from(expected == CloseOutcome::Closed)
+        );
+        assert_eq!(store.status().unwrap().state, SessionState::Closed);
+    }
+}

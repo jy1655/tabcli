@@ -1694,13 +1694,14 @@ fn explicit_close_of_a_retained_console_preserves_the_gone_owner_diagnosis() {
 
 // The close transaction hands `close_owned_surface` the Owner record it read after claiming the
 // handle. A writer that ignores the lifecycle lock binds that record to another session at the
-// closer's entry: the production close decides on the record it was handed (an ended owner of a
-// retained console whose root has ended) and refuses because the record changed. The tab host is
-// not ended, and the handle stays.
+// closer's entry. The production close first decides on the record it was handed (an ended owner
+// of a retained console whose root has ended), finds the record changed, and decides again over
+// the replacement, which names no owner of this session: the console's absence settles the close
+// without the ended owner's diagnosis, as a decision that read the replacement would.
 #[test]
-fn a_production_close_refuses_an_owner_record_changed_after_its_transaction_read_it() {
+fn a_production_close_decides_again_over_an_owner_record_changed_after_its_transaction_read_it() {
     use crate::native::session::{
-        CoreRecord, SessionState, Store, close, owner::attest_owner,
+        SessionState, Store, close, owner::attest_owner,
         test_support::lifecycle::write_owned_terminal_state,
     };
     use crate::native::terminal::{
@@ -1726,9 +1727,8 @@ fn a_production_close_refuses_an_owner_record_changed_after_its_transaction_read
         ..Default::default()
     };
     store.write_owner(&owner).unwrap();
-    let handle = store.record(CoreRecord::Terminal).bytes().unwrap();
     let budget = close::budget::close_deadline();
-    let error = close::close_for_cause(
+    let outcome = close::close_for_cause(
         &store,
         None,
         CloseCause::Explicit,
@@ -1744,14 +1744,11 @@ fn a_production_close_refuses_an_owner_record_changed_after_its_transaction_read
             close_owned_surface(&path, id, surface, CloseCause::Explicit, budget, reading)
         },
     )
-    .unwrap_err();
-    assert_eq!(
-        format!("{error:#}"),
-        "owner record changed during close. Retry to use the current records"
-    );
-    assert_eq!(store.record(CoreRecord::Terminal).bytes().unwrap(), handle);
-    assert!(host.try_wait().unwrap().is_none(), "the tab host was ended");
-    assert_ne!(store.status().unwrap().state, SessionState::Closed);
+    .unwrap();
+    assert_eq!(outcome, super::CloseOutcome::Missing);
+    assert_eq!(host.try_wait().unwrap().and_then(|s| s.code()), Some(0));
+    assert_eq!(store.status().unwrap().state, SessionState::Closed);
+    assert_eq!(store.closed_if_present().unwrap().unwrap().error, None);
 }
 
 #[test]
