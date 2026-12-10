@@ -2457,6 +2457,44 @@ fn cleanup_of_an_absent_live_herdr_terminal_never_selects_windows_teardown() {
     assert_eq!(fixture.mutations(), (0, 0));
 }
 
+// The macOS and Linux decision for the cleanup after a refused reopen, with a live attested
+// owner whose terminal the verified core reports absent. No command reaches it there today:
+// reopen is Claude's alone, and Claude admits it only on native Windows.
+#[cfg(unix)]
+#[test]
+fn posix_cleanup_of_an_absent_live_herdr_terminal_ends_the_owner() {
+    use crate::native::terminal::close_authority::{
+        TerminalCloseAuthority, decide, test_support::TestObservation,
+    };
+    use crate::native::terminal::posix;
+    let fixture = Fixture::new("ready", &complete_owner());
+    fixture.remove();
+    let surface = fixture.store().terminal().unwrap();
+    let deadline = later();
+    let adapters = Adapter::with_core(fixture.core.clone());
+    let observation = TestObservation::on_records(&fixture.directory, SESSION, &surface, deadline)
+        .with_cause(CloseCause::Cleanup)
+        .with_evidence(crate::native::terminal::close_evidence(TerminalKind::Herdr))
+        .with_posix_owner_live(|_| live_other())
+        .with_proof(|| {
+            posix::verify_surface(&adapters, &fixture.directory, &surface, None).map(|_| ())
+        })
+        .with_presence(|| {
+            posix::surface_present(
+                &adapters,
+                &fixture.directory,
+                &surface,
+                Duration::from_secs(1),
+            )
+        })
+        .with_attest(|| Ok(()));
+    assert_eq!(
+        decide(&observation, SESSION, &surface, deadline).unwrap(),
+        TerminalCloseAuthority::OwnerTeardown
+    );
+    assert_eq!(fixture.mutations(), (0, 0));
+}
+
 // The attestation reads the owner's birth, then its control identity.
 // When the birth matched but the control read finds no process at the PID, the owner exited:
 // the decision takes the creation record (with the diagnosis), instead of choosing the close
