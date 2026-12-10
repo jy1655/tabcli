@@ -1,5 +1,6 @@
 use crate::native::terminal::facts::{
-    CloseEvidenceChoice, LaunchHost, OwnerSurvival, PasteEnvelope, Registration, SurfaceFacts,
+    CloseEvidenceChoice, DirectoryAdmission, HostRunsAs, LaunchHost, OwnerSurvival, PasteEnvelope,
+    Registration, SurfaceFacts,
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -21,6 +22,12 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Some(crate::native::terminal::herdr::binding_names_this_host),
     )),
+    // The core starts the host as its own program, and `terminal.run` gives it the directory
+    // in JSON argv.
+    directory_admission: Some(DirectoryAdmission {
+        host_runs_as: HostRunsAs::Core,
+        given_as_text: true,
+    }),
     close_evidence: CloseEvidenceChoice::PresenceOnly,
     // `terminal.read` with no history lines returns the visible screen only.
     screen_read_refusal: None,

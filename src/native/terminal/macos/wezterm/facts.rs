@@ -1,5 +1,6 @@
 use crate::native::terminal::facts::{
-    CloseEvidenceChoice, LaunchHost, OwnerSurvival, PasteEnvelope, Registration, SurfaceFacts,
+    CloseEvidenceChoice, DirectoryAdmission, LaunchHost, OwnerSurvival, PasteEnvelope,
+    Registration, SurfaceFacts,
 };
 
 #[cfg(target_os = "macos")]
@@ -20,6 +21,8 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
         #[cfg(any(target_os = "linux", windows))]
         None,
     )),
+    // The host program's argv strings carry the directory as text.
+    directory_admission: Some(DirectoryAdmission::APPLICATION),
     close_evidence: CloseEvidenceChoice::PresenceOnlyWithOwnerlessContext,
     // WezTerm reads its screen through `get-text`; only the one-call dialog answer is missing.
     screen_read_refusal: None,

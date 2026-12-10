@@ -385,43 +385,10 @@ fn a_tmux_handoff_failure_is_logged_without_a_host_record() {
     );
 }
 
-// Every kind whose host runs the admission, and the Windows console, whose host does not.
-#[cfg(unix)]
-const KINDS: [TerminalKind; 8] = [
-    TerminalKind::Herdr,
-    TerminalKind::Tmux,
-    TerminalKind::Iterm2,
-    TerminalKind::WezTerm,
-    TerminalKind::AppleTerminal,
-    TerminalKind::Ghostty,
-    TerminalKind::Warp,
-    TerminalKind::WindowsConsole,
-];
-
-// The launch hosts whose admission the launcher runs before it opens a surface: the hosts
-// this platform runs, which run as this process's account (tmux), an account TAB does not
-// attest (the macOS applications) or the core's (Herdr, judged here only for what needs no
-// account, and by the adapter for the rest on the connection that creates the terminal). A
-// host this platform cannot run judges nothing, so an unsupported surface keeps its own
-// refusal.
-#[cfg(unix)]
-fn judged_by_the_launcher(kind: TerminalKind) -> bool {
-    match kind {
-        TerminalKind::Tmux => cfg!(target_os = "linux"),
-        TerminalKind::Iterm2
-        | TerminalKind::WezTerm
-        | TerminalKind::AppleTerminal
-        | TerminalKind::Ghostty
-        | TerminalKind::Warp => cfg!(target_os = "macos"),
-        TerminalKind::Herdr => true,
-        TerminalKind::WindowsConsole => false,
-    }
-}
-
-// The launcher's check is the host's own admission: it refuses exactly the directories that
-// admission refuses, with the host's reason, for a host this platform runs and whose account
-// is not another process's; any other kind is not judged here. (A read that fails other than
-// by the directory's absence is left to the host:
+// The launcher's check is the host's own admission: for every kind the launcher judges
+// (`judged_by_the_launcher`), it refuses exactly the directories that admission refuses, with
+// the host's reason; any other kind is not judged here. (A read that fails other than by the
+// directory's absence is left to the host:
 // `a_session_directory_the_launcher_cannot_read_is_left_to_the_launch_host`.)
 #[cfg(unix)]
 #[test]
@@ -447,13 +414,13 @@ fn the_launcher_refuses_exactly_what_the_launch_host_would_refuse() {
         &missing,
         Path::new("session-relative"),
     ] {
-        for kind in KINDS {
+        for kind in TerminalKind::ALL {
             let spec = BoundHostSpec {
                 name: kind.display_name(),
             };
             let host = run_bound_host(directory, &spec, |_| Ok(()));
             let launcher = refuse_before_launch(directory, kind);
-            if !judged_by_the_launcher(kind) {
+            if judged_by_the_launcher(kind).is_none() {
                 launcher.unwrap();
                 continue;
             }
@@ -504,7 +471,7 @@ fn a_session_directory_the_launcher_cannot_read_is_left_to_the_launch_host() {
         run_bound_host(&directory, &spec, |_| Ok(())).unwrap_err()
     );
     assert!(host.starts_with("no such Herdr launch directory"), "{host}");
-    for kind in KINDS {
+    for kind in TerminalKind::ALL {
         refuse_before_launch(&directory, kind).unwrap();
     }
     let own = HostAccount::of_uid(unsafe { libc::geteuid() });
@@ -641,4 +608,83 @@ fn a_session_directory_that_cannot_be_sent_as_text_is_refused_before_any_surface
             directory.display()
         )
     );
+}
+
+// A tmux pane host runs in a server this process starts, so the launcher judges its directory
+// for this process's account. A macOS terminal application's host runs as the application's
+// account, which TAB does not attest, and Herdr's host as its core's, so the launcher knows
+// neither account. iTerm2 stands for the five applications, which share one declaration. A
+// directory the test process creates is its own, so no directory fixture tells the judgments
+// apart.
+#[test]
+fn the_launcher_judges_tmux_for_this_process_and_applications_and_herdr_without_an_account() {
+    assert!(matches!(
+        judged_by_the_launcher(TerminalKind::Herdr),
+        Some(Judged::AccountUnknown)
+    ));
+    if cfg!(target_os = "linux") {
+        assert!(matches!(
+            judged_by_the_launcher(TerminalKind::Tmux),
+            Some(Judged::Own)
+        ));
+    }
+    if cfg!(target_os = "macos") {
+        assert!(matches!(
+            judged_by_the_launcher(TerminalKind::Iterm2),
+            Some(Judged::AccountUnknown)
+        ));
+    }
+}
+
+// A tmux pane host is given the exact bytes of its session directory, so a private directory
+// whose path is not Unicode text passes the launcher's admission for tmux; Herdr's host is
+// given text, so the same directory is refused for Herdr.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tmux_pane_host_is_given_the_bytes_of_a_directory_that_is_not_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join(std::ffi::OsStr::from_bytes(b"state-\xff"));
+    fs::create_dir(&parent).unwrap();
+    let directory = parent.join("session-bytes");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    refuse_before_launch(&directory, TerminalKind::Tmux).unwrap();
+    let refusal = refuse_before_launch(&directory, TerminalKind::Herdr).unwrap_err();
+    assert_eq!(
+        format!("{refusal:#}"),
+        format!(
+            "the Herdr launch host would refuse the session directory {}: Herdr launch directory is not Unicode text, which is how the launch host is given it",
+            directory.display()
+        )
+    );
+}
+
+// A macOS terminal application's host is given its session directory as text.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_application_is_given_its_directory_as_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/state-\xff/session-text"));
+    let refusal = refuse_before_launch(directory, TerminalKind::Iterm2).unwrap_err();
+    assert_eq!(
+        format!("{refusal:#}"),
+        format!(
+            "the iTerm2 launch host would refuse the session directory {}: iTerm2 launch directory is not Unicode text, which is how the launch host is given it",
+            directory.display()
+        )
+    );
+}
+
+// The launcher judges no kind this OS does not run, so that kind's surface keeps its own
+// refusal: even a session directory that does not exist passes the launcher's check.
+#[test]
+fn the_launcher_judges_no_kind_this_os_does_not_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("session-missing");
+    for kind in TerminalKind::ALL {
+        if !kind.supported_on_this_platform() {
+            refuse_before_launch(&missing, kind).unwrap();
+        }
+    }
 }

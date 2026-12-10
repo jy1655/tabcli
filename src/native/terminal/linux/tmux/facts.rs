@@ -1,5 +1,6 @@
 use crate::native::terminal::facts::{
-    CloseEvidenceChoice, OwnerSurvival, PasteEnvelope, Registration, SurfaceFacts,
+    CloseEvidenceChoice, DirectoryAdmission, HostRunsAs, OwnerSurvival, PasteEnvelope,
+    Registration, SurfaceFacts,
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -19,6 +20,12 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
     host_command: "native-tmux-host",
     // The pane runs its own host (`native-tmux-host`), not the macOS launch host.
     launch_host: None,
+    // The pane host runs in the server this process starts, and its argv carries the
+    // directory's exact bytes.
+    directory_admission: Some(DirectoryAdmission {
+        host_runs_as: HostRunsAs::ThisProcess,
+        given_as_text: false,
+    }),
     close_evidence: CloseEvidenceChoice::BridgeCreatedHost,
     // `capture-pane -p` reads the pane's visible screen.
     screen_read_refusal: None,

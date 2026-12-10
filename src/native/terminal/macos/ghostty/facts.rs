@@ -1,5 +1,6 @@
 use crate::native::terminal::facts::{
-    CloseEvidenceChoice, OwnerSurvival, PasteEnvelope, Registration, SurfaceFacts,
+    CloseEvidenceChoice, DirectoryAdmission, OwnerSurvival, PasteEnvelope, Registration,
+    SurfaceFacts,
 };
 
 pub(in crate::native) const REGISTRATION: Registration = Registration {
@@ -12,6 +13,8 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
     },
     host_command: "native-ghostty-host",
     launch_host: None,
+    // The host frame carries the directory as UTF-8 text.
+    directory_admission: Some(DirectoryAdmission::APPLICATION),
     close_evidence: CloseEvidenceChoice::PresenceOnly,
     screen_read_refusal: Some("Ghostty's scripting dictionary exposes no screen text"),
     guarded_input_refusal: Some("managed dialog input unsupported for this terminal"),

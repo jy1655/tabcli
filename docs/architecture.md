@@ -284,8 +284,10 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   supplies control proof or ordinary dead-owner Surface authority.
   Each terminal kind is registered once: its portable `facts.rs` declares its surface facts,
   host command, whether its launch runs the launch host, owner survival, close-evidence choice, refusal
-  messages for screen reads and guarded dialog input and, where used, its binding facts. The
-  shared lookups (`facts`, `close_evidence`, `host`, the command table) read that registration.
+  messages for screen reads and guarded dialog input, how its bound host admits the Session
+  directory (the account the host runs as, and whether it is given the directory as text) and,
+  where used, its binding facts. The shared lookups (`facts`, `close_evidence`, `host`,
+  `bound_host`, the command table) read that registration.
   Command parsing and historical `launch-host.json` reads use the portable launch-host form.
   The local handoff uses bash for Linux Herdr, PowerShell for Windows Herdr, and shell
   environment capture for iTerm2, WezTerm and macOS Herdr. The installed
@@ -833,7 +835,9 @@ be verified, or whose record becomes unreadable after the close decision, keeps 
   Register the kind once: its `facts.rs` declares one `Registration` with the close facts,
   paste envelope and guarded-dialog capability (`SurfaceFacts`), the host command, whether its
   launch uses the portable launch-host form and its local `LaunchHost` handoff (including
-  the adapter's binding check), the close-evidence choice, the refusal message for each operation
+  the adapter's binding check), how its bound host admits the Session directory
+  (`DirectoryAdmission`: the account the host runs as, and whether it is given the directory as
+  text), the close-evidence choice, the refusal message for each operation
   the kind does not support and, where used, its `BindingFacts` diagnostics and budgets. `TerminalKind::registration` is the one
   exhaustive lookup on every build target; the shared lookups and the declared screen and
   guarded-key refusals of the POSIX and Windows dispatches read it, so the surface operations
