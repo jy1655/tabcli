@@ -162,7 +162,7 @@ fn listed_claude_workspace_with_its_own_git_file_preserves_exact_store_evidence(
 }
 
 // As a target of another provider's consent, a folder needs exact scope whether Claude's store
-// lists it or not: the nearest `.git` entry sets the scope, and a parent's refuses.
+// lists it or not: the nearest `.git` entry sets the scope, and a parent's keeps consent out.
 #[test]
 fn consent_target_requires_exact_scope_with_or_without_an_entry() {
     for listed in [false, true] {
@@ -173,8 +173,8 @@ fn consent_target_requires_exact_scope_with_or_without_an_entry() {
         }
         let answer = || consent_target(&workspace, &env);
         assert_eq!(
-            answer().unwrap_err().to_string(),
-            PARENT_SCOPE,
+            answer().unwrap(),
+            consent::ConsentTarget::Excludes(PARENT_SCOPE.to_owned()),
             "listed={listed}"
         );
         let git = workspace.join(".git");

@@ -598,9 +598,9 @@ fn a_claude_target_with_no_entry_requires_exact_scope_for_another_providers_cons
     assert_eq!(
         found.verdict,
         Err(Refusal {
-            unreadable: true,
+            unreadable: false,
             reason: format!(
-                "claude's trust of {} cannot be read: Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog",
+                "claude cannot take the session's workspace consent for {}: Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog",
                 workspace.display()
             ),
         })

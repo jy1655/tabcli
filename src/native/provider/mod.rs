@@ -1066,15 +1066,19 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         let env = Environment::at_home(&home);
         for provider in agent_bridge::supported_clis().iter().copied() {
-            let answer = consent_target(provider, &workspace, &env);
-            if provider == FirstPartyCli::Claude {
-                assert_eq!(
-                    answer.unwrap_err().to_string(),
+            let expected = if provider == FirstPartyCli::Claude {
+                ConsentTarget::Excludes(
                     "Claude would approve the parent Git repository, not this exact workspace; use its own trust dialog"
-                );
+                        .to_owned(),
+                )
             } else {
-                assert_eq!(answer.unwrap(), ConsentTarget::Receives, "{provider:?}");
-            }
+                ConsentTarget::Receives
+            };
+            assert_eq!(
+                consent_target(provider, &workspace, &env).unwrap(),
+                expected,
+                "{provider:?}"
+            );
         }
     }
 

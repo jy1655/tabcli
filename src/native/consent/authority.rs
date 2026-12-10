@@ -47,11 +47,13 @@ pub(in crate::native) struct Refusal {
 /// folder.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::native) enum ConsentTarget {
-    /// The store trusts the folder, or does not list it and no rule of the provider keeps
+    /// The store trusts the folder or does not list it, and no rule of the provider keeps
     /// consent out.
     Receives,
     /// The provider's own store declines the folder.
     Declines,
+    /// A rule of the provider keeps consent out of this folder; the text says why.
+    Excludes(String),
 }
 
 impl ConsentTarget {
@@ -95,7 +97,8 @@ impl Authority {
 /// consent is assessed as TAB assesses an exact folder (its pinned source, identity and
 /// revocation) while Git's registration still verifies and the source provider does not
 /// decline the worktree; and the target provider neither declines nor fails to read the
-/// workspace or that main working tree. A record or manifest that cannot be read is an error.
+/// workspace or that main working tree, and no rule of its own keeps consent out of either. A
+/// record or manifest that cannot be read is an error.
 pub(in crate::native) fn authority(
     directory: &Path,
     target: FirstPartyCli,
@@ -244,6 +247,19 @@ fn authority_for(
                     Authority::refused(
                         applied,
                         format!("{} declines {}", target.as_str(), path.display()),
+                    ),
+                    None,
+                ));
+            }
+            Ok(ConsentTarget::Excludes(reason)) => {
+                return Ok((
+                    Authority::refused(
+                        applied,
+                        format!(
+                            "{} cannot take the session's workspace consent for {}: {reason}",
+                            target.as_str(),
+                            path.display()
+                        ),
                     ),
                     None,
                 ));
