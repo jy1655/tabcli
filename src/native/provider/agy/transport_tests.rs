@@ -565,12 +565,22 @@ fn a_qualifying_log_without_the_load_line_supplies_no_offset() {
 
 #[test]
 fn input_claim_agy_refuses_replacement_in_the_qualifying_read() {
+    refuse_replacement_in_qualifying_read(false, if cfg!(windows) { 0 } else { 3500 });
+}
+
+#[cfg(windows)]
+#[test]
+fn input_claim_agy_refuses_replacement_in_the_qualifying_startup_read() {
+    refuse_replacement_in_qualifying_read(true, 3500);
+}
+
+fn refuse_replacement_in_qualifying_read(initial: bool, ready_after_ms: u64) {
     use crate::native::session::CoreRecord;
     let fixture = Fixture::new();
     let mut runtime = fixture.runtime();
     let directory = fixture.directory.clone();
     let now = runtime.clock.shared();
-    let replace_at = fixture.start + Duration::from_millis(if cfg!(windows) { 0 } else { 3500 });
+    let replace_at = fixture.start + Duration::from_millis(ready_after_ms);
     runtime.io.on_offset = Some(Box::new(move || {
         if now.get() == replace_at {
             let store = Store::open_unchecked(&directory);
@@ -580,8 +590,16 @@ fn input_claim_agy_refuses_replacement_in_the_qualifying_read() {
             claim.write_private(b"successor").unwrap();
         }
     }));
-    let (outcome, runtime) = fixture.send(runtime, false);
+    let (outcome, runtime) = fixture.send(runtime, initial);
     assert!(!runtime.io.sent, "a replaced Claim reached the Surface");
+    if initial {
+        assert!(
+            !fixture
+                .directory
+                .join(format!("agy-input-{}.json", fixture.pending.claim_token))
+                .exists()
+        );
+    }
     let Outcome::NotSent(error) = outcome else {
         panic!("{outcome:?}")
     };

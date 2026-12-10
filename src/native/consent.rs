@@ -32,9 +32,9 @@ pub(in crate::native) use store::{
     windows_directory_is_private_to, windows_owner_is_accepted, windows_process_account,
     windows_sid,
 };
-#[cfg(windows)]
-pub(in crate::native) use wait::wait_for_native_trust;
-pub(in crate::native) use wait::{SleepBound, TrustPoll, TrustReadiness, wait_until_trusted};
+pub(in crate::native) use wait::{
+    SleepBound, TrustPoll, TrustReadiness, wait_for_native_trust, wait_until_trusted,
+};
 #[cfg(test)]
 pub(in crate::native) use worktree::tests::registered;
 pub(in crate::native) use worktree::{is_link, main_worktree, open_regular_no_follow};

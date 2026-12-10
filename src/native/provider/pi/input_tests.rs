@@ -926,18 +926,38 @@ fn input_ack_receipt_observed_after_the_original_deadline_cannot_report_sent() {
     assert!(error.contains("deadline"), "{error}");
 }
 
-#[cfg(not(windows))]
 #[test]
-fn input_claim_pi_withholds_posix_and_herdr_handoff_after_replacement() {
-    struct RecordingInput<'a>(&'a std::cell::Cell<usize>);
+fn input_claim_pi_withholds_surface_handoff_after_replacement() {
+    struct RecordingInput<'a> {
+        writes: &'a std::cell::Cell<usize>,
+        #[cfg(windows)]
+        clock: crate::native::clock::FakeClock,
+    }
     impl input::Runtime for RecordingInput<'_> {
+        #[cfg(windows)]
+        fn clock(&mut self) -> &mut dyn crate::native::clock::Clock {
+            &mut self.clock
+        }
+        #[cfg(windows)]
+        fn accepted(&mut self, _: &TurnContext<'_>, _: &input::Fingerprint) -> Result<bool> {
+            panic!("a refused input has no receipt to check")
+        }
+        #[cfg(windows)]
+        fn current(&mut self, turn: &TurnContext<'_>) -> Result<()> {
+            input::current(turn)
+        }
         fn send(&mut self, _: &TurnContext<'_>, _: &Path) -> terminal::TerminalSendResult {
-            self.0.set(self.0.get() + 1);
+            self.writes.set(self.writes.get() + 1);
             Ok(())
         }
     }
 
-    for (kind, surface_id) in [("tmux", "pane"), ("herdr", "t7")] {
+    let native = if cfg!(windows) {
+        ("windows-console", "surface")
+    } else {
+        ("tmux", "pane")
+    };
+    for (kind, surface_id) in [native, ("herdr", "t7")] {
         for initial in [true, false] {
             let directory = tempfile::tempdir().unwrap();
             let pending = super::test_support::claim_pending_turn(directory.path());
@@ -957,15 +977,18 @@ fn input_claim_pi_withholds_posix_and_herdr_handoff_after_replacement() {
                 },
             );
             turn.claim_token = &pending.claim_token;
+            #[cfg(windows)]
+            write_ready(&store, turn.claim_token, 3, Some(1));
             let writes = std::cell::Cell::new(0);
+            let input = RefCell::new(RecordingInput {
+                writes: &writes,
+                #[cfg(windows)]
+                clock: crate::native::clock::FakeClock::new(std::time::Instant::now()),
+            });
             let transport: Box<dyn Transport + '_> = if initial {
-                Box::new(PiInitialPaste {
-                    input: RefCell::new(RecordingInput(&writes)),
-                })
+                Box::new(PiInitialPaste { input })
             } else {
-                Box::new(PiPaste {
-                    input: RefCell::new(RecordingInput(&writes)),
-                })
+                Box::new(PiPaste { input })
             };
             let prepared = transport.prepare(&turn).unwrap();
             let path = directory.path().join("prompt.txt");
@@ -977,7 +1000,12 @@ fn input_claim_pi_withholds_posix_and_herdr_handoff_after_replacement() {
             let Outcome::NotSent(error) = outcome else {
                 panic!("{outcome:?}")
             };
-            assert_eq!(error.to_string(), "Pi turn claim retired or changed");
+            let expected = if initial && cfg!(windows) {
+                "Pi initial turn is no longer claimed; no initial console input was sent"
+            } else {
+                "Pi turn claim retired or changed"
+            };
+            assert_eq!(error.to_string(), expected);
             assert_eq!(writes.get(), 0);
             assert_eq!(fs::read(record.path()).unwrap(), b"successor");
         }

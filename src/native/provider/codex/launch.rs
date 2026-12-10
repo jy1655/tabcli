@@ -1,25 +1,17 @@
-#[cfg(any(windows, test))]
 mod lexical;
-#[cfg(any(windows, test))]
 use lexical::{COMPOSER_ROW, contains_hook_review_label};
 #[cfg(any(windows, test))]
 mod paste;
 use super::PendingCodexTurn;
 use super::correlation::correlated_prompt;
-#[cfg(any(windows, test))]
-use crate::native::clock::Clock;
-#[cfg(windows)]
-use crate::native::clock::SystemClock;
+use crate::native::clock::{Clock, SystemClock};
 use crate::native::delivery::TurnContext;
 use crate::native::terminal;
-#[cfg(any(windows, test))]
 use crate::native::{delivery::InputClaim, session::turn::StaleClaim};
-#[cfg(windows)]
 use agent_bridge::FirstPartyCli;
 use anyhow::Result;
 use std::{ffi::OsString, path::Path, time::Instant};
 
-#[cfg(any(windows, test))]
 use std::time::Duration;
 
 pub(super) fn send_initial_prompt(
@@ -29,11 +21,10 @@ pub(super) fn send_initial_prompt(
     let claim = turn.input_claim();
     let session = turn.surface;
     let deadline = turn.deadline;
-    #[cfg(windows)]
-    {
+    if cfg!(windows) {
         let mut last_read = None;
         let env = crate::native::consent::Environment::current();
-        send_initial_console_with(
+        return send_initial_console_with(
             claim,
             deadline,
             &mut SystemClock,
@@ -57,22 +48,25 @@ pub(super) fn send_initial_prompt(
                 )
             },
             || {
-                paste::send(
-                    session,
-                    claim,
-                    prompt_path,
-                    deadline,
-                    &mut crate::native::console_control::installed(),
-                )
+                #[cfg(windows)]
+                {
+                    paste::send(
+                        session,
+                        claim,
+                        prompt_path,
+                        deadline,
+                        &mut crate::native::console_control::installed(),
+                    )
+                }
+                #[cfg(not(windows))]
+                unreachable!("injected input is Windows-only")
             },
             || terminal::send_file(session, prompt_path, deadline, Some(claim)),
-        )
+        );
     }
-    #[cfg(not(windows))]
     terminal::send_file(session, prompt_path, deadline, Some(claim))
 }
 
-#[cfg(windows)]
 fn send_initial_console_with(
     claim: InputClaim<'_>,
     deadline: Instant,
@@ -113,13 +107,11 @@ fn send_initial_console_with(
     )
 }
 
-#[cfg(any(windows, test))]
 const COMPOSER_POLL: Duration = Duration::from_secs(1);
 
 // The launch record, never mutable settings or a current probe, selects this gate.
 // Positive composer evidence already supplies the legacy OR's readiness branch;
 // requiring exact trust as well would break repository-root trust.
-#[cfg(any(windows, test))]
 fn initial_readiness_with(
     claim: InputClaim<'_>,
     injected: bool,
@@ -157,7 +149,6 @@ fn initial_readiness_with(
     }
 }
 
-#[cfg(any(windows, test))]
 fn check_composer_claim(claim: InputClaim<'_>) -> Result<()> {
     match claim.check()? {
         Err(StaleClaim::State(state)) => anyhow::bail!(
@@ -167,12 +158,10 @@ fn check_composer_claim(claim: InputClaim<'_>) -> Result<()> {
     }
 }
 
-#[cfg(windows)]
 fn check_input_claim(claim: InputClaim<'_>) -> Result<()> {
     require_codex_claim(claim.check()?)
 }
 
-#[cfg(any(windows, test))]
 fn require_codex_claim(verdict: std::result::Result<(), StaleClaim>) -> Result<()> {
     match verdict {
         Ok(()) => Ok(()),
@@ -183,7 +172,6 @@ fn require_codex_claim(verdict: std::result::Result<(), StaleClaim>) -> Result<(
 
 // Require a known empty composer with no dialog; blank/loading screens prove nothing.
 // This is input readiness, not shared consent; see docs/verification/2026-10-02-windows.md.
-#[cfg(any(windows, test))]
 fn composer_is_ready(screen: &str) -> bool {
     if contains_hook_review_label(screen) {
         return false;
@@ -192,7 +180,6 @@ fn composer_is_ready(screen: &str) -> bool {
 }
 
 // Preserve the pre-record session's readiness predicate as well as its consent OR.
-#[cfg(any(windows, test))]
 fn legacy_composer_is_ready(screen: &str) -> bool {
     let mut composer = false;
     for line in screen.lines() {
@@ -205,7 +192,6 @@ fn legacy_composer_is_ready(screen: &str) -> bool {
 }
 
 // legacy console route for not-injected launches (#124)
-#[cfg(any(windows, test))]
 fn submission_observed(screen: &str) -> bool {
     let mut composer = false;
     for line in screen.lines().map(str::trim) {
@@ -217,7 +203,6 @@ fn submission_observed(screen: &str) -> bool {
     composer
 }
 
-#[cfg(any(windows, test))]
 fn wait_for_submission_with(
     mut read_screen: impl FnMut() -> Result<String>,
     deadline: Instant,

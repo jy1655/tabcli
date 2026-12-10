@@ -35,6 +35,7 @@ mod positive_gate {
         let root = tempfile::tempdir().unwrap();
         let dir = super::super::super::test_support::launch_session(root.path(), Some("0.163.0"));
         super::super::super::hooks::prepare(&dir, Path::new(r"C:\tabcli.exe")).unwrap();
+        update_status(&dir, SessionState::Working, None, None).unwrap();
         (root, dir)
     }
 
@@ -563,4 +564,40 @@ fn input_claim_codex_refuses_replacement_before_both_readiness_routes() {
             Some(original.as_str())
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn input_claim_codex_keeps_the_launch_decision_across_the_readiness_wait() {
+    use super::super::test_support::{LaunchDecisionFixture, launch_session};
+    use crate::native::session::{SessionState, update_status};
+    let root = tempfile::tempdir().unwrap();
+    let directory = launch_session(root.path(), Some("0.163.0"));
+    update_status(&directory, SessionState::Working, None, None).unwrap();
+    LaunchDecisionFixture::LIFECYCLE_INJECTED.write(&directory);
+    let token = turn::current_claim_token(&Reader::open_unchecked(&directory))
+        .unwrap()
+        .unwrap();
+    let start = Instant::now();
+    let injected = std::cell::Cell::new(0);
+    send_initial_console_with(
+        InputClaim {
+            directory: &directory,
+            token: &token,
+        },
+        start + Duration::from_secs(30),
+        &mut FakeClock::new(start),
+        |_| {
+            LaunchDecisionFixture::LIFECYCLE_NOT_INJECTED.write(&directory);
+            Ok(COMPOSER_ROW.into())
+        },
+        || panic!("the recorded decision selected injected readiness"),
+        || {
+            injected.set(injected.get() + 1);
+            Ok(())
+        },
+        || panic!("changing the launch record during readiness cannot switch the input route"),
+    )
+    .unwrap();
+    assert_eq!(injected.get(), 1);
 }
