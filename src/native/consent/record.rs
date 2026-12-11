@@ -1653,4 +1653,94 @@ mod preparation_tests {
         assert_eq!(sleeps, [Duration::from_millis(5)]);
         assert_eq!(elapsed, Duration::from_millis(5));
     }
+
+    // A standalone consent writer (`consent reset`) runs outside any preparation scope, so it
+    // waits on a held workspace consent lock instead of polling it. The command runs through
+    // `native::run` in a child test process with its own state root, while this process holds
+    // the lock. The child signals from the unscoped branch of `preparation_budget::lock`, and
+    // only then is the lock released. A writer that does not take that branch never signals:
+    // it meets the held lock and fails at once. The waits below are bounds that can only fail.
+    #[test]
+    fn standalone_consent_writer_waits_for_a_held_workspace_consent_lock() {
+        use crate::native::preparation_budget::UnscopedLockHook;
+        use crate::native::session::primitives::STATE_DIR_ENV;
+        const TEST: &str = "native::consent::record::preparation_tests::standalone_consent_writer_waits_for_a_held_workspace_consent_lock";
+        const CHILD: &str = "TABCLI_TEST_UNSCOPED_CONSENT_WORKSPACE";
+        const REACHED: &str = "reached-the-unscoped-lock";
+
+        if let Some(workspace) = std::env::var_os(CHILD) {
+            let workspace = PathBuf::from(workspace);
+            let reached = workspace.join(REACHED);
+            let _hook = UnscopedLockHook::install(move || fs::write(reached, b"").unwrap());
+            let command = crate::native::parse_args([
+                "consent".as_ref(),
+                "reset".as_ref(),
+                workspace.as_os_str(),
+                "--json".as_ref(),
+            ])
+            .unwrap();
+            crate::native::run(command).unwrap();
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let reached = workspace.path().join(REACHED);
+        let canonical = identity(workspace.path()).unwrap().path;
+        let path = with_record(root.path(), &canonical, |path, _| Ok(path.to_owned())).unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        holder.lock().unwrap();
+
+        // Ends and reaps the child however this test leaves, before the roots are removed.
+        struct Child(Option<std::process::Child>);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let exited = |child: &mut Child| child.0.as_mut().unwrap().try_wait().unwrap();
+        let mut child = Child(Some(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, workspace.path())
+                .env(STATE_DIR_ENV, root.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let bound = Instant::now() + Duration::from_secs(60);
+        while !reached.exists() {
+            if exited(&mut child).is_some() {
+                let output = child.0.take().unwrap().wait_with_output().unwrap();
+                panic!("the writer did not take the unscoped branch: {output:?}");
+            }
+            assert!(Instant::now() < bound, "the writer never reached the lock");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.exists(), "the writer wrote while the lock was held");
+        drop(holder);
+        while exited(&mut child).is_none() {
+            assert!(Instant::now() < bound, "the writer did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.0.take().unwrap().wait_with_output().unwrap();
+        crate::native::tests::assert_child_ran_this_test(&output);
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["revoked"], false);
+        // libtest prints the test's name before the command's output and "ok" after it.
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let printed = &stdout[stdout.find("{\n").unwrap()..=stdout.rfind("}\nok").unwrap()];
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(printed).unwrap(),
+            stored
+        );
+    }
 }

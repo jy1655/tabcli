@@ -158,6 +158,8 @@ pub(in crate::native) fn before(step: &'static str) -> anyhow::Result<()> {
 
 pub(in crate::native) fn lock(file: &fs::File, step: &'static str) -> anyhow::Result<()> {
     if deadline().is_none() {
+        #[cfg(test)]
+        before_unscoped_lock();
         return Ok(file.lock()?);
     }
     loop {
@@ -173,6 +175,40 @@ pub(in crate::native) fn lock(file: &fs::File, step: &'static str) -> anyhow::Re
             }
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
+    }
+}
+
+// Test builds only: a hook that `lock` runs on its unscoped branch, right before the blocking
+// lock, so that a test can tell that branch was taken. It is per thread, runs at most once and
+// is removed when its guard drops.
+#[cfg(test)]
+thread_local! {
+    static BEFORE_UNSCOPED_LOCK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_unscoped_lock() {
+    if let Some(hook) = BEFORE_UNSCOPED_LOCK.take() {
+        hook();
+    }
+}
+
+#[cfg(test)]
+#[must_use = "the hook is removed when the guard drops"]
+pub(in crate::native) struct UnscopedLockHook;
+
+#[cfg(test)]
+impl UnscopedLockHook {
+    pub(in crate::native) fn install(hook: impl FnOnce() + 'static) -> Self {
+        assert!(BEFORE_UNSCOPED_LOCK.replace(Some(Box::new(hook))).is_none());
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnscopedLockHook {
+    fn drop(&mut self) {
+        BEFORE_UNSCOPED_LOCK.take();
     }
 }
 
