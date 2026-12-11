@@ -326,12 +326,19 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
                 claim.write_private(b"1-2-3").unwrap();
                 (now + Duration::from_secs(30), FakeClock::new(now))
             }
-            // The Claim stays current. The step's own clock runs ten seconds before the
-            // deadline, which the gate's clock has already reached.
-            _ => (
-                now,
-                FakeClock::new(now.checked_sub(Duration::from_secs(10)).unwrap()),
-            ),
+            // The Claim stays current. Once the step has written its pending response, the
+            // liveness check before the key waits until the system clock reaches the deadline;
+            // the step's own clock stays before it.
+            _ => {
+                let deadline = now + Duration::from_secs(3);
+                let directory = c.directory.clone();
+                super::during_liveness_check(Some(Box::new(move |_| {
+                    if observe(&directory).applied_marker() == Some(RESPONSE_PENDING) {
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                })));
+                (deadline, FakeClock::new(now))
+            }
         };
         let error = LaunchDialog {
             directory: &c.directory,
@@ -352,6 +359,7 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
             },
         )
         .unwrap_err();
+        super::during_liveness_check(None);
         let detail = format!("{error:#}");
         assert!(detail.contains(outcome), "{case}: {detail}");
         // Only the key that passed the gate may have been sent.
