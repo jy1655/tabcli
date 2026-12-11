@@ -271,6 +271,132 @@ fn unsupported_dialog_response_preserves_consent_without_pending_input() {
     }
 }
 
+// On macOS the production surface answers through the local guarded dialog gate, which reads
+// the Claim and the deadline that the step hands on. The launch entry would first read a live
+// terminal, so the test enters at the step, with the screen scripted and the production answer.
+// The Apple Terminal surface has no window identity: a key that passes the gate fails in the
+// adapter before any automation runs, which shows that the gate let it through.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
+    use crate::native::session::{CoreRecord, Store};
+    struct ProductionAnswer<'a> {
+        screen: String,
+        surface: TerminalDialogSurface<'a>,
+    }
+    impl DialogSurface for ProductionAnswer<'_> {
+        fn guarded_key(&self) -> GuardedKey {
+            self.surface.guarded_key()
+        }
+        fn screen(&mut self, _: &str, _: Instant) -> Result<String> {
+            Ok(self.screen.clone())
+        }
+        fn answer(
+            &mut self,
+            input: &terminal::GuardedDialogInput,
+            deadline: Instant,
+        ) -> Result<bool> {
+            self.surface.answer(input, deadline)
+        }
+    }
+    let session =
+        terminal::TerminalSession::new(terminal::TerminalKind::AppleTerminal, "unused".into());
+    for (case, outcome) in [
+        ("current", "Terminal window identity missing"),
+        (
+            "successor",
+            "workspace trust response claim changed or retired",
+        ),
+        ("deadline", "workspace trust response deadline expired"),
+    ] {
+        let c = consented(FirstPartyCli::Claude, false);
+        let store = Store::open_unchecked(&c.directory);
+        let token = "6-5-4";
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(token.as_bytes())
+            .unwrap();
+        // The wall clock stays where it is for the whole step, so the expiry the step puts in
+        // the key's input cannot pass however long the runner stalls.
+        let _wall = crate::native::session::launch::test_support::FixedWall::at(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        );
+        // The liveness hook is removed however the step leaves.
+        struct ClearLivenessHook;
+        impl Drop for ClearLivenessHook {
+            fn drop(&mut self) {
+                super::during_liveness_check(None);
+            }
+        }
+        let _clear_liveness_hook = ClearLivenessHook;
+        let now = Instant::now();
+        let (deadline, mut clock) = match case {
+            "current" => (now + Duration::from_secs(30), FakeClock::new(now)),
+            "successor" => {
+                let _lock = store.lock().unwrap();
+                let claim = store.record(CoreRecord::TurnClaim);
+                claim.remove().unwrap();
+                claim.write_private(b"1-2-3").unwrap();
+                (now + Duration::from_secs(30), FakeClock::new(now))
+            }
+            // The Claim stays current. Once the step has written its pending response, the
+            // liveness check before the key waits until the system clock reaches the deadline.
+            // The step's own clock runs ten seconds behind, so the wall-clock expiry it puts in
+            // the key's input is ahead of the pinned wall clock: only the deadline handed on
+            // refuses the key.
+            _ => {
+                let deadline = now + Duration::from_secs(3);
+                let directory = c.directory.clone();
+                super::during_liveness_check(Some(Box::new(move |_| {
+                    if observe(&directory).applied_marker() == Some(RESPONSE_PENDING) {
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                })));
+                (
+                    deadline,
+                    FakeClock::new(now.checked_sub(Duration::from_secs(10)).unwrap()),
+                )
+            }
+        };
+        let error = LaunchDialog {
+            directory: &c.directory,
+            target: FirstPartyCli::Claude,
+            expected_claim: token,
+            deadline,
+        }
+        .complete(
+            provider::launch_dialog(FirstPartyCli::Claude),
+            &c.stores.env,
+            &mut clock,
+            &mut ProductionAnswer {
+                screen: claude_dialog(&c.workspace, ""),
+                surface: TerminalDialogSurface {
+                    directory: &c.directory,
+                    session: &session,
+                },
+            },
+        )
+        .unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains(outcome), "{case}: {detail}");
+        // Only the key that passed the gate may have been sent.
+        let passed = case == "current";
+        assert_eq!(
+            detail.contains("possible response"),
+            passed,
+            "{case}: {detail}"
+        );
+        assert_eq!(
+            detail.contains("no response sent"),
+            !passed,
+            "{case}: {detail}"
+        );
+    }
+}
+
 // The refusal names the surface, sends no key and records no pending response.
 #[test]
 fn the_unguarded_refusal_names_the_surface_and_records_nothing() {

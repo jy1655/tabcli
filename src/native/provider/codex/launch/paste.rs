@@ -521,10 +521,16 @@ impl<H: console_control::HelperProcess> Input for Console<'_, H> {
             Ok(file)
         })()
         .map_err(Failure::not_sent)?;
+        // A test installs a successor Claim here, after the last Claim check.
+        #[cfg(test)]
+        crate::native::console_control::run_after_paste_claim_check();
         self.client
             .send_file_text_only(self.session, file.path(), self.claim.token, self.deadline)
     }
     fn submit(&mut self, screen: &str) -> Result<bool> {
+        // As in `text`: after the caller's last Claim check, before the helper.
+        #[cfg(test)]
+        crate::native::console_control::run_after_paste_claim_check();
         self.client.submit_if_unchanged(
             self.claim.directory,
             self.session,

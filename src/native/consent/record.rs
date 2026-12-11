@@ -1419,7 +1419,7 @@ mod tests {
 #[cfg(test)]
 mod preparation_tests {
     use super::*;
-    use crate::native::clock::{ExpiresAtRead, FakeClock};
+    use crate::native::clock::{Clock, ExpiresAtRead, FakeClock};
     use crate::native::preparation_budget::{during_with_clock, sweep_expiry};
     use std::sync::mpsc;
     use std::thread;
@@ -1524,13 +1524,42 @@ mod preparation_tests {
         );
     }
 
-    #[test]
-    fn request_deadline_contended_workspace_consent_preserves_the_record() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let canonical = workspace.path().canonicalize().unwrap();
-        assess_with(root.path(), &canonical, &Environment::at_home(root.path())).unwrap();
-        let path = record_path(root.path(), &canonical);
+    // A fake clock that keeps each sleep of the lock wait in order and runs a hook after the
+    // first one, so that a test can release a contended lock at an exact poll.
+    struct Polls {
+        clock: FakeClock,
+        sleeps: std::rc::Rc<std::cell::RefCell<Vec<Duration>>>,
+        after_first_sleep: Option<Box<dyn FnOnce()>>,
+    }
+
+    impl Polls {
+        fn new(start: Instant) -> Self {
+            Self {
+                clock: FakeClock::new(start),
+                sleeps: std::rc::Rc::default(),
+                after_first_sleep: None,
+            }
+        }
+    }
+
+    impl Clock for Polls {
+        fn now(&mut self) -> Instant {
+            self.clock.now()
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.sleeps.borrow_mut().push(duration);
+            self.clock.sleep(duration);
+            if let Some(hook) = self.after_first_sleep.take() {
+                hook();
+            }
+        }
+    }
+
+    // A Record whose lock another handle holds, and that handle.
+    fn contended_record(root: &Path, canonical: &Path) -> (PathBuf, Vec<u8>, fs::File) {
+        assess_with(root, canonical, &Environment::at_home(root)).unwrap();
+        let path = record_path(root, canonical);
         let bytes = fs::read(&path).unwrap();
         let holder = OpenOptions::new()
             .read(true)
@@ -1538,25 +1567,37 @@ mod preparation_tests {
             .open(path.with_extension("lock"))
             .unwrap();
         holder.lock().unwrap();
+        (path, bytes, holder)
+    }
+
+    #[test]
+    fn request_deadline_contended_workspace_consent_preserves_the_record() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = workspace.path().canonicalize().unwrap();
+        let (path, bytes, holder) = contended_record(root.path(), &canonical);
 
         let worker_root = root.path().to_owned();
         let (done, outcome) = mpsc::channel();
         let worker = thread::spawn(move || {
             let start = Instant::now();
             let duration = Duration::from_millis(7);
-            let clock = FakeClock::new(start);
-            let now = clock.shared();
+            let clock = Polls::new(start);
+            let now = clock.clock.shared();
+            let sleeps = std::rc::Rc::clone(&clock.sleeps);
             let result = during_with_clock(start + duration, clock, || {
                 with_record(&worker_root, &canonical, |_, _| {
                     bail!("entered Record callback")
                 })
             });
-            done.send((result, now.get() - start)).unwrap();
+            let sleeps = sleeps.borrow().clone();
+            done.send((result, now.get() - start, sleeps)).unwrap();
         });
         let refused = outcome.recv_timeout(Duration::from_secs(3));
         drop(holder);
         worker.join().unwrap();
-        let (result, elapsed): (Result<()>, _) = refused.expect("consent waited past its deadline");
+        let (result, elapsed, sleeps): (Result<()>, _, _) =
+            refused.expect("consent waited past its deadline");
         let error = result.unwrap_err();
         assert!(
             error.is::<crate::native::failure_kind::TimedOut>(),
@@ -1566,7 +1607,146 @@ mod preparation_tests {
             error.to_string(),
             "the request's deadline passed before locking workspace consent; no Session was created"
         );
+        // Each poll sleeps at most 5 ms, and the last only for what remains of the budget.
+        assert_eq!(sleeps, [Duration::from_millis(5), Duration::from_millis(2)]);
         assert_eq!(elapsed, Duration::from_millis(7));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn request_deadline_workspace_consent_released_after_the_first_poll_is_acquired() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = workspace.path().canonicalize().unwrap();
+        let (path, _, holder) = contended_record(root.path(), &canonical);
+
+        let worker_root = root.path().to_owned();
+        let (polled, first_poll) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (done, outcome) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let mut clock = Polls::new(start);
+            let now = clock.clock.shared();
+            let sleeps = std::rc::Rc::clone(&clock.sleeps);
+            clock.after_first_sleep = Some(Box::new(move || {
+                polled.send(()).unwrap();
+                // The holder releases the lock while this poll sleeps.
+                let _ = released.recv();
+            }));
+            let result = during_with_clock(start + Duration::from_millis(7), clock, || {
+                with_record(&worker_root, &canonical, |record_path, record| {
+                    Ok((record_path.to_owned(), record.is_some()))
+                })
+            });
+            let sleeps = sleeps.borrow().clone();
+            done.send((result, now.get() - start, sleeps)).unwrap();
+        });
+        let first = first_poll.recv_timeout(Duration::from_secs(3));
+        drop(holder);
+        let _ = release.send(());
+        let finished = outcome.recv_timeout(Duration::from_secs(3));
+        worker.join().unwrap();
+        first.expect("the contended lock wait did not sleep through the request's clock");
+        let (result, elapsed, sleeps) = finished.expect("consent waited past its release");
+        assert_eq!(result.unwrap(), (path, true));
+        assert_eq!(sleeps, [Duration::from_millis(5)]);
+        assert_eq!(elapsed, Duration::from_millis(5));
+    }
+
+    // A standalone consent writer (`consent reset`) runs outside any preparation scope, so it
+    // waits on a held workspace consent lock instead of polling it. The command runs through
+    // `native::run` in a child test process with its own state root, while this process holds
+    // the lock. The child signals from the unscoped branch of `preparation_budget::lock`, and
+    // only then is the lock released. A writer that reaches `preparation_budget::lock` without
+    // taking that branch never signals: it meets the held lock in the scoped loop and fails at
+    // once. The marker shows that the branch was taken; that the branch then takes the lock is
+    // `preparation_budget::tests::unscoped_lock_holds_the_file`. The waits below are bounds that
+    // can only fail.
+    #[test]
+    fn standalone_consent_writer_waits_for_a_held_workspace_consent_lock() {
+        use crate::native::preparation_budget::UnscopedLockHook;
+        use crate::native::session::primitives::STATE_DIR_ENV;
+        const TEST: &str = "native::consent::record::preparation_tests::standalone_consent_writer_waits_for_a_held_workspace_consent_lock";
+        const CHILD: &str = "TABCLI_TEST_UNSCOPED_CONSENT_CHILD";
+        const WORKSPACE: &str = "TABCLI_TEST_UNSCOPED_CONSENT_WORKSPACE";
+        const REACHED: &str = "reached-the-unscoped-lock";
+
+        if crate::native::tests::is_child_run(CHILD) {
+            let workspace = PathBuf::from(std::env::var_os(WORKSPACE).unwrap());
+            let reached = workspace.join(REACHED);
+            let _hook = UnscopedLockHook::install(move || fs::write(reached, b"").unwrap());
+            let command = crate::native::parse_args([
+                "consent".as_ref(),
+                "reset".as_ref(),
+                workspace.as_os_str(),
+                "--json".as_ref(),
+            ])
+            .unwrap();
+            crate::native::run(command).unwrap();
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let reached = workspace.path().join(REACHED);
+        let canonical = identity(workspace.path()).unwrap().path;
+        let path = with_record(root.path(), &canonical, |path, _| Ok(path.to_owned())).unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        holder.lock().unwrap();
+        let (_token, child_run) = crate::native::tests::child_run_token(CHILD);
+
+        // Ends and reaps the child however this test leaves, before the roots are removed.
+        struct Child(Option<std::process::Child>);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let exited = |child: &mut Child| child.0.as_mut().unwrap().try_wait().unwrap();
+        let mut child = Child(Some(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .envs(child_run)
+                .env(WORKSPACE, workspace.path())
+                .env(STATE_DIR_ENV, root.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        let bound = Instant::now() + Duration::from_secs(60);
+        while !reached.exists() {
+            if exited(&mut child).is_some() {
+                let output = child.0.take().unwrap().wait_with_output().unwrap();
+                panic!("the writer did not take the unscoped branch: {output:?}");
+            }
+            assert!(Instant::now() < bound, "the writer never reached the lock");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.exists(), "the writer wrote while the lock was held");
+        drop(holder);
+        while exited(&mut child).is_none() {
+            assert!(Instant::now() < bound, "the writer did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.0.take().unwrap().wait_with_output().unwrap();
+        crate::native::tests::assert_child_ran_this_test(&output);
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["revoked"], false);
+        // libtest prints the test's name before the command's output and "ok" after it.
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let printed = &stdout[stdout.find("{\n").unwrap()..=stdout.rfind("}\nok").unwrap()];
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(printed).unwrap(),
+            stored
+        );
     }
 }
