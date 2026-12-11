@@ -259,6 +259,20 @@ mod tests {
         temp.try_lock().unwrap();
     }
 
+    // Outside any scope the lock is taken, not only tried: another handle meets it.
+    #[test]
+    fn unscoped_lock_holds_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lock");
+        let file = fs::File::create(&path).unwrap();
+        lock(&file, "test lock").unwrap();
+        let other = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+
     #[test]
     fn request_deadline_restores_the_clock_and_write_facts_with_its_scope() {
         let start = Instant::now();

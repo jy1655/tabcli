@@ -158,13 +158,14 @@ fn explicit_close_command(directory: &Path) -> anyhow::Result<()> {
 /// directory, and returns `None`; in that child it returns the state root. The command resolves
 /// the session directory from the state root alone.
 fn in_child_with_state_root(test: &str) -> Option<PathBuf> {
-    if std::env::var_os(CHILD).is_some() {
+    if crate::native::tests::is_child_run(CHILD) {
         return Some(Reader::state_root().unwrap());
     }
     let root = tempfile::tempdir().unwrap();
+    let (_token, child) = crate::native::tests::child_run_token(CHILD);
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
+        .envs(child)
         .env(STATE_DIR_ENV, root.path())
         .output()
         .unwrap();

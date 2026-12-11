@@ -1658,18 +1658,22 @@ mod preparation_tests {
     // waits on a held workspace consent lock instead of polling it. The command runs through
     // `native::run` in a child test process with its own state root, while this process holds
     // the lock. The child signals from the unscoped branch of `preparation_budget::lock`, and
-    // only then is the lock released. A writer that does not take that branch never signals:
-    // it meets the held lock and fails at once. The waits below are bounds that can only fail.
+    // only then is the lock released. A writer that reaches `preparation_budget::lock` without
+    // taking that branch never signals: it meets the held lock in the scoped loop and fails at
+    // once. The marker shows that the branch was taken; that the branch then takes the lock is
+    // `preparation_budget::tests::unscoped_lock_holds_the_file`. The waits below are bounds that
+    // can only fail.
     #[test]
     fn standalone_consent_writer_waits_for_a_held_workspace_consent_lock() {
         use crate::native::preparation_budget::UnscopedLockHook;
         use crate::native::session::primitives::STATE_DIR_ENV;
         const TEST: &str = "native::consent::record::preparation_tests::standalone_consent_writer_waits_for_a_held_workspace_consent_lock";
-        const CHILD: &str = "TABCLI_TEST_UNSCOPED_CONSENT_WORKSPACE";
+        const CHILD: &str = "TABCLI_TEST_UNSCOPED_CONSENT_CHILD";
+        const WORKSPACE: &str = "TABCLI_TEST_UNSCOPED_CONSENT_WORKSPACE";
         const REACHED: &str = "reached-the-unscoped-lock";
 
-        if let Some(workspace) = std::env::var_os(CHILD) {
-            let workspace = PathBuf::from(workspace);
+        if crate::native::tests::is_child_run(CHILD) {
+            let workspace = PathBuf::from(std::env::var_os(WORKSPACE).unwrap());
             let reached = workspace.join(REACHED);
             let _hook = UnscopedLockHook::install(move || fs::write(reached, b"").unwrap());
             let command = crate::native::parse_args([
@@ -1694,6 +1698,7 @@ mod preparation_tests {
             .open(path.with_extension("lock"))
             .unwrap();
         holder.lock().unwrap();
+        let (_token, child_run) = crate::native::tests::child_run_token(CHILD);
 
         // Ends and reaps the child however this test leaves, before the roots are removed.
         struct Child(Option<std::process::Child>);
@@ -1709,7 +1714,8 @@ mod preparation_tests {
         let mut child = Child(Some(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-                .env(CHILD, workspace.path())
+                .envs(child_run)
+                .env(WORKSPACE, workspace.path())
                 .env(STATE_DIR_ENV, root.path())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

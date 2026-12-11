@@ -255,6 +255,43 @@ pub(in crate::native) fn assert_child_test_passed(output: &std::process::Output,
     );
 }
 
+/// Whether this process is a child run that a parent test handed on. `variable` names a token
+/// file in a directory the parent keeps for that run, and `{variable}_NONCE` holds the file's
+/// content. A variable inherited from the environment, or left over from an earlier run, names no
+/// such file (the parent removes the directory with its run), so the test takes its parent role.
+pub(in crate::native) fn is_child_run(variable: &str) -> bool {
+    let (Some(path), Some(nonce)) = (
+        std::env::var_os(variable),
+        std::env::var_os(format!("{variable}_NONCE")),
+    ) else {
+        return false;
+    };
+    std::fs::read(path).is_ok_and(|content| content == nonce.as_encoded_bytes())
+}
+
+/// The parent's side of `is_child_run`: the variables to give one child run, and the directory
+/// holding its token, which the parent keeps until that child has exited.
+pub(in crate::native) fn child_run_token(
+    variable: &str,
+) -> (tempfile::TempDir, [(String, std::ffi::OsString); 2]) {
+    let directory = tempfile::tempdir().unwrap();
+    let nonce = format!(
+        "{}:{}:{:?}",
+        std::process::id(),
+        directory.path().display(),
+        std::time::SystemTime::now()
+    );
+    let path = directory.path().join("child-run");
+    std::fs::write(&path, &nonce).unwrap();
+    (
+        directory,
+        [
+            (variable.to_owned(), path.into_os_string()),
+            (format!("{variable}_NONCE"), nonce.into()),
+        ],
+    )
+}
+
 /// The same for a test that runs itself as its child. The expected name is the running test's
 /// own, which libtest gives that test's thread, never the constant that selected the child: a
 /// constant naming another test that passes would also satisfy a check made against itself.

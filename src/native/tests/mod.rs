@@ -11,8 +11,8 @@ use agent_bridge::FirstPartyCli;
 use std::process::Command;
 
 pub(super) use support::{
-    assert_child_ran_this_test, link_directory, package_binary, reaped_child_pid,
-    seed_close_fixture, spawn_surviving_process, test_windows_process_identity,
+    assert_child_ran_this_test, child_run_token, is_child_run, link_directory, package_binary,
+    reaped_child_pid, seed_close_fixture, spawn_surviving_process, test_windows_process_identity,
     write_provider_process_record,
 };
 #[cfg(target_os = "macos")]
