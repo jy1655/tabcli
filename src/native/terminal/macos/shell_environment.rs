@@ -783,10 +783,10 @@ mod tests {
         assert!(result.elapsed < Duration::from_secs(2));
         assert_gone(&dir.path().join("child"));
     }
-    // A group member that has exited but is not yet reaped is not a live process. The member
-    // exits only after its parent has exec'd `sleep`, which never reaps it, and the shell exits
-    // only once the member is a zombie, so the supervisor's first count always meets it. PR #528
-    // reported the same classification mismatch in the oversize step.
+    // A group member that has exited but is not yet reaped is not a live process. On successful
+    // setup, the shell opens the gate after the parent execs `sleep` and confirms the member is
+    // a zombie before returning from startup, so the supervisor observes it during the first
+    // count. PR #528 reported the same classification mismatch in the oversize step.
     #[test]
     fn an_unreaped_group_member_is_not_a_cleanup_failure() {
         let (dir, base) = fixture(
