@@ -398,15 +398,67 @@ fn queries_preserve_root_permissions_and_session_records() {
     }
 }
 
+// A spawned writer that the test ends and reaps however the test leaves, before the state
+// root it writes into is removed.
+struct Writer(Option<std::process::Child>);
+
+impl Writer {
+    // The writer's exit status once it has exited, or `None` when it is still running at
+    // `limit`.
+    fn exit_within(&mut self, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
+        let child = self.0.as_mut().unwrap();
+        let end = std::time::Instant::now() + limit;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if std::time::Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn output(mut self) -> Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+// What the writer's hardening of the workspace consent lock file changes.
+fn lock_permissions(lock: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        format!(
+            "{:o}",
+            std::fs::metadata(lock).unwrap().permissions().mode()
+        )
+    }
+    #[cfg(windows)]
+    {
+        root_sddl(lock)
+    }
+}
+
 // Outside `ask` and `reopen` no request deadline applies, so a standalone consent writer
-// waits on a held workspace consent lock instead of polling it. A writer that does not block
-// is found only if it reaches the lock within the window; a correct one passes regardless.
+// waits on a held workspace consent lock instead of polling it. The writer hardens the lock
+// file right before it locks it; the test loosens the file first, so the hardening shows
+// that the writer has reached the lock. Nothing a test can read shows the writer inside the
+// blocking call without a hook in production code, so the test then gives a writer that does
+// not block two seconds to exit, a margin over the two statements between hardening and
+// locking. A correct writer passes however long it takes.
 #[test]
 fn standalone_consent_writer_waits_for_a_held_workspace_consent_lock() {
-    use std::{
-        process::Stdio,
-        time::{Duration, Instant},
-    };
+    use std::{process::Stdio, time::Duration};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("state");
     let workspace = temp.path().to_str().unwrap();
@@ -425,6 +477,23 @@ fn standalone_consent_writer_waits_for_a_held_workspace_consent_lock() {
     };
     let record = lock.with_extension("json");
     let held = std::fs::read(&record).unwrap();
+    let hardened = lock_permissions(lock);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    assert!(
+        Command::new("icacls")
+            .arg(lock)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_ne!(lock_permissions(lock), hardened);
     let holder = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -432,26 +501,39 @@ fn standalone_consent_writer_waits_for_a_held_workspace_consent_lock() {
         .unwrap();
     holder.lock().unwrap();
 
-    let mut writer = command(&root, &["consent", "reset", workspace, "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let window = Instant::now() + Duration::from_secs(1);
-    let mut exited = writer.try_wait().unwrap();
-    while exited.is_none() && Instant::now() < window {
+    let mut writer = Writer(Some(
+        command(&root, &["consent", "reset", workspace, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let reach = std::time::Instant::now() + Duration::from_secs(30);
+    while lock_permissions(lock) != hardened {
+        if let Some(status) = writer.exit_within(Duration::ZERO) {
+            panic!("the writer exited while the test waited for it to harden the lock: {status:?}");
+        }
+        assert!(
+            std::time::Instant::now() < reach,
+            "the writer did not harden the lock"
+        );
         std::thread::sleep(Duration::from_millis(10));
-        exited = writer.try_wait().unwrap();
     }
+    let exited = writer.exit_within(Duration::from_secs(2));
     let while_held = std::fs::read(&record).unwrap();
     drop(holder);
-    let output = writer.wait_with_output().unwrap();
-    assert!(
-        exited.is_none(),
-        "the writer did not wait for the held lock: {output:?}"
-    );
+    if let Some(status) = exited {
+        panic!(
+            "the writer did not wait for the held lock: {status:?}, {:?}",
+            writer.output()
+        );
+    }
     assert_eq!(while_held, held);
-    let reset = successful(output);
+    assert!(
+        writer.exit_within(Duration::from_secs(30)).is_some(),
+        "the writer did not finish after the lock was released"
+    );
+    let reset = successful(writer.output());
     assert_eq!(reset["revoked"], false);
     let stored: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     assert_eq!(stored, reset);
