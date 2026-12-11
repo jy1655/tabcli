@@ -13,7 +13,8 @@
   after `tty` are not carried. Do not give the capture a terminal or a controlling TTY to
   restore them: zsh's `read -k` opens `/dev/tty` even with stdin redirected.
 - Processes left in the capture's process group after a successful capture are stopped,
-  counted and recorded; the launch continues (owner's decision, 2026-11-16). Never store, log
+  counted and recorded; the launch continues (owner's decision, 2026-11-16). A member that has
+  exited but is not yet reaped is neither counted nor a cleanup failure. Never store, log
   or show startup-file output or environment values, including in doctor.
 - The launch-owned `launch-host.json` admits one host per launch receipt under the lifecycle
   lock and only moves forward. Launch wait and repair settle a recorded host failure through
