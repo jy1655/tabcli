@@ -327,8 +327,9 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
                 (now + Duration::from_secs(30), FakeClock::new(now))
             }
             // The Claim stays current. Once the step has written its pending response, the
-            // liveness check before the key waits until the system clock reaches the deadline;
-            // the step's own clock stays before it.
+            // liveness check before the key waits until the system clock reaches the deadline.
+            // The step's own clock runs ten seconds behind, so the wall-clock expiry it puts in
+            // the key's input is still ahead: only the deadline handed on refuses the key.
             _ => {
                 let deadline = now + Duration::from_secs(3);
                 let directory = c.directory.clone();
@@ -337,7 +338,10 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
                         std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
                     }
                 })));
-                (deadline, FakeClock::new(now))
+                (
+                    deadline,
+                    FakeClock::new(now.checked_sub(Duration::from_secs(10)).unwrap()),
+                )
             }
         };
         let error = LaunchDialog {
