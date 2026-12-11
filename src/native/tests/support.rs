@@ -257,8 +257,8 @@ pub(in crate::native) fn assert_child_test_passed(output: &std::process::Output,
 
 /// Whether this process is a child run that a parent test handed on. `variable` names a token
 /// file in a directory the parent keeps for that run, and `{variable}_NONCE` holds the file's
-/// content. A variable inherited from the environment, or left over from an earlier run, names no
-/// such file (the parent removes the directory with its run), so the test takes its parent role.
+/// content. A missing variable, an unreadable file or a content mismatch selects the parent role.
+/// A matching pair selects the child role for any reader.
 pub(in crate::native) fn is_child_run(variable: &str) -> bool {
     let (Some(path), Some(nonce)) = (
         std::env::var_os(variable),
