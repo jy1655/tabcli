@@ -316,6 +316,22 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
             .record(CoreRecord::TurnClaim)
             .write_private(token.as_bytes())
             .unwrap();
+        // The wall clock stays where it is for the whole step, so the expiry the step puts in
+        // the key's input cannot pass however long the runner stalls.
+        let _wall = crate::native::session::launch::test_support::FixedWall::at(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        );
+        // The liveness hook is removed however the step leaves.
+        struct ClearLivenessHook;
+        impl Drop for ClearLivenessHook {
+            fn drop(&mut self) {
+                super::during_liveness_check(None);
+            }
+        }
+        let _clear_liveness_hook = ClearLivenessHook;
         let now = Instant::now();
         let (deadline, mut clock) = match case {
             "current" => (now + Duration::from_secs(30), FakeClock::new(now)),
@@ -329,7 +345,8 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
             // The Claim stays current. Once the step has written its pending response, the
             // liveness check before the key waits until the system clock reaches the deadline.
             // The step's own clock runs ten seconds behind, so the wall-clock expiry it puts in
-            // the key's input is still ahead: only the deadline handed on refuses the key.
+            // the key's input is ahead of the pinned wall clock: only the deadline handed on
+            // refuses the key.
             _ => {
                 let deadline = now + Duration::from_secs(3);
                 let directory = c.directory.clone();
@@ -363,7 +380,6 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
             },
         )
         .unwrap_err();
-        super::during_liveness_check(None);
         let detail = format!("{error:#}");
         assert!(detail.contains(outcome), "{case}: {detail}");
         // Only the key that passed the gate may have been sent.

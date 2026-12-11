@@ -1,5 +1,6 @@
-//! The close cause decides only how a Copy settles: an explicit close settles an ended Copy from
-//! its records, and the cleanup after a refused reopen refuses it and changes nothing. Each test
+//! These tests cover the close transaction's use of its cause when it encounters a Copy. An
+//! explicit close settles an ended Copy from its records, and the cleanup after a refused reopen
+//! refuses it and changes nothing. Each test
 //! starts at the production call that states the cause: `close-session --explicit` through
 //! `native::run`, and `close_surface_after_reopen_verification_failure` for the cleanup. Neither
 //! the fixture nor the test passes a cause of its own.

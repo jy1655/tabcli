@@ -157,10 +157,18 @@ fn with_installed_helper<T>(
             .is_none()
         );
     });
+    // Uninstalled however `run` leaves, so a panic does not leave it for the next test.
+    struct Uninstall;
+    impl Drop for Uninstall {
+        fn drop(&mut self) {
+            client::TEST_PROCESS_HELPER.with(|slot| {
+                slot.replace(None);
+            });
+        }
+    }
+    let uninstall = Uninstall;
     let result = run();
-    client::TEST_PROCESS_HELPER.with(|slot| {
-        slot.replace(None);
-    });
+    drop(uninstall);
     let helper = std::rc::Rc::into_inner(helper)
         .expect("the installed client keeps no helper")
         .into_inner();
@@ -1792,6 +1800,15 @@ pub(in crate::native) fn verify_provider_console_send(
         }
         ConsoleClaimRace::AtHelper => {}
     }
+    // An unconsumed checkpoint is cleared however the send leaves; the assertion below reads
+    // whether it was consumed before this runs.
+    struct ClearPasteCheckpoint;
+    impl Drop for ClearPasteCheckpoint {
+        fn drop(&mut self) {
+            AFTER_PASTE_CLAIM_CHECK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    let _clear_paste_checkpoint = ClearPasteCheckpoint;
     let after_input = match race {
         ConsoleClaimRace::AfterPasteClaimCheck { frame, .. } => Some(frame(token)),
         _ => None,
