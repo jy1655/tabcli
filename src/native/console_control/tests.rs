@@ -646,6 +646,10 @@ pub(in crate::native) fn isolated_root(test: &str, child: &str) -> Option<PathBu
         .env("HOME", root.path())
         .env("USERPROFILE", root.path())
         .env("CODEX_HOME", root.path())
+        // The provider stores live under the child's `HOME`; a caller's own directories
+        // would move a consent assessment or trust check outside the fixture.
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("PI_CODING_AGENT_DIR")
         .output()
         .unwrap();
     crate::native::tests::assert_child_ran_this_test(&output);
