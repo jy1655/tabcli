@@ -1197,14 +1197,22 @@ fn close_deadline_child_report_and_outer_timeout_continue_cleanup() {
                 "--timeout-secs",
                 "10",
             ]),
-            CLEANUP_BUDGET + COMMAND_MARGIN,
+            // The fixture that hangs outlasts any budget; a short one ends it sooner.
+            if hangs {
+                Duration::from_secs(1)
+            } else {
+                CLEANUP_BUDGET + COMMAND_MARGIN
+            },
         );
         assert!(!reply.ok);
-        assert!(reply.error.as_deref().unwrap().contains(if hangs {
-            "command timed out"
+        if hangs {
+            assert_eq!(
+                reply.error.as_deref(),
+                Some("self-test close-session command timed out")
+            );
         } else {
-            "close deadline"
-        }));
+            assert!(reply.error.as_deref().unwrap().contains("close deadline"));
+        }
         let mut ask = error("launch failed");
         ask.value = json!({"session":"session-owned"});
         let mut fake = fake([

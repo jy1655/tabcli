@@ -5,11 +5,7 @@ mod support;
 use support::{entries, manifest, status, success, write};
 
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::PathBuf,
-    process::{Command, Output},
-};
+use std::{fs, path::PathBuf, process::Output};
 
 const SOURCE: &str = "session-source";
 const TARGET: &str = "session-target";
@@ -67,11 +63,8 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        support::tabcli(self.root.path())
             .args(args)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.root.path())
-            .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
-            .stdin(std::process::Stdio::null())
             .output()
             .unwrap()
     }
@@ -640,15 +633,11 @@ fn prepare_attachment(fixture: &Fixture, mode: Option<&str>) -> (String, Value, 
     if let Some(mode) = mode {
         args.extend(["--context-mode", mode]);
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_tabcli"))
+    let output = support::tabcli(fixture.root.path())
         .args(args)
         .env("PATH", &bin)
-        .env("AGENT_BRIDGE_NATIVE_STATE_DIR", fixture.root.path())
         .env("HC_SOCKET", &socket)
         .env_remove("HC_SESSION")
-        .env_remove("HC_TERMINAL_ID")
-        .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
-        .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     assert!(!output.status.success());

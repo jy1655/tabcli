@@ -56,9 +56,8 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        support::tabcli(self.root.path())
             .args(args)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.root.path())
             .output()
             .unwrap()
     }

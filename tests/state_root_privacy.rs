@@ -8,10 +8,8 @@ use std::{
 };
 
 fn run(root: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tabcli"));
-    command
-        .args(args)
-        .env("AGENT_BRIDGE_NATIVE_STATE_DIR", root);
+    let mut command = support::tabcli(root);
+    command.args(args);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

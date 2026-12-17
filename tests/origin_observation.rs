@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 struct Root {
@@ -59,12 +59,7 @@ impl Root {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
-            .args(args)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.path())
-            .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
-            .output()
-            .unwrap()
+        support::tabcli(self.path()).args(args).output().unwrap()
     }
 
     fn status_of(&self, id: &str) -> Value {

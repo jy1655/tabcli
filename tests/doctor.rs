@@ -80,9 +80,8 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        support::tabcli(self.root.path())
             .args(args)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.root.path())
             // A probe that applies runs zsh startup files; never the developer's own.
             .env("ZDOTDIR", self.root.path())
             .output()
@@ -90,11 +89,8 @@ impl Fixture {
     }
 
     fn run_with_env(&self, args: &[&str], env: &[(&str, Option<&str>)]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tabcli"));
-        command
-            .args(args)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.root.path())
-            .env("ZDOTDIR", self.root.path());
+        let mut command = support::tabcli(self.root.path());
+        command.args(args).env("ZDOTDIR", self.root.path());
         for (key, value) in env {
             match value {
                 Some(value) => command.env(key, value),

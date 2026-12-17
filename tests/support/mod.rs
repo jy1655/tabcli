@@ -6,8 +6,20 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Command, Output, Stdio},
 };
+
+/// The built binary on the state root `root`, with no stdin and without the caller's managed
+/// session or Herdr terminal, which would otherwise decide what some commands do.
+pub fn tabcli(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tabcli"));
+    command
+        .env("AGENT_BRIDGE_NATIVE_STATE_DIR", root)
+        .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
+        .env_remove("HC_TERMINAL_ID")
+        .stdin(Stdio::null());
+    command
+}
 
 pub fn manifest(
     id: &str,
