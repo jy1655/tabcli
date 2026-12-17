@@ -288,8 +288,8 @@ session, which had no pane, stayed live, listed in no tab, and `close-session` t
 
 ## Linux / tmux
 
-This surface requires tmux 3.2 or later, resolved as an executable `tmux` on an absolute `PATH` entry;
-TAB uses its canonical path. No GUI window is opened. Use the shell-quoted command printed
+This surface requires Linux 5.3 or later and tmux 3.2 or later, resolved as an executable `tmux` on
+an absolute `PATH` entry; TAB uses its canonical path. No GUI window is opened. Use the shell-quoted command printed
 by `ask`/`tell` as `attach: ...`, or the JSON `attach_command` from turn output and `inspect`:
 
 ```sh
