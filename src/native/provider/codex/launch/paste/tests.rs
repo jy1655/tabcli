@@ -433,7 +433,10 @@ fn settle(mut claim: turn::Claim, result: TerminalSendResult) {
     match result {
         Ok(()) => claim.settle_delivery(turn::Delivery::Sent).unwrap(),
         Err(e) if e.delivery_may_have_occurred() => claim
-            .settle_delivery(turn::Delivery::Uncertain(e.error()))
+            .settle_delivery(turn::Delivery::Uncertain(
+                e.error(),
+                crate::native::session::turn::far_deadline(),
+            ))
             .unwrap(),
         Err(e) => claim
             .settle_delivery(turn::Delivery::NotSent(e.error()))

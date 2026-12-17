@@ -454,7 +454,8 @@ fn bound_pending_completion(
 pub(in crate::native) enum Delivery<'a> {
     Sent,
     NotSent(&'a anyhow::Error),
-    Uncertain(&'a anyhow::Error),
+    /// The request's deadline bounds the status write's wait for the lifecycle lock.
+    Uncertain(&'a anyhow::Error, Instant),
 }
 
 pub(in crate::native) struct Claim {
@@ -503,11 +504,7 @@ impl Claim {
             .context("turn claim has no session directory")?;
         match delivery {
             Delivery::Sent => Ok(()),
-            Delivery::Uncertain(error) => {
-                let error = terminal_safe_text(&format!("{error:#}"), true);
-                update_status_for_turn(directory, &self.token, SessionState::Working, Some(error))?;
-                Ok(())
-            }
+            Delivery::Uncertain(error, deadline) => self.settle_uncertain(error, deadline),
             Delivery::NotSent(error) => {
                 let error = terminal_safe_text(&format!("{error:#}"), true);
                 let _lock = Store::open_unchecked(directory).lock()?;
@@ -598,25 +595,33 @@ impl Claim {
         own_published_event(&store, &self.token, &self.receipt).unwrap_or(None)
     }
 
-    /// Uncertain settlement once the request's deadline has passed: the status write
-    /// (`status.error`, token-fenced as in `settle_delivery`) is made only when the lifecycle
-    /// lock is free at once, so a holder cannot keep the caller past its deadline. The Claim is
-    /// kept either way. Returns whether the status was written.
-    pub(in crate::native) fn settle_uncertain_after_deadline(
-        &mut self,
-        error: &anyhow::Error,
-    ) -> Result<bool> {
-        self.retained = true;
+    /// Uncertain settlement within the request's deadline: the status write (`status.error`,
+    /// token-fenced as in `settle_delivery`) waits for the lifecycle lock until `deadline`, and
+    /// after it tries the lock once, so a holder cannot keep the caller past its deadline. The
+    /// Claim is kept either way.
+    fn settle_uncertain(&self, error: &anyhow::Error, deadline: Instant) -> Result<()> {
         let directory = self
             .path
             .parent()
             .context("turn claim has no session directory")?;
-        let Some(_lock) = Store::open_unchecked(directory).try_lock()? else {
-            return Ok(false);
+        let store = Store::open_unchecked(directory);
+        let lock = match lock_before(&store, deadline)? {
+            Some(lock) => Some(lock),
+            None => store.try_lock()?,
+        };
+        let Some(_lock) = lock else {
+            return Ok(());
         };
         let error = terminal_safe_text(&format!("{error:#}"), true);
-        update_status_for_turn_locked(directory, &self.token, SessionState::Working, Some(error))
+        update_status_for_turn_locked(directory, &self.token, SessionState::Working, Some(error))?;
+        Ok(())
     }
+}
+
+// A deadline no test reaches.
+#[cfg(test)]
+pub(in crate::native) fn far_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(600)
 }
 
 // Test builds only: runs once while `own_published_event` holds the lifecycle lock.
@@ -679,15 +684,19 @@ fn own_published_event(
     )
 }
 
-/// The published event `name`, read as the wait reads a Result: after the wait's convergence,
-/// bounded by `deadline`, `events/` must be a real directory, and an event that carries an
-/// error is that error.
+/// The published event `name`, read as the wait reads a Result: `events/` must be a real
+/// directory, and an event that carries an error is that error. A completion journal left
+/// behind is converged first when the lifecycle lock can be taken before `deadline`; the event
+/// is already published, so a lock that stays busy or a failed recovery does not withhold it.
 pub(in crate::native) fn published_result(
     store: &Store,
     name: &str,
     deadline: Instant,
 ) -> Result<SessionEvent> {
-    store.converge_until(deadline)?;
+    if let Ok(Some(_lock)) = lock_before(store, deadline) {
+        let claim = store.record(CoreRecord::TurnClaim).path().to_owned();
+        let _ = recover_pending_completion_locked(store.directory(), &claim);
+    }
     let reader: &Reader = store;
     reader.require_events_directory()?;
     let event = reader.event_strict(name).map_err(anyhow::Error::msg)?;

@@ -150,7 +150,10 @@ fn initial_prompt_failures_distinguish_safe_abort_from_uncertain_delivery() {
         {
             let delivery_error = &anyhow::anyhow!("terminal delivery failed");
             let _ = claim.settle_delivery(if delivery_started {
-                turn::Delivery::Uncertain(delivery_error)
+                turn::Delivery::Uncertain(
+                    delivery_error,
+                    crate::native::session::turn::far_deadline(),
+                )
             } else {
                 turn::Delivery::NotSent(delivery_error)
             });
@@ -196,7 +199,10 @@ fn follow_up_terminal_send_failure_releases_only_confirmed_not_started_claims() 
         {
             let delivery_error = failure.error();
             let _ = claim.settle_delivery(if failure.delivery_may_have_occurred() {
-                turn::Delivery::Uncertain(delivery_error)
+                turn::Delivery::Uncertain(
+                    delivery_error,
+                    crate::native::session::turn::far_deadline(),
+                )
             } else {
                 turn::Delivery::NotSent(delivery_error)
             });
@@ -235,6 +241,7 @@ fn follow_up_cross_session_uncertainty_keeps_the_claim_and_records_its_reason() 
     {
         let _ = claim.settle_delivery(turn::Delivery::Uncertain(
             &anyhow::anyhow!("executed input was not reported").context("delivery unconfirmed"),
+            crate::native::session::turn::far_deadline(),
         ));
     };
     drop(claim);
@@ -277,9 +284,10 @@ fn late_cross_session_uncertainty_cannot_write_into_a_newer_turn() {
     .unwrap();
 
     {
-        let _ = delivered.settle_delivery(turn::Delivery::Uncertain(&anyhow::anyhow!(
-            "late report for the completed turn"
-        )));
+        let _ = delivered.settle_delivery(turn::Delivery::Uncertain(
+            &anyhow::anyhow!("late report for the completed turn"),
+            crate::native::session::turn::far_deadline(),
+        ));
     };
     drop(delivered);
 
@@ -319,7 +327,10 @@ fn delayed_terminal_delivery_failure_cannot_overwrite_a_replacement_turn() {
 
     let failure = delivery_uncertain_failure("turn A paste timed out");
     stale_claim
-        .settle_delivery(turn::Delivery::Uncertain(failure.error()))
+        .settle_delivery(turn::Delivery::Uncertain(
+            failure.error(),
+            crate::native::session::turn::far_deadline(),
+        ))
         .unwrap();
 
     let after: SessionStatus = read_json(&directory.path().join("status.json")).unwrap();
@@ -355,9 +366,10 @@ fn late_initial_cross_session_uncertainty_cannot_write_into_a_newer_turn() {
     assert_eq!(before.state.as_str(), "claimed");
 
     {
-        let _ = initial.settle_delivery(turn::Delivery::Uncertain(&anyhow::anyhow!(
-            "late initial report"
-        )));
+        let _ = initial.settle_delivery(turn::Delivery::Uncertain(
+            &anyhow::anyhow!("late initial report"),
+            crate::native::session::turn::far_deadline(),
+        ));
     };
     drop(initial);
 
@@ -382,6 +394,7 @@ fn initial_cross_session_uncertainty_keeps_its_own_claim_and_records_its_reason(
     {
         let _ = initial.settle_delivery(turn::Delivery::Uncertain(
             &anyhow::anyhow!("executed input was not reported").context("delivery unconfirmed"),
+            crate::native::session::turn::far_deadline(),
         ));
     };
     let token = initial.token().to_owned();

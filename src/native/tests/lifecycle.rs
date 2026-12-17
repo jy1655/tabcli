@@ -320,7 +320,10 @@ fn turn_lifecycle_converges_under_every_completion_exit_and_failure_order() {
                 }
                 TurnEvent::DelayedDeliveryFailure => {
                     let failure = delivery_uncertain_failure("paste timed out");
-                    let _ = claim.settle_delivery(turn::Delivery::Uncertain(failure.error()));
+                    let _ = claim.settle_delivery(turn::Delivery::Uncertain(
+                        failure.error(),
+                        crate::native::session::turn::far_deadline(),
+                    ));
                 }
             }
             let current: SessionStatus = read_json(&directory.path().join("status.json")).unwrap();

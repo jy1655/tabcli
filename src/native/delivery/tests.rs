@@ -1031,6 +1031,41 @@ fn complete_on_send(f: &Fixture, claim: &turn::Claim) {
     }));
 }
 
+// The lock is held by someone else for as long as these calls run: neither the uncertain
+// settlement nor the read of a published Result waits for it past the deadline.
+#[test]
+fn a_lock_that_stays_busy_delays_neither_settlement_nor_a_published_result_past_the_deadline() {
+    let f = Fixture::new();
+    let mut claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let event_file = claim.receipt().event_file.clone();
+    update_status(f.store.directory(), SessionState::Working, None, None).unwrap();
+    turn::Report::for_claim(&f.store, FirstPartyCli::Pi, Some(&token))
+        .complete("done", None, Some("correlation".into()))
+        .unwrap();
+    let _busy = f.store.lock().unwrap();
+    let within = |started: Instant| {
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(1500),
+            "{elapsed:?}"
+        );
+    };
+    let started = Instant::now();
+    let event = turn::published_result(&f.store, &event_file, started + Duration::from_millis(300))
+        .unwrap();
+    assert_eq!(event.message, "done");
+    within(started);
+    let started = Instant::now();
+    claim
+        .settle_delivery(turn::Delivery::Uncertain(
+            &anyhow::anyhow!("send cause"),
+            started + Duration::from_millis(300),
+        ))
+        .unwrap();
+    within(started);
+}
+
 // A request whose deadline has passed takes no lock for the evidence, even a free one: the
 // send stays uncertain.
 #[test]
