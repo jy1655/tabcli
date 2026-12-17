@@ -115,7 +115,12 @@ fn notify_payload_check(directory: Option<&Path>) -> crate::native::diagnostics:
             NOTIFY_PAYLOAD_ACTION,
         );
     };
-    let pending = match read_pending_turn(directory) {
+    let reader = Reader::open_unchecked(directory);
+    let pending = read_pending_turn(directory).and_then(|pending| match pending {
+        Some(pending) if turn_unfinished(&reader, &pending.claim_token)? => Ok(Some(pending)),
+        _ => Ok(None),
+    });
+    let pending = match pending {
         Ok(Some(pending)) => pending,
         Ok(None) => {
             return Check::new(
@@ -145,7 +150,7 @@ fn notify_payload_check(directory: Option<&Path>) -> crate::native::diagnostics:
     };
     if injected
         && matches!(
-            super::turn::binding(&Reader::open_unchecked(directory), &pending.claim_token),
+            super::turn::binding(&reader, &pending.claim_token),
             Ok(Some(_))
         )
     {
@@ -158,11 +163,10 @@ fn notify_payload_check(directory: Option<&Path>) -> crate::native::diagnostics:
         );
     }
     // The decoder `result` and `inspect` use: a receipt they refuse names no request here.
-    let pending_request =
-        requests::for_claim(&Reader::open_unchecked(directory), &pending.claim_token)
-            .ok()
-            .flatten()
-            .map(|receipt| receipt.request_id);
+    let pending_request = requests::for_claim(&reader, &pending.claim_token)
+        .ok()
+        .flatten()
+        .map(|receipt| receipt.request_id);
     let executable_units = std::env::current_exe()
         .map(|path| path.to_string_lossy().encode_utf16().count())
         .unwrap_or(0);
@@ -207,6 +211,40 @@ fn notify_payload_check(directory: Option<&Path>) -> crate::native::diagnostics:
             "pending_request": pending_request,
         })),
     }
+}
+
+/// Whether the turn of the pending-turn record `token` is still unfinished. The record stays
+/// after its turn ends, and a Claim can outlive a committed Close or the publication of its
+/// result (a journal publishes before the Claim is released), so all three are read here,
+/// with the predicate the read-only queries use and without recovering anything. A receipt
+/// that cannot be read gives no publication evidence; an unreadable Claim, Close or journal
+/// is an error.
+fn turn_unfinished(reader: &Reader, token: &str) -> Result<bool> {
+    use crate::native::session::{CoreRecord, schema::EVENT_READ_LIMIT, turn};
+    if turn::current_claim_token(reader)?.as_deref() != Some(token)
+        || reader.closed_if_present()?.is_some()
+    {
+        return Ok(false);
+    }
+    let Ok(Some(receipt)) = requests::for_claim(reader, token) else {
+        return Ok(true);
+    };
+    let pending: Option<turn::PendingTurnCompletion> = reader
+        .record(CoreRecord::Completion)
+        .optional_json_with(|text| serde_json::from_str(text))?;
+    if let Some(pending) = &pending {
+        turn::validate_pending_completion(pending)?;
+    }
+    let journaled = pending.filter(|pending| pending.event_file == receipt.event_file);
+    let read = journaled
+        .as_ref()
+        .map(|pending| reader.journaled_event_state_within(pending, EVENT_READ_LIMIT))
+        .transpose()?;
+    Ok(!turn::event_published(
+        journaled.is_some(),
+        read.as_ref(),
+        true,
+    ))
 }
 
 /// The fallback for a pending turn whose record carries no sizes: the preserved initial
@@ -359,7 +397,6 @@ fn diagnose_daemon_output(
         output.status.success(),
         &output.stdout,
         &output.stderr,
-        false,
         version,
     );
     let (availability, reason, detail) = match classified {
@@ -386,12 +423,9 @@ fn classify_codex_daemon_probe(
     success: bool,
     stdout: &[u8],
     stderr: &[u8],
-    output_truncated: bool,
     provider_version: &str,
 ) -> Result<()> {
-    if output_truncated {
-        bail!("Codex daemon probe output exceeded the safety limit");
-    }
+    // Output past the probe's limit never reaches here: `process_env::probe` fails instead.
     if !success {
         bail!(
             "Codex local app-server daemon is unavailable for {provider_version}: {}",

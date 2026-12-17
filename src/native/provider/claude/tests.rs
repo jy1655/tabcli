@@ -1890,3 +1890,90 @@ fn the_store_only_answer_reads_the_store_alone() {
         }
     }
 }
+
+// A launch below the completion floor is refused by the launch plan, naming the platforms the
+// refusal covers.
+#[test]
+fn launch_below_the_completion_floor_names_its_platforms() {
+    for (windows, platform) in [(true, "native Windows"), (false, "macOS and Linux")] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("session-floorplan");
+        std::fs::create_dir(&directory).unwrap();
+        Store::open_unchecked(&directory)
+            .write_manifest(&crate::native::session::schema::SessionManifest {
+                schema: 1,
+                id: "session-floorplan".into(),
+                provider: "claude".into(),
+                provider_path: "claude".into(),
+                provider_version: "2.1.301 (Claude Code)".into(),
+                workspace: root.path().into(),
+                title: "Claude floor fixture".into(),
+                model: None,
+                effort: None,
+                yolo: false,
+                created_unix_ms: 1,
+            })
+            .unwrap();
+        let Err(error) = prepare_launch_for_platform(
+            LaunchContext {
+                bridge_executable: Path::new("/opt/agent-bridge"),
+                directory: &directory,
+                workspace: root.path(),
+                title: "Human title",
+                prompt: "review this",
+                yolo: false,
+                model: None,
+                effort: None,
+                provider_version: "2.1.301 (Claude Code)",
+            },
+            windows,
+        ) else {
+            panic!("a version below the floor must refuse the launch");
+        };
+        assert!(
+            error.to_string().starts_with(&format!(
+                "{platform} Claude completion requires stable Claude Code 2.1.302"
+            )),
+            "{error}"
+        );
+    }
+}
+
+// Doctor's recovery advice for a session without native completion covers every platform
+// that is not native Windows.
+#[test]
+fn doctor_recovery_for_a_legacy_session_names_macos_and_linux() {
+    use crate::native::diagnostics::Context;
+    use completion::CompletionRecordFixture;
+    for legacy in [None, Some(CompletionRecordFixture::LEGACY_STOP_MODE)] {
+        let directory = tempfile::tempdir().unwrap();
+        if let Some(fixture) = legacy {
+            fixture.write(directory.path());
+        }
+        let checks = ADAPTER.diagnose(Context {
+            directory: Some(directory.path()),
+            manifest: None,
+            executable: None,
+            current_version: Some("2.1.302"),
+            workspace: directory.path(),
+            probe: false,
+            deadline: std::time::Instant::now(),
+            environment: &crate::native::consent::Environment::default(),
+        });
+        let row = serde_json::to_value(
+            checks
+                .iter()
+                .find(|check| check.id == "claude_completion")
+                .unwrap(),
+        )
+        .unwrap();
+        let action = row["next_action"].as_str().unwrap();
+        assert!(
+            action
+                .to_lowercase()
+                .contains("on macos and linux start a fresh ask"),
+            "{action}"
+        );
+        assert!(action.contains("native Windows"), "{action}");
+    }
+}

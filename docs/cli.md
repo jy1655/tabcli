@@ -1501,8 +1501,11 @@ preserved initial prompt still exists. Off Windows it is `available` /
 probably failed to reach TAB), `unavailable` / `codex_notify_payload_near_limit` when fewer
 than 4,096 units remain for the answer, and `available` / `codex_notify_payload_within_limit`
 otherwise. It is `unknown` / `session_required` without a session, `unknown` /
-`codex_turn_not_pending` when no Codex turn is pending, and `unknown` /
-`codex_pending_prompt_unavailable` when the pending-turn record cannot be read or when a turn
+`codex_turn_not_pending` when no Codex turn is pending (a pending-turn record belongs to an
+ended turn once its Claim is no longer current, a Close is committed or its result is
+published, as `result` judges publication; doctor repairs none of these), and `unknown` /
+`codex_pending_prompt_unavailable` when the pending-turn record, the Claim, the Close record
+or the completion journal cannot be read or when a turn
 installed before this version has lost its initial prompt record. If the request stays pending
 while the session is working after a long turn, read the answer from Codex's rollout record and
 close the session; never resend. Otherwise keep prompts and requested answers short on Windows.

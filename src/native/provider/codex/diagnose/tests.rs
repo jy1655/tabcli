@@ -230,6 +230,126 @@ fn lifecycle_doctor_terminal_kinds_come_only_from_committed_provenance() {
     }
 }
 
+// The budget row exactly as `doctor` emits it for a session, without probes.
+fn budget_row(directory: &Path) -> (crate::native::diagnostics::Availability, &'static str) {
+    let environment = crate::native::consent::Environment::default();
+    let check = diagnose_codex(crate::native::diagnostics::Context {
+        directory: Some(directory),
+        manifest: None,
+        executable: None,
+        current_version: Some("0.163.0"),
+        workspace: directory,
+        probe: false,
+        deadline: std::time::Instant::now(),
+        environment: &environment,
+    })
+    .into_iter()
+    .find(|check| check.id == "codex_notify_payload_budget")
+    .unwrap();
+    (check.availability, check.reason_code)
+}
+
+// A launched Codex session with a pending turn for its current Claim, whose budget doctor
+// still estimates.
+fn pending_turn_fixture(root: &Path) -> (std::path::PathBuf, String) {
+    use crate::native::session::{SessionState, turn, update_status};
+    let dir = super::super::test_support::launch_session(root, Some("0.163.0"));
+    update_status(&dir, SessionState::Working, None, None).unwrap();
+    let token = turn::current_claim_token(&Reader::open_unchecked(&dir))
+        .unwrap()
+        .unwrap();
+    super::super::install_pending_turn_for_prompt(&dir, &token, "hello").unwrap();
+    assert_ne!(budget_row(&dir).1, "codex_turn_not_pending");
+    (dir, token)
+}
+
+fn assert_not_pending_without_repair(dir: &Path) {
+    let before = crate::native::reopen::tests::snapshot_directory(dir);
+    assert!(super::super::read_pending_turn(dir).unwrap().is_some());
+    assert_eq!(
+        budget_row(dir),
+        (
+            crate::native::diagnostics::Availability::Unknown,
+            "codex_turn_not_pending"
+        )
+    );
+    assert_eq!(
+        crate::native::reopen::tests::snapshot_directory(dir),
+        before
+    );
+}
+
+// The pending-turn record outlives its turn: an unbound Claim that notify completed is no
+// longer pending.
+#[test]
+fn notify_budget_reports_no_pending_turn_after_its_request_completed() {
+    use crate::native::session::{Store, turn};
+    let root = tempfile::tempdir().unwrap();
+    let (dir, token) = pending_turn_fixture(root.path());
+    turn::Report::for_claim(
+        &Store::open_unchecked(&dir),
+        agent_bridge::FirstPartyCli::Codex,
+        Some(&token),
+    )
+    .with_provenance(Some("codex_notify"))
+    .complete("answer", None, None)
+    .unwrap();
+    assert_not_pending_without_repair(&dir);
+}
+
+// A result published before its Claim was released (the sync of `events/` failed after the
+// event's rename) ends the turn, though the Claim and the journal remain.
+#[test]
+fn notify_budget_reports_no_pending_turn_once_its_result_is_published() {
+    use crate::native::session::{CoreRecord, Store, primitives, turn};
+    let root = tempfile::tempdir().unwrap();
+    let (dir, token) = pending_turn_fixture(root.path());
+    let store = Store::open_unchecked(&dir);
+    let error = primitives::with_sync_failure(store.record(CoreRecord::Events).path(), || {
+        turn::Report::for_claim(&store, agent_bridge::FirstPartyCli::Codex, Some(&token))
+            .with_provenance(Some("codex_notify"))
+            .complete("answer", None, None)
+    })
+    .unwrap_err();
+    assert!(primitives::injected_sync_failure(&error));
+    assert_eq!(
+        turn::current_claim_token(&store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert!(
+        store
+            .record(CoreRecord::Completion)
+            .bytes()
+            .unwrap()
+            .is_some()
+    );
+    assert_not_pending_without_repair(&dir);
+}
+
+// A Close committed by its tombstone ends the turn, though the interrupted close left the
+// Claim in place.
+#[test]
+fn notify_budget_reports_no_pending_turn_after_a_committed_close() {
+    use crate::native::session::{CoreRecord, Store, close, turn};
+    let root = tempfile::tempdir().unwrap();
+    let (dir, token) = pending_turn_fixture(root.path());
+    let store = Store::open_unchecked(&dir);
+    assert!(
+        close::interruption::during(close::interruption::Point::ClosedTombstoneWritten, || {
+            close::close(&store, None, close::budget::close_deadline(), |_| {
+                Ok(crate::native::terminal::CloseOutcome::Closed.into())
+            })
+        })
+        .is_err()
+    );
+    assert!(store.record(CoreRecord::Closed).bytes().unwrap().is_some());
+    assert_eq!(
+        turn::current_claim_token(&store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert_not_pending_without_repair(&dir);
+}
+
 #[test]
 fn notify_budget_remains_for_injected_unbound_and_not_injected_claims() {
     use crate::native::session::{Store, turn};
@@ -413,14 +533,8 @@ fn diagnostic_daemon_availability_describes_the_optional_shared_server() {
         );
         assert_eq!(
             check.availability == Available,
-            super::classify_codex_daemon_probe(
-                success,
-                &output.stdout,
-                &output.stderr,
-                false,
-                "0.153.2"
-            )
-            .is_ok()
+            super::classify_codex_daemon_probe(success, &output.stdout, &output.stderr, "0.153.2")
+                .is_ok()
         );
     }
 }
@@ -468,44 +582,27 @@ fn codex_daemon_probe_requires_a_running_compatible_app_server() {
             true,
             br#"{"status":"running","appServerVersion":"0.149.0"}"#,
             b"",
-            false,
             "codex-cli 0.153.2",
         )
         .is_ok()
     );
 
-    for (success, stdout, stderr, truncated) in [
-        (false, b"".as_slice(), b"socket missing".as_slice(), false),
-        (
-            true,
-            br#"{"status":"running","appServerVersion":"0.153.2"}"#.as_slice(),
-            b"".as_slice(),
-            true,
-        ),
-        (true, b"not json".as_slice(), b"".as_slice(), false),
+    for (success, stdout, stderr) in [
+        (false, b"".as_slice(), b"socket missing".as_slice()),
+        (true, b"not json".as_slice(), b"".as_slice()),
         (
             true,
             br#"{"status":"stopped","appServerVersion":"0.153.2"}"#.as_slice(),
             b"".as_slice(),
-            false,
         ),
-        (
-            true,
-            br#"{"status":"running"}"#.as_slice(),
-            b"".as_slice(),
-            false,
-        ),
+        (true, br#"{"status":"running"}"#.as_slice(), b"".as_slice()),
         (
             true,
             br#"{"status":"running","appServerVersion":"0.148.9"}"#.as_slice(),
             b"".as_slice(),
-            false,
         ),
     ] {
-        assert!(
-            classify_codex_daemon_probe(success, stdout, stderr, truncated, "codex-cli 0.153.2",)
-                .is_err()
-        );
+        assert!(classify_codex_daemon_probe(success, stdout, stderr, "codex-cli 0.153.2").is_err());
     }
 }
 
@@ -585,10 +682,10 @@ fn notify_payload_budget_classifies_by_host_and_remaining_budget() {
 #[test]
 fn notify_payload_check_reads_the_pending_initial_prompt_and_reports_unknown_otherwise() {
     use crate::native::diagnostics::{Availability, Context};
-    use crate::native::session::{CoreRecord, Store};
+    use crate::native::session::{CoreRecord, Store, turn};
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("session-codexbudget");
-    std::fs::create_dir(&directory).unwrap();
+    std::fs::create_dir_all(directory.join("events")).unwrap();
     let environment = crate::native::consent::Environment::default();
     let check = |directory: Option<&std::path::Path>| {
         let checks = diagnose_codex(Context {
@@ -620,8 +717,11 @@ fn notify_payload_check_reads_the_pending_initial_prompt_and_reports_unknown_oth
         (Availability::Unknown, "codex_turn_not_pending")
     );
 
-    let claim = "1700000000000-1";
-    super::super::install_pending_turn(&directory, claim).unwrap();
+    let claim = turn::claim(&Store::open_unchecked(&directory), &[]).unwrap();
+    let token = claim.token().to_owned();
+    let receipt = claim.receipt().clone();
+    claim.retain();
+    super::super::install_pending_turn(&directory, &token).unwrap();
     let (availability, reason, row) = check(Some(&directory));
     assert_eq!(
         (availability, reason),
@@ -660,7 +760,7 @@ fn notify_payload_check_reads_the_pending_initial_prompt_and_reports_unknown_oth
     );
     assert!(evidence["envelope_units"].as_u64().unwrap() >= 300);
     assert!(evidence["answer_budget_units"].as_u64().unwrap() > 4_096);
-    assert!(evidence["pending_request"].is_null());
+    assert_eq!(evidence["pending_request"], receipt.request_id);
     assert!(row["next_action"].as_str().unwrap().contains("rollout"));
     assert!(
         row["detail"]
@@ -675,8 +775,7 @@ fn notify_payload_check_reads_the_pending_initial_prompt_and_reports_unknown_oth
     // delivery has removed the initial prompt record.
     let delivered = "x".repeat(10_000);
     let pending =
-        super::super::install_pending_turn_for_prompt(&directory, "1700000000000-3", &delivered)
-            .unwrap();
+        super::super::install_pending_turn_for_prompt(&directory, &token, &delivered).unwrap();
     let (_, _, row) = check(Some(&directory));
     assert_eq!(row["evidence"]["source"], "pending_turn_record");
     assert_eq!(
@@ -716,17 +815,16 @@ fn notify_payload_check_reads_the_pending_initial_prompt_and_reports_unknown_oth
     // valid receipt names the request, and a receipt that decoder refuses names none.
     use crate::native::session::requests;
     let store = Store::open_unchecked(&directory);
-    let receipt = requests::create(&store, "1700000000000-3", &[]).unwrap();
     let (_, _, row) = check(Some(&directory));
     assert_eq!(row["evidence"]["pending_request"], receipt.request_id);
     let mut other_claim = serde_json::to_value(&receipt).unwrap();
     other_claim["claim_token"] = "1700000000000-9".into();
     store
         .record(CoreRecord::Requests)
-        .child("1700000000000-3.json")
+        .child(&format!("{token}.json"))
         .write_json(&other_claim)
         .unwrap();
-    assert!(requests::for_claim(&store, "1700000000000-3").is_err());
+    assert!(requests::for_claim(&store, &token).is_err());
     let (_, _, row) = check(Some(&directory));
     assert!(row["evidence"]["pending_request"].is_null());
 }
