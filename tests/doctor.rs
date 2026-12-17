@@ -527,8 +527,13 @@ fn only_opt_in_probe_executes_local_cli_and_keeps_session_records_identical() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new("codex");
     let executable = fixture.root.path().join("provider");
-    // Any extra invocation (queue, login, daemon start, etc.) fails the reported check.
-    fs::write(&executable, "#!/bin/sh\ncase \"$*\" in\n--version) printf 'codex-cli 0.153.2\\n';;\n'app-server daemon version') printf '{\"status\":\"running\",\"appServerVersion\":\"0.153.2\"}\\n';;\n*) exit 99;;\nesac\n").unwrap();
+    // Each invocation logs its argument count, first and last argument outside the root, at
+    // the path the environment names.
+    let calls = tempfile::tempdir().unwrap();
+    let log = calls.path().join("calls");
+    let env = [("PROVIDER_CALL_LOG", log.to_str())];
+    fs::write(&executable, "#!/bin/sh\nfor last; do :; done\nprintf '%s %s %s\\n' \"$#\" \"$1\" \"$last\" >> \"$PROVIDER_CALL_LOG\"\ncase \"$*\" in\n--version) printf 'codex-cli 0.153.2\\n';;\n'app-server daemon version') printf '{\"status\":\"running\",\"appServerVersion\":\"0.153.2\"}\\n';;\n*) exit 99;;\nesac\n").unwrap();
+    let logged = || fs::read_to_string(&log).unwrap_or_default();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     write(
         &fixture.directory.join("events/event-1.json"),
@@ -538,7 +543,7 @@ fn only_opt_in_probe_executes_local_cli_and_keeps_session_records_identical() {
         }),
     );
     let before = entries(fixture.root.path());
-    let passive = fixture.doctor();
+    let passive = report(fixture.run_with_env(&["doctor", "session-doctor", "--json"], &env));
     assert_eq!(
         check(&passive, "provider_version")["availability"],
         "unknown"
@@ -547,7 +552,14 @@ fn only_opt_in_probe_executes_local_cli_and_keeps_session_records_identical() {
         check(&passive, "codex_daemon")["reason_code"],
         "probe_not_requested"
     );
-    let value = report(fixture.run(&["doctor", "session-doctor", "--probe", "--json"]));
+    assert_eq!(logged(), "");
+    let value =
+        report(fixture.run_with_env(&["doctor", "session-doctor", "--probe", "--json"], &env));
+    // The version, the daemon version and the hook-trust app-server, nothing else.
+    assert_eq!(
+        logged(),
+        "1 --version --version\n3 app-server version\n3 -c app-server\n"
+    );
     assert_eq!(
         check(&value, "provider_version")["reason_code"],
         "version_supported"
