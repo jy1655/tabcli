@@ -1812,7 +1812,8 @@ skipped; pruning never closes a running session to make it eligible.
 
 Human output says `pruned SESSION` per removal and `failed SESSION: REASON` per session it could not
 remove, then gives a count, or says `no eligible closed TAB sessions`. JSON has `ok`,
-`closed_before_days`, `pruned`, and `failed` (objects with `session` and `error`).
+`closed_before_days`, and `pruned`, and `failed` (objects with `session` and `error`) when a
+session could not be removed.
 
 No eligible sessions is success. Invalid retention, missing acknowledgement, and I/O or owner
 inspection errors can fail. Correct the retention value or include `--explicit` only when you intend

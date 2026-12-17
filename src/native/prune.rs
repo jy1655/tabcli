@@ -87,12 +87,15 @@ fn report(request: &PruneRequest, pruned: &Pruned, finished: bool) -> Result<Str
             .iter()
             .map(|(id, error)| serde_json::json!({"session": id, "error": format!("{error:#}")}))
             .collect();
-        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+        let mut value = serde_json::json!({
             "ok": finished && failed.is_empty(),
             "closed_before_days": request.closed_before_days,
             "pruned": pruned.removed,
-            "failed": failed,
-        }))?);
+        });
+        if !failed.is_empty() {
+            value["failed"] = failed.into();
+        }
+        return Ok(serde_json::to_string_pretty(&value)?);
     }
     if finished && pruned.removed.is_empty() && pruned.failed.is_empty() {
         return Ok("no eligible closed TAB sessions".to_owned());
@@ -349,8 +352,10 @@ mod tests {
         let clean = Pruned::default();
         let value: serde_json::Value =
             serde_json::from_str(&report(&request(true), &clean, true).unwrap()).unwrap();
-        assert_eq!(value["ok"], true);
-        assert_eq!(value["failed"], serde_json::json!([]));
+        assert_eq!(
+            value,
+            serde_json::json!({"ok": true, "closed_before_days": 1, "pruned": []})
+        );
         assert_eq!(
             report(&request(false), &clean, true).unwrap(),
             "no eligible closed TAB sessions"
