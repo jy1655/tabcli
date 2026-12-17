@@ -900,7 +900,10 @@ pub(super) fn parse_ask(args: &[OsString]) -> Result<NativeCommand> {
         index += 1;
     }
     context::apply_mode(&mut context_results, context_mode)?;
-    let workspace = workspace.unwrap_or(std::env::current_dir()?);
+    let workspace = match workspace {
+        Some(workspace) => workspace,
+        None => std::env::current_dir()?,
+    };
     let ValidatedStartOptions {
         prompt,
         title,

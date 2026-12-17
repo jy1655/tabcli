@@ -123,9 +123,10 @@ TAB then requests one guarded Return: the helper compares the entire accepted sc
 writes no Return if it changed, which ends the delivery. Because Codex 0.175.0, while its
 paste-burst detection is active, does not submit on a Return it reads within 120 ms of the last
 pasted character, even after it has drawn the paste, TAB waits one second after the first
-complete read returned. It then observes the screen again as before, until a complete draft or
-the request deadline (a hook-review picker or trust dialog ends it at once), and guards the
-screen that observation accepts. The wait covers the window for a draft accepted by its exact
+complete read returned. It then observes the screen again as before and guards the screen that
+observation accepts. Each observation of the draft, the first and this one, lasts until a
+complete draft, 60 s without one or the request deadline, whichever comes first, and ends the
+delivery with no Return when it sees none (a hook-review picker or trust dialog ends it at once). The wait covers the window for a draft accepted by its exact
 marker; a draft accepted by its placeholder count rests on the count heuristic above. Injected text and Return helpers
 also check the addressed claim, session status and original expiry under the lifecycle lock
 immediately at dispatch. A diagnostic that describes a parsed screen names its class (for a

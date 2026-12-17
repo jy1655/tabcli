@@ -13,7 +13,7 @@ Usage:
   tabcli hold <session> [--release] [--json]
   tabcli cancel <session> [--json]
   tabcli reopen <closed-session> (--prompt TEXT | --prompt-file PATH) [--title NAME]
-      [--model MODEL] [--effort EFFORT] [--terminal <windows-console>] [--yolo] [--timeout-secs N]
+      [--model MODEL] [--effort EFFORT] [--terminal <windows-console|herdr>] [--yolo] [--timeout-secs N]
       [--detach] [--json]
   tabcli sessions [--workspace PATH] [--provider <codex|claude|agy|pi>] [--state STATE]
       [--sort <id|updated>] [--json]

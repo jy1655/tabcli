@@ -180,7 +180,7 @@ Titles must be Unicode text. TAB keeps at most 80 characters, replaces controls 
 and collapses whitespace. The result must be nonempty. Titles are record labels. A terminal
 can also use its own ownership title.
 
-`--terminal` defaults to platform detection (Herdr inside an hc terminal on Linux, otherwise tmux on Linux; on Windows, Herdr inside an hc terminal for a provider that runs there, otherwise the managed console). Documented values are `ghostty`, `herdr` (aliases `hc` and `herdr-core`; macOS, Linux, and Windows except Codex), `iterm2`, `terminal`,
+`--terminal` defaults to platform detection: inside an hc terminal, Herdr when the provider at its installed version can run there, otherwise the terminal the OS chooses (Ghostty on macOS, tmux on Linux, the managed console on Windows); outside hc, the invoking terminal on macOS (Terminal.app when it cannot identify one), tmux on Linux and the managed console on Windows. Documented values are `ghostty`, `herdr` (aliases `hc` and `herdr-core`; macOS, Linux, and Windows except Codex), `iterm2`, `terminal`,
 `tmux`, `warp`, `wezterm`, and `windows-console`; only platform-supported values can launch. See [terminal
 selection](terminals.md#selection-and-settings), including accepted aliases.
 Before it creates the Surface, TAB reproduces the launch host's check of the new session
@@ -422,7 +422,7 @@ Use `reopen` to continue a closed Claude conversation on native Windows in a new
 
 ```text
 tabcli reopen SESSION (--prompt TEXT | --prompt-file PATH) [--title NAME]
-    [--model MODEL] [--effort EFFORT] [--terminal windows-console] [--yolo]
+    [--model MODEL] [--effort EFFORT] [--terminal windows-console|herdr] [--yolo]
     [--timeout-secs N] [--detach] [--json]
 ```
 
@@ -2151,8 +2151,9 @@ For Codex and Claude, a waited success can add `question_emitted`, `question_emi
 and `question_observation`, and for Claude `question_deflected` and `question_deflection_count`,
 as described in [result](#result); it never adds question content.
 
-`attach_command` is present when the active terminal handle is tmux: the shell-quoted
-`tmux -S '<socket>' attach` command for watching or typing in the pane. The same turn output
+`attach_command` is present when the active terminal handle is tmux or Herdr: the shell-quoted
+`tmux -S '<socket>' attach` command, or for Herdr the `hc attach` command with the core's
+`HC_SOCKET` (a PowerShell line on Windows), for watching or typing in the pane. The same turn output
 used by `reopen` carries it when applicable. Text `ask`/`tell` output prints `attach: ...`.
 
 A pre-claim Hold refusal in `tell --json` has `schema_version`, `ok:false`, `session`, and `error`, without
@@ -2339,7 +2340,10 @@ Fields: `schema_version`, `ok`, `session`, `provider`, `workspace`, `title`, `st
 `resumed_from`, `workspace_consent`, `owner_process_alive`, `owner_identity_verified`, `owner`,
 `recovery_required`, `turn_claimed`, `unreadable_requests`, `request_index_error`,
 `recorded_events`, `latest_result`, `requests`, `capabilities`, `origin`, and `origin_observation`.
-An active tmux handle adds `attach_command`, the shell-quoted `tmux -S '<socket>' attach` command.
+For an active tmux or Herdr handle, inspect includes [`attach_command`](#ask-and-tell) when TAB
+can format an attach command for the recorded endpoint on this platform.
+A Claude session can add `provider_completion` when the reader lock and the current Claim allow
+its completion candidate to be read; see [Claude Code](providers.md#claude-code).
 `configured` contains `model`, `effort`, `yolo`,
 and `provider_version_at_launch`. `capabilities` contains `schema_version`, `observed_unix_ms`,
 `cancel`, `tell` and `questions`, as described under [inspect](#inspect). Request references include `request_id`, `created_unix_ms`,

@@ -143,12 +143,14 @@ Unless you set `AGENT_BRIDGE_NATIVE_STATE_DIR`, TAB stores records at:
 
 | Platform | State root |
 | --- | --- |
-| macOS | `$HOME/.agent-bridge/native-sessions` |
+| macOS and Linux, with `HOME` set | `$HOME/.agent-bridge/native-sessions` |
 | Windows, with `HOME` set | `$env:HOME\.agent-bridge\native-sessions` |
 | Windows, with `HOME` unset | `$env:USERPROFILE\.agent-bridge\native-sessions` |
 
-The code uses `HOME` first, then `USERPROFILE`, on both platforms. The override replaces the
-entire root. `settings.json` in that root holds TAB's surface-creation preferences.
+The code uses `HOME` first, then `USERPROFILE`, on every platform. The override replaces the
+entire root. `settings.json` in that root holds the values of `tabcli settings`: TAB's
+surface-creation preferences, the Codex memory-workspace launch admission and the Codex
+lifecycle hooks, Claude question deflection and Codex question notice launch choices.
 
 Inside a session directory, these are the records most useful when checking a request. Some
 exist only during a turn or after close; `agy.log` is specific to Agy.
@@ -317,10 +319,11 @@ Some transient delivery records are removed as turns settle, so retained history
 every intermediate delivery artifact.
 
 To remove all TAB records, first close every session in the root you intend to delete. For
-the default macOS root, run this only after those closes succeed:
+the default macOS or Linux root under a nonempty `HOME`, run the following command after those
+closes succeed. If `HOME` is unset, use the exact root under `USERPROFILE`.
 
 ```sh
-rm -rf -- "$HOME/.agent-bridge/native-sessions"
+rm -rf -- "${HOME:?HOME is unset or empty}/.agent-bridge/native-sessions"
 ```
 
 For the default Windows root when `HOME` is unset, the PowerShell command is:

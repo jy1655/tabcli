@@ -104,6 +104,48 @@ fn ask_refuses_the_memory_workspace_for_every_provider_before_any_record_exists(
     }
 }
 
+// A worktree removed under the caller leaves a current directory that no longer exists, which
+// only macOS and Linux allow; an explicit --workspace does not need it.
+#[cfg(unix)]
+#[test]
+fn ask_with_a_workspace_does_not_read_a_removed_current_directory() {
+    let fixture = Fixture::new();
+    let home = fixture.directory("home");
+    let memory = fixture.directory("home/.codex/memories");
+    let removed = fixture.directory("removed");
+    let ask = fixture.command_builder(
+        &[
+            "ask",
+            "codex",
+            "--workspace",
+            memory.to_str().unwrap(),
+            "--prompt",
+            "must not be delivered",
+            "--json",
+        ],
+        &[("HOME", &home)],
+    );
+    // The shell enters the directory and removes it before it becomes TAB.
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", r#"cd "$1" && rmdir "$1" && shift && exec "$@""#, "sh"])
+        .arg(&removed)
+        .arg(ask.get_program())
+        .args(ask.get_args())
+        .stdin(std::process::Stdio::null());
+    for (name, value) in ask.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let output = command.output().unwrap();
+    assert!(!removed.exists());
+    let error = error_of(&output);
+    assert!(error.contains(&refusal(&memory, &memory)), "{error}");
+    assert!(!fixture.root.exists(), "a record was created");
+}
+
 #[test]
 fn the_caller_environment_names_the_codex_home_and_the_workspace_does_not() {
     let fixture = Fixture::new();
