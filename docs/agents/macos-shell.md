@@ -30,6 +30,6 @@
   capture failure's reason, elapsed time, and any available budget, exit status or signal.
   When writing a diagnosed host failure returns an error, the host retains the diagnosed
   reason and attempts to log the write error.
-- Terminal.app and Warp type the launch into the terminal's own shell, and Ghostty starts a
+- Terminal.app types the launch into the terminal's own shell, and Ghostty starts a
   clean shell with the launcher's `PATH`; this boundary does not change them.
 

@@ -315,7 +315,7 @@ impl Row {
 
 #[test]
 fn r3_live_owner_absent_surface_requires_teardown() {
-    for kind in [Iterm2, Ghostty, Warp, WezTerm, AppleTerminal] {
+    for kind in [Iterm2, Ghostty, WezTerm, AppleTerminal] {
         let mut row = Row::new(kind);
         row.live = true;
         row.proof_error = true;
@@ -352,7 +352,7 @@ fn r3_ended_terminal_incarnation_requires_teardown() {
 
 #[test]
 fn r3_presence_present_unknown_or_error_preserves_original_proof_error() {
-    for kind in [Iterm2, Ghostty, Warp, WezTerm, AppleTerminal] {
+    for kind in [Iterm2, Ghostty, WezTerm, AppleTerminal] {
         for presence in ["present", "unknown", "error"] {
             let mut row = Row::new(kind);
             row.live = true;
@@ -380,7 +380,7 @@ fn r3_presence_present_unknown_or_error_preserves_original_proof_error() {
 
 #[test]
 fn r3_absence_then_failed_attestation_writes_nothing() {
-    for kind in [Iterm2, Ghostty, Warp, WezTerm, AppleTerminal] {
+    for kind in [Iterm2, Ghostty, WezTerm, AppleTerminal] {
         let mut row = Row::new(kind);
         row.live = true;
         row.proof_error = true;
@@ -579,7 +579,7 @@ fn failed_start_shortcut_requires_failed_bound_owner_and_unspawned_launch() {
 
 #[test]
 fn resumable_close_intent_native_surfaces_surface_only() {
-    for kind in [Warp, WezTerm, Ghostty] {
+    for kind in [WezTerm, Ghostty] {
         let mut row = Row::new(kind);
         row.intent = true;
         row.check(
@@ -752,7 +752,7 @@ fn failed_start_shortcut_refuses_an_unbound_owner() {
 
 #[test]
 fn dead_owner_surface_absent_or_present() {
-    for kind in [Iterm2, Ghostty, Warp, WezTerm, AppleTerminal] {
+    for kind in [Iterm2, Ghostty, WezTerm, AppleTerminal] {
         for present in [false, true] {
             let mut row = Row::new(kind);
             row.present = present;
@@ -838,7 +838,7 @@ fn dead_terminal_owner_ended_incarnation_absent_without_surface_query() {
 
 #[test]
 fn live_owner_full_proof_success_or_original_error() {
-    for kind in [Iterm2, Ghostty, Warp, WezTerm, AppleTerminal] {
+    for kind in [Iterm2, Ghostty, WezTerm, AppleTerminal] {
         for proof_error in [false, true] {
             let mut row = Row::new(kind);
             row.live = true;
@@ -922,23 +922,22 @@ fn ownerless_terminal_startup_absent_or_present() {
 }
 
 #[test]
-fn ownerless_warp_wezterm_startup_absent_or_present() {
-    for kind in [Warp, WezTerm] {
-        for state in [SessionState::Launching, SessionState::Failed] {
-            for present in [false, true] {
-                let mut row = Row::new(kind);
-                row.owner = None;
-                row.state = state.clone();
-                row.present = present;
-                row.check(
-                    if present {
-                        Err("startup has no native owner or close intent")
-                    } else {
-                        Ok(TerminalCloseAuthority::Absent)
-                    },
-                    &with(&OWNERLESS, &["presence"]),
-                );
-            }
+fn ownerless_wezterm_startup_absent_or_present() {
+    let kind = WezTerm;
+    for state in [SessionState::Launching, SessionState::Failed] {
+        for present in [false, true] {
+            let mut row = Row::new(kind);
+            row.owner = None;
+            row.state = state.clone();
+            row.present = present;
+            row.check(
+                if present {
+                    Err("startup has no native owner or close intent")
+                } else {
+                    Ok(TerminalCloseAuthority::Absent)
+                },
+                &with(&OWNERLESS, &["presence"]),
+            );
         }
     }
 }
@@ -988,7 +987,7 @@ fn posix_unknown_owner_can_settle_only_the_absent_surface() {
 
 #[test]
 fn dead_owner_presence_error_never_grants_absence() {
-    for kind in [Iterm2, Ghostty, Warp, WezTerm, AppleTerminal] {
+    for kind in [Iterm2, Ghostty, WezTerm, AppleTerminal] {
         let mut row = Row::new(kind);
         row.observation_error = Some(("presence", 1));
         let mut calls = with(&OWNED, &["resumable", "owner", "mac-live"]);
@@ -1009,7 +1008,7 @@ fn dead_owner_presence_error_never_grants_absence() {
 
 #[test]
 fn ownerless_startup_presence_error_never_grants_absence() {
-    for kind in [Warp, WezTerm, AppleTerminal] {
+    for kind in [WezTerm, AppleTerminal] {
         let mut row = Row::new(kind);
         row.owner = None;
         row.state = SessionState::Launching;
@@ -1213,8 +1212,8 @@ fn terminal_instance_errors_preserve_chain_and_stop_at_observation() {
 // These kinds have no stable failed-start close identity. A missing owner uses
 // the startup refusal, while a recorded owner permits ordinary read-only evidence.
 #[test]
-fn failed_unspawned_terminal_warp_wezterm_skip_native_identity_recovery() {
-    for kind in [AppleTerminal, Warp, WezTerm] {
+fn failed_unspawned_terminal_wezterm_skip_native_identity_recovery() {
+    for kind in [AppleTerminal, WezTerm] {
         for state in [SessionState::Launching, SessionState::Failed] {
             for phase in [launch::Phase::Pending, launch::Phase::Spawning] {
                 for shape in [
@@ -1441,13 +1440,13 @@ fn production_reader_decision_changes_no_record() {
     let mut row = Row::new(Iterm2);
     row.owner.as_mut().unwrap().managed_session_id = Some("foreign".into());
     rows.push((row, Ok(TerminalCloseAuthority::Absent)));
-    for kind in [Warp, Iterm2] {
+    for kind in [WezTerm, Iterm2] {
         let mut row = Row::new(kind);
         row.owner = None;
         row.state = SessionState::Launching;
         rows.push((
             row,
-            if kind == Warp {
+            if kind == WezTerm {
                 Ok(TerminalCloseAuthority::Absent)
             } else {
                 Ok(TerminalCloseAuthority::SurfaceOnly)
@@ -1496,7 +1495,7 @@ fn failed_start_reads_launch_then_status_then_owner_and_reports_each_answer() {
 
 #[test]
 fn no_owner_reads_status_once_in_the_ownerless_branch() {
-    let mut row = Row::new(Warp);
+    let mut row = Row::new(WezTerm);
     row.owner = None;
     row.state = SessionState::Launching;
     let trace = row.check(
@@ -1655,5 +1654,5 @@ fn teardown_intent_is_read_first_and_decides_the_dead_owner_route() {
 }
 
 // There is no current TerminalKind that reaches "no supported native close
-// identity" on macOS: AppleTerminal/Warp/WezTerm return earlier and every
+// identity" on macOS: AppleTerminal/WezTerm return earlier and every
 // remaining kind (including WindowsConsole) has native close identity.

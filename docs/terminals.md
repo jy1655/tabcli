@@ -23,9 +23,9 @@ If the records leave the session running, close it on the system that created it
 ## Selection and settings
 
 `ask` and `self-test` accept `--terminal`; `reopen` currently supports native Windows Claude only.
-The documented terminal names are `ghostty`, `herdr`, `iterm2`, `terminal`, `tmux`, `warp`, `wezterm`, and
+The documented terminal names are `ghostty`, `herdr`, `iterm2`, `terminal`, `tmux`, `wezterm`, and
 `windows-console`. Parsing is case-insensitive. Accepted aliases are `iterm`, `iterm.app`,
-`apple-terminal`, `apple_terminal`, `default`, `terminal.app`, `warpterminal`, `windows`, and
+`apple-terminal`, `apple_terminal`, `default`, `terminal.app`, `windows`, and
 `console`, and `hc` or `herdr-core` (Herdr). Structured output names Terminal.app `apple-terminal`.
 
 Inside an hc terminal (`TERM_PROGRAM=ghostty` and a nonempty `HC_TERMINAL_ID`, which hc gives
@@ -113,7 +113,6 @@ where needed, and close it. The Windows rows below describe native Windows; Herd
 | macOS | Terminal.app | Window | Window/TTY scripting | Window | Tab contents |
 | macOS | Ghostty | Tab or window | Terminal scripting | Owned surface; proven failed-launch handle retained | Unsupported |
 | macOS | WezTerm | Tab/private GUI | Exact-pane CLI | Pane; scoped GUI | Exact-pane CLI text |
-| macOS | Warp | Tab/window URI | Unsupported | Bound tab/window | Unsupported |
 | macOS and Linux | Herdr Core | New hc terminal | Addressed API paste | Exact terminal | Visible screen |
 | Windows (not Codex) | Herdr Core | New hc terminal | Addressed API paste | Exact terminal | Visible screen |
 | Linux | tmux | Detached server and pane | Exact-pane raw paste | Whole session server | Visible pane text |
@@ -137,13 +136,12 @@ and writes Return only if unchanged. No second Return is sent. See the
 [Codex provider boundary](providers.md#codex) for binding evidence and uncertain recovery.
 
 Codex follow-ups use its thread-addressed queue; Claude uses official cross-session messaging.
-Neither falls back to unaddressed terminal input. Agy and Pi need the terminal fallback, which rules
-out Warp for their follow-ups.
+Neither falls back to unaddressed terminal input. Agy and Pi need the terminal fallback.
 
 For iTerm2, scripting writes the prompt to the exact session. Terminal.app targets its recorded
 window and TTY. Ghostty uses `input text` and submit; WezTerm's official CLI addresses the pane.
 Windows emits console input records. Close preserves unrelated sessions; a private WezTerm GUI can
-end only when no sibling panes remain. Warp requires exact proof within its bound instance.
+end only when no sibling panes remain.
 
 The screen read column is what `tabcli screen` and the launch's dialog checks read: iTerm2's
 `contents` of the exact session, Terminal.app's `contents` of the recorded window's TTY tab,
@@ -153,7 +151,7 @@ check that `tell` makes and returns the text only if, after the read, the bindin
 that check verifies the same owner record again. It addresses no terminal application that is not
 running when it checks; an application that quits between that check and the read can be started
 again by the scripting call. On native Windows a caller without a console can get a console
-window from the console helper; this is not verified. `screen` is refused for Ghostty and Warp,
+window from the console helper; this is not verified. `screen` is refused for Ghostty,
 whose scripting exposes no screen text. See [screen](cli.md#screen).
 
 <a id="macos--herdr-core"></a>
@@ -385,30 +383,6 @@ WezTerm's CLI has no compare-and-send command, and a mux Lua callback is not ato
 updates and requires changing the user's configuration. Guarded responses need the mux to accept
 the screen comparison and key transmission in one request, atomic with screen updates.
 
-Warp requires a reachable, authorized official Warp Control endpoint, which Warp publishes only
-while its Scripting setting is on. That setting, the control listener, and the `warpctrl` wrapper
-all sit behind Warp's `WarpControlCli` feature flag. In Warp's source at commit `7c3f1f9`
-(2026-12-09) the flag is listed in `DOGFOOD_FLAGS`, which only the internal Dev and Local builds
-enable: `PREVIEW_FLAGS` is empty, `RELEASE_FLAGS` and the default Cargo features leave it out, and
-no server experiment sets it. A Stable or Preview installation therefore shows no Settings >
-Scripting page and never publishes an endpoint, whatever the user does; its embedded CLI answers
-`No running Warp instances with local control were found` (Stable `0.2026.10.07.08.29.00`,
-2026-10-11). Warp's own specification (`specs/warp-control-cli/PRODUCT.md`) describes an opt-in on
-public channels, so the gap is upstream, not a TAB check. The condition is removable when Warp
-enables the flag on a public channel, or with a Warp built with `--features warp_control_cli`; the
-adapter already knows the OSS channel bundle. On every channel but Dev and Local, Scripting in
-such a build is off until the user turns it on in Settings > Scripting; TAB cannot turn it on.
-
-The tab route also requires enabled TabConfigs; new-window mode uses the separate Launch
-Configuration URI. Installed application/version checks alone are insufficient: required control
-actions and the bound instance must be available. TAB uses ownership titles to prove the created
-surface. Warp's Control API cannot submit terminal input, so Agy/Pi follow-ups are unsupported
-there. Codex/Claude native input paths do not remove the terminal's creation and ownership checks.
-If the Control endpoint is unavailable, select another terminal. Warp remains limited (#63);
-authenticated operation is not verified in [M11]/[M12]. Guarded trust responses need screen
-reading and submission in Warp Control; its `input.insert` and `input.replace` actions only stage
-text and cannot submit it.
-
 Claude Code 2.1.296 and Agy 1.3.3 provide no first-party flag or environment variable to record
 workspace trust before launch.
 
@@ -478,7 +452,7 @@ terminal input, such as Oh My Zsh's update prompt, therefore cannot hold the lau
 - `tabcli doctor --probe` runs the same preparation once in the caller's current environment and
   reports only its outcome, which is not a reconstruction of the terminal's environment.
 
-Terminal.app, Ghostty and Warp are unchanged: Terminal.app and Warp type the launch into the
+Terminal.app and Ghostty are unchanged: Terminal.app types the launch into the
 terminal's own shell, which runs your startup files in the terminal first, and Ghostty already
 starts a clean shell with the launcher's `PATH`.
 
@@ -532,7 +506,7 @@ keeps the intent and handle. A later close obtains authority again if the owner 
 For Herdr, a valid intent with no verified live owner permits explicit close on the creation
 record. If the bound owner has exited, TAB settles an absent terminal, removes a finished
 one, or refuses a running one without probing or signalling the saved group.
-For Terminal.app, Ghostty, Warp, WezTerm and iTerm2, replay still requires the
+For Terminal.app, Ghostty, WezTerm and iTerm2, replay still requires the
 matching owner record. If that owner has exited, close sends nothing and completes only
 after the group is proven gone. EPERM and a zombie-only group do not establish absence.
 Check the reported error and the session's processes before retrying. Observation and signal are not one atomic operation.
@@ -549,17 +523,6 @@ is not closed by TAB. Repeating close preserves the warning and does not close t
 Unproven creation evidence grants no close authority. This preserves failure evidence after an
 automation timeout; it does not establish what caused the timeout.
 
-If Warp proves the created tab but cannot save its control binding, it publishes Abort and
-attempts exact cleanup once. Confirmed cleanup leaves no handle. If cleanup cannot confirm
-absence, the launcher retains the proven instance, tab, and window ids in `terminal.json` and
-records `failed`, with the surface and residual warning in `status.error`. The same pending-close
-refusal and late-handoff rules apply. This handle does not restore the missing control binding:
-Warp requires its recorded app incarnation and control endpoint, and ownerless startup close
-still proves absence only. Explicit close cannot recover this tab; check the named surface in
-Warp. Persisting replacement control evidence and granting recovery close authority remain
-unimplemented (#87). Warp is not live-verified (#63), and this record-write failure has not
-been observed live.
-
 When a close fails, read the error and run `tabcli doctor SESSION`. Check the managed surface
 before retrying `tabcli close-session SESSION --explicit`. TAB restores the handle after a
 terminal close error so the retry addresses the same surface. If close was interrupted, the saved
@@ -569,8 +532,8 @@ prune them.
 
 A dead owner does not prove that its surface closed (#69). Inspect the session and use `tabcli
 close-session SESSION --explicit` to close a retained surface. Repair first checks whether a
-completed result needs publication. On macOS, Terminal.app, Ghostty, WezTerm, and Warp keep handles
-for surfaces that can outlive their owner. Terminal.app, WezTerm, and Warp record a close intent
+completed result needs publication. On macOS, Terminal.app, Ghostty, and WezTerm keep handles
+for surfaces that can outlive their owner. Terminal.app and WezTerm record a close intent
 before their live-owner close operation. An interrupted close can resume only when the intent
 matches the same session, surface, and owner record, and that owner's recorded incarnation is
 proven gone. Those records do not grant permission to signal another process.
@@ -635,8 +598,6 @@ you select something else during launch, it leaves your selection alone under th
 - WezTerm: conditionally reactivate the earlier pane only when the GUI reports the newly created
   pane as focused. A background GUI's stale focus record is not sufficient. Failure to restore
   selection does not fail the launch.
-- Warp: the implemented Control/URI route does not establish a general foreground-restoration
-  guarantee. Keyboard preservation for an authenticated round trip is not verified here.
 
 The [macOS focus record](verification/2026-10-03-v0.1.0-focus.md) (Korean) includes actual typing
 checks and earlier failures, followed by corrections and final checks. A model result alone does
@@ -668,7 +629,6 @@ for the tested binary, CLI versions, settings, and date.
 | macOS | Terminal.app | Implemented | App identity/retry/hidden window | Codex [M12], [M11] |
 | macOS | Ghostty | Implemented | Readiness/input/close/focus | Four providers [G14]; Codex [M12], [M11] |
 | macOS | WezTerm | Implemented | GUI identity/input/close | Codex/Claude [M12]; Agy [M11] |
-| macOS | Warp | Limited | Control/URI/partial launch/close | Not verified |
 | Linux | Herdr Core | Implemented | Adapter and socket tests | [Linux hc 0.1.21](verification/2026-11-18-linux-herdr.md) |
 | Windows | Herdr Core | Implemented; Codex refused | Adapter, pipe, process, directory, repair and dispatch tests | Pi five self-test steps on Windows PR head 505f0e7 (2026-11-18, hc 0.1.21, Pi 1.5.0); Pi launched from a Herdr tab, listed under it and live after its close (PR #481, 2026-12-09, hc 0.1.23, Herdr app 0.1.21, Pi 1.8.0); Claude and Agy not verified |
 | Linux | tmux | Implemented | Linux surface tests; real tmux when installed | Four providers [L6] |
@@ -679,8 +639,7 @@ for the tested binary, CLI versions, settings, and date.
 Codex and Claude also pass on WezTerm in [M11]. Other provider/terminal combinations are not
 verified by these records. [M12] uses explicit bypass options; [M11] uses no model, effort, or
 bypass override. Pi on WezTerm reached an authentication failure in [M11]; cleanup passed, but that
-was not a successful round trip. Warp had no reachable endpoint in [M11] and was not run in
-[M12]; the Stable build cannot publish one (see the `WarpControlCli` note under requirements).
+was not a successful round trip.
 
 [G14] verifies Ghostty 1.4.0 on macOS 26.5.2: unlocked Codex cold/warm launches, all four
 providers' ask/tell/close paths, tab/window and sibling-split preservation. It uses existing trust

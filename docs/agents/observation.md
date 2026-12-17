@@ -78,7 +78,7 @@
   the request deadline, so a result published meanwhile waits at most one read and is still
   found. The reader resolves the handle once and reads only if it is the launch handle and its kind's registration declares `background_screen_read`
   (tmux, Herdr, WezTerm and the Windows console; not Terminal.app and iTerm2, whose reads are
-  Apple events that can raise the Automation prompt, nor Ghostty and Warp, which refuse screen
+  Apple events that can raise the Automation prompt, nor Ghostty, which refuses screen
   reads), before any ownership check. A screen the adapter recognizes ends the wait with the
   adapter's error only in the next round, once that round again found no result and no ended
   session and the Claim is still current and unbound; the Claim, the receipt and the status stay

@@ -523,7 +523,6 @@ mod tests {
             TerminalKind::Iterm2,
             TerminalKind::AppleTerminal,
             TerminalKind::Ghostty,
-            TerminalKind::Warp,
             TerminalKind::WezTerm,
             TerminalKind::WindowsConsole,
             TerminalKind::Tmux,

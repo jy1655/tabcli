@@ -16,8 +16,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[cfg(target_os = "macos")]
-mod adapter;
 pub(in crate::native) mod cancel;
 pub(in crate::native) mod close;
 mod core_record;

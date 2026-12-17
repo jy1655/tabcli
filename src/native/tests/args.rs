@@ -525,20 +525,6 @@ fn all_native_host_names_keep_variants_and_argument_validation() {
         NativeCommand::Host(terminal::host::HostCommand::Ghostty)
     ));
     assert!(parse_args(["native-ghostty-host", directory]).is_err());
-    let token = "0123456789abcdef0123456789abcdef";
-    assert!(is_command("native-warp-host"));
-    assert!(
-        matches!(parse_args(["native-warp-host", directory, token]).unwrap(), NativeCommand::Host(terminal::host::HostCommand::Warp { directory: d, attempt }) if d == path && attempt == token)
-    );
-    for args in [
-        vec!["native-warp-host"],
-        vec!["native-warp-host", directory],
-        vec!["native-warp-host", directory, "bad"],
-        vec!["native-warp-host", "relative/session-abc", token],
-        vec!["native-warp-host", directory, token, "extra"],
-    ] {
-        assert!(parse_args(args).is_err());
-    }
     assert!(!is_command("native-unknown-host"));
     assert!(
         parse_args(["native-unknown-host", directory])
@@ -561,7 +547,6 @@ fn registry_routes_every_command_to_its_variant_and_fields() {
     let self_test_ask = format!(
         "AskRequest {{ provider: Pi, workspace: {workspace:?}, prompt: \"self-test\", title: None, model: None, effort: None, terminal: None, yolo: false, timeout: 120s, detach: false, json: true, context_results: [] }}"
     );
-    let token = "0123456789abcdef0123456789abcdef";
     // Independent name literals pin the portable declarations as well as hidden routing.
     for (expected, actual) in [
         ("native-console-host", terminal::host::CONSOLE_HOST_COMMAND),
@@ -573,7 +558,6 @@ fn registry_routes_every_command_to_its_variant_and_fields() {
         ("native-wezterm-host", terminal::host::WEZTERM_HOST_COMMAND),
         ("native-herdr-host", terminal::host::HERDR_HOST_COMMAND),
         ("native-ghostty-host", terminal::host::GHOSTTY_HOST_COMMAND),
-        ("native-warp-host", terminal::host::WARP_HOST_COMMAND),
         ("native-tmux-host", terminal::host::TMUX_HOST_COMMAND),
     ] {
         assert_eq!(actual, expected);
@@ -596,7 +580,6 @@ fn registry_routes_every_command_to_its_variant_and_fields() {
             "native-wezterm-host",
             "native-herdr-host",
             "native-ghostty-host",
-            "native-warp-host",
             "native-tmux-host",
         ]
     );
@@ -638,7 +621,6 @@ fn registry_routes_every_command_to_its_variant_and_fields() {
         (vec!["native-wezterm-host", directory_text], format!("Host(WezTerm {{ directory: {directory:?} }})")),
         (vec!["native-herdr-host", directory_text, "--launch-command", "script"], format!("Host(Launch {{ kind: Herdr, directory: {directory:?}, command: \"script\" }})")),
         (vec!["native-ghostty-host"], "Host(Ghostty)".into()),
-        (vec!["native-warp-host", directory_text, token], format!("Host(Warp {{ directory: {directory:?}, attempt: {token:?} }})")),
         (vec!["native-tmux-host", directory_text, "--launch-command", "script"], format!("Host(Tmux {{ directory: {directory:?}, command: \"script\" }})")),
     ];
     let covered = cases
@@ -740,26 +722,4 @@ fn host_parser_errors_preserve_validation_precedence() {
             format!("{name} requires an absolute session directory")
         );
     }
-    assert_eq!(
-        error(&["native-warp-host", "bad-id"]),
-        "native-warp-host requires a session directory and attempt token"
-    );
-    assert_eq!(
-        error(&["native-warp-host", "", "bad"]),
-        "native-warp-host requires a session directory"
-    );
-    assert_eq!(
-        error(&["native-warp-host", "bad-id", "bad"]),
-        "invalid TAB session id: \"bad-id\""
-    );
-    assert_eq!(
-        error(&["native-warp-host", "session-route", "bad"]),
-        "native-warp-host requires an absolute session directory"
-    );
-    let root = tempfile::tempdir().unwrap();
-    let directory = root.path().join("session-route");
-    assert_eq!(
-        error(&["native-warp-host", directory.to_str().unwrap(), "bad"]),
-        "native-warp-host requires a valid attempt token"
-    );
 }

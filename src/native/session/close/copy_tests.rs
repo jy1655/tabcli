@@ -463,7 +463,7 @@ fn windows_repair_leaves_the_restored_copy_open() {
             if cfg!(target_os = "macos") {
                 TerminalKind::Tmux
             } else {
-                TerminalKind::Warp
+                TerminalKind::Iterm2
             }
         } else {
             TerminalKind::WindowsConsole

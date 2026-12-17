@@ -31,7 +31,6 @@ impl Adapters for Installed {
             TerminalKind::Iterm2
             | TerminalKind::AppleTerminal
             | TerminalKind::Ghostty
-            | TerminalKind::Warp
             | TerminalKind::WezTerm
             | TerminalKind::WindowsConsole => Err(OsTerminals::LINUX.unavailable(kind)),
         }

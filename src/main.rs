@@ -30,7 +30,7 @@ Usage:
 {usage}  {PUBLIC_COMMAND} --help | --version
 
 Runtime:
-  macOS detects Ghostty, Herdr, iTerm2, Terminal.app, Warp, or WezTerm from the invoking
+  macOS detects Ghostty, Herdr, iTerm2, Terminal.app, or WezTerm from the invoking
   environment and opens a real surface for Codex, Claude, Agy, or Pi. Herdr needs a
   running Herdr Core, which TAB never starts or restarts. The macOS default is
   tab-first: create a new tab in a supported existing local window, with a new
@@ -40,13 +40,7 @@ Runtime:
   a new window because its native scripting API cannot create a new tab.
   Existing tabs are never adopted; close uses the recorded target and scope,
   independent of later settings changes. Use --terminal to override detection. An
-  unknown host falls back to Terminal.app. Warp requires a reachable authorized
-  official Warp Control endpoint, which its Stable and Preview builds cannot publish:
-  Warp's Scripting setting is behind an internal-only feature flag (see
-  docs/terminals.md). Its tab route also needs
-  enabled TabConfigs; new-window mode uses the separate Launch Configuration URI.
-  Its control API cannot submit terminal input, so follow-ups without a
-  provider-native input path are unsupported.
+  unknown host falls back to Terminal.app.
   Windows opens a managed PowerShell 7
   console from either PowerShell or cmd: a tab in a dedicated Windows Terminal window
   or, when no tab can be created, a console window of its own.
@@ -220,7 +214,7 @@ Session policy:
   --timeout-secs (default 10) is the deadline of these calls; on macOS a call that
   times out adds a screen-lock probe of up to 0.5 s. The text is what the terminal
   showed, not a request state, and can contain secrets the provider printed.
-  Closed sessions, Ghostty and Warp are refused.
+  Closed sessions and Ghostty are refused.
   Closed records remain until prune-sessions explicitly removes quiescent records
   older than the requested retention window.
 
@@ -415,7 +409,7 @@ mod tests {
         let (public, hidden): (Vec<_>, Vec<_>) =
             native::COMMANDS.iter().partition(|entry| entry.is_public());
         assert_eq!(public.len(), 19);
-        assert_eq!(hidden.len(), 12);
+        assert_eq!(hidden.len(), 11);
         for entry in hidden {
             assert!(!advertised.contains(entry.name), "{}", entry.name);
         }
@@ -660,7 +654,7 @@ mod tests {
             "private directory stays until you remove it",
             "prune-sessions --closed-before-days N --explicit",
             "close-session <session> --explicit",
-            "macOS detects Ghostty, Herdr, iTerm2, Terminal.app, Warp, or WezTerm",
+            "macOS detects Ghostty, Herdr, iTerm2, Terminal.app, or WezTerm",
             "Herdr needs a\n  running Herdr Core, which TAB never starts or restarts",
             "tab-first: create a new tab in a supported existing local window",
             "settings macos-open-mode new-window always requests a new window",

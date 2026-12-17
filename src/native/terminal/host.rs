@@ -11,8 +11,6 @@ pub(in crate::native) const GHOSTTY_HOST_COMMAND: &str =
     TerminalKind::Ghostty.registration().host_command;
 pub(in crate::native) const ITERM2_HOST_COMMAND: &str =
     TerminalKind::Iterm2.registration().host_command;
-pub(in crate::native) const WARP_HOST_COMMAND: &str =
-    TerminalKind::Warp.registration().host_command;
 pub(in crate::native) const WEZTERM_HOST_COMMAND: &str =
     TerminalKind::WezTerm.registration().host_command;
 pub(in crate::native) const CONSOLE_HOST_COMMAND: &str =
@@ -54,10 +52,6 @@ pub(crate) enum HostCommand {
         command: String,
     },
     Ghostty,
-    Warp {
-        directory: PathBuf,
-        attempt: String,
-    },
     /// The program of a tmux pane: it waits for its binding, then runs the command.
     Tmux {
         directory: PathBuf,
@@ -79,7 +73,6 @@ pub(in crate::native) fn parse(command: &str, rest: &[String]) -> Result<HostCom
     }
     match kind_of(command) {
         Some(TerminalKind::Ghostty) => parse_ghostty_host(rest),
-        Some(TerminalKind::Warp) => parse_warp_host(rest),
         Some(TerminalKind::Tmux) => parse_tmux_host(rest),
         kind => parse_directory_host(command, kind, rest),
     }
@@ -115,10 +108,7 @@ fn parse_directory_host(
         Some(TerminalKind::WezTerm) => Ok(HostCommand::WezTerm { directory }),
         Some(TerminalKind::WindowsConsole) => Ok(HostCommand::Console { directory }),
         // A Herdr terminal has no legacy host: it is only ever given the launch form.
-        Some(
-            TerminalKind::Ghostty | TerminalKind::Warp | TerminalKind::Tmux | TerminalKind::Herdr,
-        )
-        | None => {
+        Some(TerminalKind::Ghostty | TerminalKind::Tmux | TerminalKind::Herdr) | None => {
             bail!("unknown native host command: {command}")
         }
     }
@@ -148,28 +138,6 @@ fn parse_tmux_host(rest: &[String]) -> Result<HostCommand> {
     Ok(HostCommand::Tmux {
         directory: session_directory(TMUX_HOST_COMMAND, &rest[..1])?,
         command: command.clone(),
-    })
-}
-
-fn parse_warp_host(rest: &[String]) -> Result<HostCommand> {
-    let [directory, attempt] = rest else {
-        bail!("{WARP_HOST_COMMAND} requires a session directory and attempt token");
-    };
-    let directory = PathBuf::from(directory);
-    let id = directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        .with_context(|| format!("{WARP_HOST_COMMAND} requires a session directory"))?;
-    require_valid_session_id(id)?;
-    if !directory.is_absolute() {
-        bail!("{WARP_HOST_COMMAND} requires an absolute session directory");
-    }
-    if attempt.len() != 32 || !attempt.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("{WARP_HOST_COMMAND} requires a valid attempt token");
-    }
-    Ok(HostCommand::Warp {
-        directory,
-        attempt: attempt.clone(),
     })
 }
 
@@ -241,17 +209,6 @@ pub(in crate::native) fn run(command: HostCommand) -> Result<()> {
             #[cfg(not(target_os = "macos"))]
             {
                 bail!("the native Ghostty host is only available on macOS")
-            }
-        }
-        HostCommand::Warp { directory, attempt } => {
-            #[cfg(target_os = "macos")]
-            {
-                super::macos::warp::run_host(&directory, &attempt)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (directory, attempt);
-                bail!("the native Warp host is only available on macOS")
             }
         }
         HostCommand::Tmux { directory, command } => {
@@ -378,9 +335,6 @@ mod tests {
                         format!("host windows-console {}", directory.display())
                     }
                     Ok(HostCommand::Ghostty) => "host ghostty".into(),
-                    Ok(HostCommand::Warp { directory, attempt }) => {
-                        format!("host warp {} {attempt}", directory.display())
-                    }
                     Ok(HostCommand::Tmux { directory, command }) => {
                         format!("host tmux {} {command}", directory.display())
                     }
@@ -424,12 +378,6 @@ mod tests {
         ghostty.push(format!(
             "{GHOSTTY_HOST_COMMAND} [1] refused: native-ghostty-host takes no argument"
         ));
-        let pair = "native-warp-host requires a session directory and attempt token";
-        let mut warp = refusals(WARP_HOST_COMMAND, pair).to_vec();
-        warp[1] = format!(
-            "{WARP_HOST_COMMAND} [2] refused: native-warp-host requires a valid attempt token"
-        );
-        warp.push(format!("{WARP_HOST_COMMAND} [1] refused: {pair}"));
         let form = "native-tmux-host requires a session directory and --launch-command <command>";
         let tmux = vec![
             format!("{TMUX_HOST_COMMAND} [3] host tmux <dir> script"),
@@ -450,7 +398,6 @@ mod tests {
             launch_host(ITERM2_HOST_COMMAND, "iterm2").to_vec(),
             directory_host(APPLE_TERMINAL_HOST_COMMAND, "apple-terminal"),
             ghostty,
-            warp,
             launch_host(WEZTERM_HOST_COMMAND, "wezterm").to_vec(),
             directory_host(CONSOLE_HOST_COMMAND, "windows-console"),
             tmux,
@@ -505,15 +452,6 @@ mod tests {
                     "script",
                 ],
                 "this native launch host is unavailable on this platform",
-            ),
-            #[cfg(not(target_os = "macos"))]
-            (
-                vec![
-                    WARP_HOST_COMMAND,
-                    directory,
-                    "0123456789abcdef0123456789abcdef",
-                ],
-                "the native Warp host is only available on macOS",
             ),
             #[cfg(not(target_os = "linux"))]
             (

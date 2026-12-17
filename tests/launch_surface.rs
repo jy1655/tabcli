@@ -1094,7 +1094,7 @@ fn launch_log_records_why_an_automatic_choice_fell_back_from_herdr() {
 fn assert_macos_selection_refuses(option: &str, name: &str) {
     let fixture = Fixture::new();
     let expected = format!(
-        "{name} is not available on macOS; use iterm2, apple-terminal, ghostty, warp, wezterm or herdr"
+        "{name} is not available on macOS; use iterm2, apple-terminal, ghostty, wezterm or herdr"
     );
     for provider in PROVIDERS {
         let reply = fixture.ask(provider, Some(option), Caller::InheritedMarker);

@@ -185,7 +185,7 @@ and collapses whitespace. The result must be nonempty. Titles are record labels.
 can also use its own ownership title.
 
 `--terminal` defaults to platform detection: inside an hc terminal, Herdr when the provider at its installed version can run there, otherwise the terminal the OS chooses (Ghostty on macOS, tmux on Linux, the managed console on Windows); outside hc, the invoking terminal on macOS (Terminal.app when it cannot identify one), tmux on Linux and the managed console on Windows. Documented values are `ghostty`, `herdr` (aliases `hc` and `herdr-core`; macOS, Linux, and Windows except Codex), `iterm2`, `terminal`,
-`tmux`, `warp`, `wezterm`, and `windows-console`; only platform-supported values can launch. See [terminal
+`tmux`, `wezterm`, and `windows-console`; only platform-supported values can launch. See [terminal
 selection](terminals.md#selection-and-settings), including accepted aliases.
 Before it creates the Surface, TAB reproduces the launch host's check of the new session
 directory, as far as TAB can know it then. The host admits a real directory (not a symbolic
@@ -785,7 +785,7 @@ attests the recorded process whatever session the owner record names, so this ap
 unbound legacy record and to one of another managed session as well. Its dead-owner repair
 usually closes such a session, but may leave it open for an explicit `close-session`. On macOS this
 happens when a close is already pending, or when the terminal can outlive its owner (Terminal.app,
-Ghostty, Warp, WezTerm). Windows retains an active managed console for explicit close and settles an exited or failed session from its records, preserving eligibility for `reopen`. For Herdr on every platform, see [Herdr close](terminals.md#closing-a-herdr-session).
+Ghostty, WezTerm). Windows retains an active managed console for explicit close and settles an exited or failed session from its records, preserving eligibility for `reopen`. For Herdr on every platform, see [Herdr close](terminals.md#closing-a-herdr-session).
 On any platform it happens for a launch that was never confirmed, which
 launch repair settles instead. `recovery_required` means a completion journal is pending, and
 recovery can change every later gate. `owner_unverified` means that dead-owner repair cannot judge the native session's recorded
@@ -963,7 +963,7 @@ closed; it is gone when the call ends. Anything that keeps the command's output 
 | Surface closed or being closed | Refused from the records, before any terminal call |
 | No active terminal handle, as during `launching` before the surface is bound | Refused from the records |
 | Copy, handle bound to another session, or a terminal of another platform | Refused from the records |
-| Ghostty or Warp | Refused before any adapter: their scripting exposes no screen text |
+| Ghostty | Refused before any adapter: its scripting exposes no screen text |
 | Any other state, including `exited`, `failed` and an unrecognized state | Read when the ownership check passes, returned when the second check passes, refused or withheld otherwise |
 
 A stored `exited` or `failed` state does not prove that the surface or its owner has ended; a
@@ -1904,7 +1904,7 @@ retry with a matching, attested live owner requires fresh close authority. For H
 valid intent without a verified live owner permits explicit close on the creation record.
 If the bound owner has exited, TAB settles an absent terminal, removes a finished one, or
 refuses a running one without probing or signalling the saved group. For Terminal.app,
-Ghostty, Warp, WezTerm and iTerm2, replay requires the matching owner record. If that
+Ghostty, WezTerm and iTerm2, replay requires the matching owner record. If that
 owner has exited, TAB sends no signal and completes only when the recorded group is proven
 gone. EPERM, including for a group containing only zombies, is not proof of disappearance.
 Observation and signal are not one atomic operation. The group's disappearance does not
@@ -1930,7 +1930,7 @@ the launcher is still creating the surface for this session (launch deadline <un
 ```
 
 After the deadline, or once launch is no longer pending, a handle-less close proceeds. If the
-launcher subsequently reports a retained Ghostty or Warp surface, the session stays closed with no new
+launcher subsequently reports a retained Ghostty surface, the session stays closed with no new
 handle. Its error names the exact surface and says it may remain and is not closed by TAB.
 The warning is appended to any existing error and survives repeated close. Check the surface
 in that terminal; another TAB close does not close it.
@@ -1940,14 +1940,6 @@ session is still `launching`, the launcher saves the proven terminal, tab, and w
 `terminal.json` and records `failed`. Explicit close uses that handle through
 Ghostty's close script, even if no provider started. It records `closed` only after confirmed
 closure; another close failure keeps the handle.
-
-For Warp, a proven tab whose control-binding write and exact cleanup both fail is also saved
-in `terminal.json`, with `failed` status and a residual-surface warning naming its ids. A confirmed
-cleanup saves no handle. The retained ids do not replace Warp's missing app incarnation/control
-binding, and ownerless startup authority still permits absence verification only. Recovery close
-for this failure is not implemented (#87); an explicit close refuses and preserves the handle
-when absence cannot be proved. Check the named tab in Warp. This failure has not been observed
-live, and Warp remains not live-verified (#63).
 
 After a successful close, and only then, TAB looks once for sessions whose initial request
 names the closed session as its origin and that are not closed in their records. The scan reads
@@ -2427,7 +2419,7 @@ this field; it grants no additional close authority.
 Fields: `schema_version`, `ok`, `session`, `terminal`, `observed_unix_ms`, and `screen` (see
 [screen](#screen)). An error has `schema_version`, `ok: false`, `session` and `error`, and can
 carry the optional `failure_kind`: `unsupported` for a copy refused at the binding check,
-Ghostty, Warp or a terminal of another platform, `timed_out` for a deadline that TAB observed expire. No error carries screen text.
+Ghostty or a terminal of another platform, `timed_out` for a deadline that TAB observed expire. No error carries screen text.
 
 ### result
 

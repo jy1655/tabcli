@@ -113,7 +113,6 @@ fn terminal_input_framing_matches_each_adapter_contract() {
         (Iterm2, PasteEnvelope::Bracketed, true),
         (AppleTerminal, PasteEnvelope::Bracketed, true),
         (Ghostty, PasteEnvelope::Raw, false),
-        (Warp, PasteEnvelope::Bracketed, false),
         (WezTerm, PasteEnvelope::Bracketed, false),
         (WindowsConsole, PasteEnvelope::Raw, true),
     ] {

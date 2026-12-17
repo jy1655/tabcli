@@ -140,7 +140,6 @@ impl<C: WindowsTerminalAdapter, H: WindowsTerminalAdapter> Adapters for Dispatch
             TerminalKind::Iterm2
             | TerminalKind::AppleTerminal
             | TerminalKind::Ghostty
-            | TerminalKind::Warp
             | TerminalKind::WezTerm
             | TerminalKind::Tmux => Err(OsTerminals::WINDOWS.unavailable(kind)),
         }

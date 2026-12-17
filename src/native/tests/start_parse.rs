@@ -130,7 +130,12 @@ fn common_error_precedence_matrix() {
         error(
             command,
             &["--terminal", "iterm2", "--terminal", "bad"],
-            "unsupported terminal \"bad\"; expected ghostty, herdr, iterm2, terminal, tmux, warp, wezterm, or windows-console",
+            "unsupported terminal \"bad\"; expected ghostty, herdr, iterm2, terminal, tmux, wezterm, or windows-console",
+        );
+        error(
+            command,
+            &["--terminal", "warp"],
+            "unsupported terminal \"warp\"; expected ghostty, herdr, iterm2, terminal, tmux, wezterm, or windows-console",
         );
         for options in [
             vec!["--timeout-secs", "0"],
@@ -337,7 +342,6 @@ fn success_defaults_values_and_terminal_alias_matrix() {
         );
         for (values, kind) in [
             (&["ghostty", "GHOSTTY"][..], terminal::TerminalKind::Ghostty),
-            (&["warp", "warpterminal"], terminal::TerminalKind::Warp),
             (&["wezterm"], terminal::TerminalKind::WezTerm),
             (
                 &["herdr", "hc", "herdr-core"],

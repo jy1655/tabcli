@@ -121,6 +121,55 @@ fn inspect_reports_typed_and_legacy_residual_surfaces_without_writing() {
     }
 }
 
+// A terminal kind this binary does not know (here Warp, whose support was removed) makes the
+// record unreadable; status, inspect and result still read the session and change nothing.
+#[test]
+fn status_inspect_and_result_read_a_session_whose_terminal_kind_is_unknown() {
+    for closed in [false, true] {
+        let fixture = Fixture::new();
+        fixture.event("event-1.json", "old result");
+        if closed {
+            write(
+                &fixture.directory.join("status.json"),
+                &status("closed", 2, None),
+            );
+            write(
+                &fixture.directory.join("terminal.closed.json"),
+                &json!({"consumed": true, "terminal": "warp"}),
+            );
+        } else {
+            write(
+                &fixture.directory.join("terminal.json"),
+                &json!({"terminal": "warp", "session_id": "instance-1",
+                    "managed_session_id": "session-observe"}),
+            );
+        }
+        let before = support::entries(fixture.root.path());
+        let listed = success(fixture.run(&["status", "--all-workspaces", "--all", "--json"]));
+        let session = &listed["sessions"][0];
+        assert_eq!(session["id"], "session-observe", "{closed}");
+        let partial = session["attention"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("records_partially_unreadable"));
+        assert_eq!(partial, !closed, "{session}");
+        let inspected = success(fixture.run(&["inspect", "session-observe", "--json"]));
+        assert_eq!(
+            inspected["stored_state"],
+            if closed { "closed" } else { "ready" }
+        );
+        let result = success(fixture.run(&[
+            "result",
+            "session-observe",
+            "--event",
+            "event-1.json",
+            "--json",
+        ]));
+        assert_eq!(result["result"], "old result");
+        assert_eq!(support::entries(fixture.root.path()), before, "{closed}");
+    }
+}
+
 #[test]
 fn result_never_publishes_a_partial_completion_journal_or_recovers_it() {
     let fixture = Fixture::new();
@@ -2813,7 +2862,7 @@ fn copied_tell_recovers_a_journal_before_refusing_and_honors_hold_first() {
     let expected = match std::env::consts::OS {
         "windows" => "tmux is not available on Windows; use windows-console or herdr",
         "macos" => {
-            "Windows Console is not available on macOS; use iterm2, apple-terminal, ghostty, warp, wezterm or herdr"
+            "Windows Console is not available on macOS; use iterm2, apple-terminal, ghostty, wezterm or herdr"
         }
         _ => "Windows Console is not available on Linux; use tmux or herdr",
     };

@@ -138,7 +138,6 @@ impl TerminalKind {
             Self::Iterm2 => &iterm2::REGISTRATION,
             Self::AppleTerminal => &apple_terminal::REGISTRATION,
             Self::Ghostty => &ghostty::REGISTRATION,
-            Self::Warp => &warp::REGISTRATION,
             Self::WezTerm => &wezterm::REGISTRATION,
             Self::WindowsConsole => &windows::REGISTRATION,
             Self::Tmux => &tmux::REGISTRATION,
@@ -175,8 +174,6 @@ pub(super) mod herdr;
 pub(super) mod iterm2;
 #[path = "linux/tmux/facts.rs"]
 pub(super) mod tmux;
-#[path = "macos/warp/facts.rs"]
-pub(super) mod warp;
 #[path = "macos/wezterm/facts.rs"]
 pub(super) mod wezterm;
 #[path = "windows/facts.rs"]
@@ -192,11 +189,10 @@ pub(in crate::native) enum PasteEnvelope {
 mod tests {
     use super::*;
 
-    const KINDS: [TerminalKind; 8] = [
+    const KINDS: [TerminalKind; 7] = [
         TerminalKind::Iterm2,
         TerminalKind::AppleTerminal,
         TerminalKind::Ghostty,
-        TerminalKind::Warp,
         TerminalKind::WezTerm,
         TerminalKind::WindowsConsole,
         TerminalKind::Tmux,

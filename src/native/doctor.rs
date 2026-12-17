@@ -1571,7 +1571,7 @@ mod attestation_tests {
         }
 
         // terminal_check: the eight reasons from the surface judgment alone.
-        let kind = TerminalKind::Warp;
+        let kind = TerminalKind::Ghostty;
         let active = |supported, bound, empty_id| Surface::Active {
             kind,
             supported,
@@ -1617,27 +1617,27 @@ mod attestation_tests {
             (
                 active(false, false, false),
                 json!(["unknown", "terminal_binding_unverified"]),
-                json!({"terminal": "warp"}),
+                json!({"terminal": "ghostty"}),
             ),
             (
                 active(false, true, false),
                 json!(["unavailable", "terminal_unsupported"]),
-                json!({"terminal": "warp"}),
+                json!({"terminal": "ghostty"}),
             ),
             (
                 active(true, false, false),
                 json!(["unknown", "terminal_binding_unverified"]),
-                json!({"terminal": "warp"}),
+                json!({"terminal": "ghostty"}),
             ),
             (
                 active(true, true, true),
                 json!(["unknown", "terminal_binding_unverified"]),
-                json!({"terminal": "warp"}),
+                json!({"terminal": "ghostty"}),
             ),
             (
                 active(true, true, false),
                 json!(["available", "terminal_record_found"]),
-                json!({"terminal": "warp"}),
+                json!({"terminal": "ghostty"}),
             ),
             (
                 Surface::Missing,

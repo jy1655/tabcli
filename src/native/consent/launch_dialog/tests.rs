@@ -245,7 +245,6 @@ fn unsupported_dialog_response_preserves_consent_without_pending_input() {
     let before = fs::read(&path).unwrap();
     for kind in [
         terminal::TerminalKind::WezTerm,
-        terminal::TerminalKind::Warp,
         terminal::TerminalKind::Ghostty,
     ] {
         let session = terminal::TerminalSession::new(kind, "unused".into());
@@ -403,11 +402,7 @@ fn the_unguarded_refusal_names_the_surface_and_records_nothing() {
     let c = consented(FirstPartyCli::Agy, false);
     let consent = c.directory.join(SESSION_FILE);
     let before = fs::read(&consent).unwrap();
-    for (kind, name) in [
-        ("wezterm", "WezTerm"),
-        ("warp", "Warp"),
-        ("ghostty", "Ghostty"),
-    ] {
+    for (kind, name) in [("wezterm", "WezTerm"), ("ghostty", "Ghostty")] {
         let error = respond_to_workspace_dialog(
             &c.directory,
             guarded_key_of(kind),
@@ -788,7 +783,7 @@ fn inherited(provider: FirstPartyCli, yolo: bool) -> Consented {
 // inherited from a repository's main working tree, take no key on any surface: neither the
 // policy, the provider's store nor the surface is consulted. Before, a verified Agy launch
 // on a surface without a guarded key (Herdr, tmux, WezTerm) failed with the unguarded refusal,
-// and on one whose screen cannot be read (Ghostty, Warp) at the screen read.
+// and on one whose screen cannot be read (Ghostty) at the screen read.
 #[test]
 fn applied_or_inherited_consent_takes_no_key() {
     for target in [FirstPartyCli::Claude, FirstPartyCli::Agy] {

@@ -14,7 +14,6 @@ pub(super) fn classify_macos_terminal(
     if let Some(value) = term_program {
         return match value.to_ascii_lowercase().as_str() {
             "ghostty" => Some(TerminalKind::Ghostty),
-            "warpterminal" | "warp" => Some(TerminalKind::Warp),
             // WezTerm sets TERM_PROGRAM=WezTerm for every program it starts
             // (config/src/config.rs, `apply_cmd_defaults`).
             "wezterm" => Some(TerminalKind::WezTerm),
@@ -87,7 +86,7 @@ mod tests {
         );
         assert_eq!(
             classify_macos_terminal(Some("WarpTerminal"), Some("xterm-256color"), false, true),
-            Some(TerminalKind::Warp)
+            None
         );
         assert_eq!(
             classify_macos_terminal(Some("WezTerm"), Some("xterm-256color"), false, false),
@@ -133,9 +132,9 @@ mod tests {
                 Some("WarpTerminal"),
                 Some("xterm-256color"),
                 false,
-                false,
+                true,
             ),
-            TerminalKind::Warp
+            TerminalKind::AppleTerminal
         );
     }
 
@@ -152,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_warp_target_is_independent_of_the_invoking_host() {
+    fn explicit_ghostty_target_is_independent_of_the_invoking_host() {
         for (host, program, term, iterm, terminal) in [
             (
                 "Warp",
@@ -192,9 +191,9 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                select_macos_terminal(Some(TerminalKind::Warp), program, term, iterm, terminal),
-                TerminalKind::Warp,
-                "explicit Warp target was changed by the {host} invoking environment"
+                select_macos_terminal(Some(TerminalKind::Ghostty), program, term, iterm, terminal),
+                TerminalKind::Ghostty,
+                "explicit Ghostty target was changed by the {host} invoking environment"
             );
         }
     }

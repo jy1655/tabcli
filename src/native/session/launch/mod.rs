@@ -1567,7 +1567,7 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn retained_handoff_marks_stored_and_returned_diagnostics_once() {
-        for case in ["normal", "lost", "closed", "write", "read"] {
+        for case in ["lost", "closed", "write", "read"] {
             let (directory, token) = fixture();
             let store = Store::open_unchecked(directory.path());
             if matches!(case, "lost" | "closed") {
@@ -1589,12 +1589,10 @@ mod tests {
                 fs::write(store.record(CoreRecord::Launch).path(), "broken").unwrap();
             }
             let surface = serde_json::from_value(serde_json::json!({
-                "terminal":"warp", "session_id":"instance-1", "tab_id":"tab-1", "window_id":"window-1"
+                "terminal":"ghostty", "session_id":"instance-1", "tab_id":"tab-1", "window_id":"window-1"
             })).unwrap();
             let error =
-                terminal::RetainedLaunchSurface::new(surface, "exact cleanup failed".into())
-                    .with_unverified_cleanup()
-                    .into();
+                terminal::RetainedLaunchSurface::new(surface, "exact cleanup failed".into()).into();
             let before = store.status().unwrap();
             let returned = terminal_failure(&store, &token, error, Instant::now() + START_TIMEOUT);
             let text = format!("{returned:#}");
@@ -1640,7 +1638,7 @@ mod tests {
                     "{case}"
                 );
                 assert_eq!(status.residual_surface(), Some(ResidualSurface::Unverified));
-                if matches!(case, "normal" | "write") {
+                if case == "write" {
                     assert_eq!(status.error.as_deref(), Some(format!("terminal launch failed: exact cleanup failed; {RESIDUAL_SURFACE_MARKER}").as_str()));
                 }
                 if matches!(case, "lost" | "closed") {

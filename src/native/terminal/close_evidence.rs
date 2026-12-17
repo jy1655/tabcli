@@ -59,7 +59,7 @@ pub(in crate::native) trait CloseEvidence {
 // is one its presence query does not find, nothing ever ends an incarnation, a
 // recorded close intent resumes as surface-only authority without rereading the owner
 // or the presence, and no incarnation is derived. Every kind but Terminal.app selects
-// it; the declared variations are the context that Warp and WezTerm add when the
+// it; the declared variations are the context that WezTerm adds when the
 // startup has no owner record and its presence query fails.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct PresenceOnly {
@@ -152,7 +152,6 @@ mod tests {
         for kind in [
             TerminalKind::Iterm2,
             TerminalKind::Ghostty,
-            TerminalKind::Warp,
             TerminalKind::WezTerm,
             TerminalKind::WindowsConsole,
             TerminalKind::Herdr,
@@ -187,17 +186,16 @@ mod tests {
         }
     }
 
-    // The one variation among the presence-only kinds: Warp and WezTerm add the
+    // The one variation among the presence-only kinds: WezTerm adds the
     // ownerless-startup context to a failed presence query, and only when no owner
     // record exists. Every other answer is the same for every presence-only kind.
     #[test]
-    fn presence_only_ownerless_context_is_added_by_warp_and_wezterm_only() {
+    fn presence_only_ownerless_context_is_added_by_wezterm_only() {
         let owner = NativeSessionOwner::default();
         for (kind, with_context) in [
             (TerminalKind::Iterm2, false),
             (TerminalKind::Ghostty, false),
             (TerminalKind::WindowsConsole, false),
-            (TerminalKind::Warp, true),
             (TerminalKind::WezTerm, true),
         ] {
             let evidence = for_kind(kind);
