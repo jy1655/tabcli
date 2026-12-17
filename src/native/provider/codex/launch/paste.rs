@@ -383,6 +383,12 @@ struct Accepted {
     screen: String,
     read_at: Instant,
 }
+fn incomplete_draft(observed: &str) -> String {
+    format!(
+        "the complete draft was not observed within {} seconds; no Return was sent; paste observation: {observed}",
+        ANSWER_LIMIT.as_secs()
+    )
+}
 fn applied(
     io: &mut impl Input,
     deadline: Instant,
@@ -394,27 +400,28 @@ fn applied(
     let limit = until(io, ANSWER_LIMIT, deadline);
     loop {
         check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
+        // The limit ends the observation at a read it refused or cut short, and after one that
+        // outlasted it, whatever that one shows.
         let screen = io.screen(limit);
+        let read_at = io.now();
         // A blocking read cannot extend the request budget or authorize a stale claim.
         let screen = match screen {
             Ok(s) => s,
+            Err(_) if read_at >= limit && read_at < deadline => {
+                bail!("{}", incomplete_draft(&observed));
+            }
             Err(e) => {
                 bail!("unreadable composer: {e}");
             }
         };
-        let read_at = io.now();
         if overlay(&screen, tail, workspace) == Overlay::Blocked {
             bail!("blocked composer: dialog or hook-review picker; no further input");
         }
         let parsed = composer_segments(&screen, tail, workspace);
         observed = draft_summary(&parsed, tail);
         check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
-        // A read that outlasted the limit authorizes nothing, whatever it shows.
         if read_at >= limit {
-            bail!(
-                "the complete draft was not observed within {} seconds; no Return was sent; paste observation: {observed}",
-                ANSWER_LIMIT.as_secs()
-            );
+            bail!("{}", incomplete_draft(&observed));
         }
         if parsed.is_ok_and(|segments| complete(&segments, expected, tail)) {
             return Ok(Accepted { screen, read_at });
@@ -446,28 +453,30 @@ fn last_prompt_row(screen: &str) -> &str {
         .find(|&at| at == 0 || screen.as_bytes()[at - 1] == b'\n');
     &screen[start.unwrap_or(0)..]
 }
-// Whether the rows below the claim marker are the composer's own: blank rows and indented status
-// rows, one of which names the workspace or is a known footer. Below the framed prompt in the
-// history Codex draws a column-zero row (its working indicator, a message, the composer), and a
-// form that takes the composer's place draws no status row.
+// Whether the rows below the claim marker are the composer's own: its status row, which holds
+// the workspace among other ` · ` fields or is a known footer, and at most one row of hints or
+// notices under it, all indented. Below the framed prompt in the history Codex draws a
+// column-zero row (its working indicator, a message, the composer) or a form, whose title,
+// question, input and hints are more rows than that.
 fn composer_rows_below(screen: &str, tail: &str, workspace: &Path) -> bool {
-    let below = screen
+    let below: Vec<_> = screen
         .lines()
         .map(str::trim_end)
         .skip_while(|row| row.trim_start_matches("› ").trim_start() != tail)
         .skip(1)
-        .filter(|row| !row.is_empty());
-    let mut status = false;
-    for row in below {
-        if !row.starts_with("  ") {
-            return false;
-        }
-        status |= footer(row, workspace)
-            || row.trim().split(" · ").any(|part| {
-                normalized_workspace(part) == normalized_workspace(&workspace.to_string_lossy())
-            });
-    }
-    status
+        .filter(|row| !row.is_empty())
+        .collect();
+    let workspace_field = |row: &str| {
+        row.contains(" · ")
+            && row.trim().split(" · ").any(|field| {
+                normalized_workspace(field) == normalized_workspace(&workspace.to_string_lossy())
+            })
+    };
+    below.len() <= 2
+        && below.iter().all(|row| row.starts_with("  "))
+        && below
+            .first()
+            .is_some_and(|row| footer(row, workspace) || workspace_field(row))
 }
 // Whether a screen read after the Return shows that no turn runs: the composer holds the
 // complete draft, or a dialog covers it. Anything else, a failed read included, proves nothing:

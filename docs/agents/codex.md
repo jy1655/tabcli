@@ -210,7 +210,7 @@
   once as not sent. Each observation of the draft ends after 60 s (`ANSWER_LIMIT`) without a
   complete one, with no Return. After the Return, once the binding is 60 s overdue, TAB reads the
   screen every 5 s and ends the delivery uncertain only when that read still shows the complete
-  draft in the composer (its marker row, with only blank and indented status rows below it), or a
+  draft in the composer (its marker row, then the status row and at most one row under it), or a
   hook-review picker or trust dialog, and the binding read after it finds none. Any other screen proves nothing, since a turn may be running without its binding, and
   the wait goes on to the request deadline. The wait for the empty composer has no limit of its
   own for other screens: a person can still answer a picker or dialog there. An uncertain end

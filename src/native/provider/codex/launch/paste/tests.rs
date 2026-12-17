@@ -171,6 +171,8 @@ struct Fake {
     // the helper keeps to it.
     read_takes: Option<(Instant, Duration)>,
     helper_keeps_limit: bool,
+    // Show the final screen even at an expired deadline, to see how each one is classified.
+    reads_past_limit: bool,
     read_times: Vec<Instant>,
     changed: bool,
     fail_text: Option<usize>,
@@ -227,6 +229,7 @@ impl Fake {
                 later: None,
                 read_takes: None,
                 helper_keeps_limit: false,
+                reads_past_limit: false,
                 read_times: vec![],
                 changed: false,
                 fail_text: None,
@@ -303,6 +306,10 @@ impl Input for Fake {
     fn screen(&mut self, until: Instant) -> Result<String> {
         self.calls.push("screen");
         self.read_times.push(self.now);
+        // The console helper refuses to start once its deadline has passed.
+        if self.now >= until && !self.reads_past_limit {
+            bail!("managed console screen timed out before it started");
+        }
         if self.fault == Some("read")
             || (self.fault == Some("final_read") && self.screens.is_empty())
         {
@@ -460,7 +467,10 @@ fn protocol_failures_are_sticky_and_never_replay() {
             }
             "tail" => io.fail_text = Some(2),
             "changed" => io.changed = true,
-            "binding" => io.bound = false,
+            "binding" => {
+                io.bound = false;
+                io.reads_past_limit = true;
+            }
             "blocking" => io.expire_read = true,
             "count" => io.count_mismatch = true,
             _ => unreachable!(),
@@ -624,6 +634,7 @@ fn no_binding_diagnostic_distinguishes_all_final_screen_classes() {
         let (mut io, claim, prompt) = Fake::new();
         io.bound = false;
         io.fallback = screen;
+        io.reads_past_limit = true;
         let error = io.execute(&prompt).unwrap_err();
         assert!(error.delivery_may_have_occurred());
         assert!(
@@ -1772,6 +1783,54 @@ fn round_two_codex_console_observes_the_original_claim_and_its_binding() {
     );
 }
 
+// The console adapter hands each read its own limit, and never more than the request deadline.
+#[cfg(windows)]
+#[test]
+fn a_console_screen_read_is_bounded_by_its_limit_and_the_request_deadline() {
+    struct Deadlines(std::rc::Rc<std::cell::RefCell<Vec<Instant>>>);
+    impl console_control::HelperProcess for Deadlines {
+        fn output(
+            &mut self,
+            _: &mut std::process::Command,
+            deadline: Instant,
+            _: &str,
+        ) -> std::result::Result<
+            std::process::Output,
+            crate::native::process_env::CommandOutputFailure,
+        > {
+            self.0.borrow_mut().push(deadline);
+            Ok(std::process::Output {
+                status: Default::default(),
+                stdout: b"\"screen\"".to_vec(),
+                stderr: vec![],
+            })
+        }
+    }
+    let (fake, claim, _) = Fake::new();
+    let session =
+        serde_json::from_value(serde_json::json!({"terminal":"windows-console", "session_id":"1", "managed_session_id":"session-read"}))
+            .unwrap();
+    let seen = std::rc::Rc::default();
+    let mut client = console_control::Client::new(Deadlines(std::rc::Rc::clone(&seen)));
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(900);
+    let mut io = Console {
+        client: &mut client,
+        session: &session,
+        claim: super::super::InputClaim {
+            directory: fake.root.path(),
+            token: claim.token(),
+        },
+        deadline,
+    };
+    let limit = now + Duration::from_secs(60);
+    for until in [limit, deadline + Duration::from_secs(1)] {
+        assert_eq!(io.screen(until).unwrap(), "screen");
+    }
+    assert_eq!(*seen.borrow(), [limit, deadline]);
+    claim.retain();
+}
+
 #[cfg(windows)]
 #[test]
 fn round_three_codex_paste_protocol_uses_the_original_deadline() {
@@ -1900,11 +1959,38 @@ fn a_return_that_started_no_turn_is_reported_before_the_request_deadline() {
 }
 
 #[test]
+fn only_a_status_row_and_one_row_under_it_belong_to_the_composer() {
+    let status = format!("  GPT-6.3-Astra medium · {WORKSPACE} · Full Access");
+    for (below, composer) in [
+        (status.clone(), true),
+        (format!("{status}\n  ⚠ 1 warning · f2 to view"), true),
+        ("  100% context left".into(), true),
+        (String::new(), false),
+        (format!("{status}\n  one\n  two"), false),
+        (
+            format!("{status}\n• Working (3s • esc to interrupt)"),
+            false,
+        ),
+        (status.trim_start().to_owned(), false),
+        (format!("  Which folder?\n{status}"), false),
+        (format!("  {WORKSPACE}"), false),
+    ] {
+        let screen = format!("› body\n  marker\n\n{below}\n\n");
+        assert_eq!(
+            composer_rows_below(&screen, "marker", Path::new(WORKSPACE)),
+            composer,
+            "{below}"
+        );
+    }
+}
+
+#[test]
 fn an_overdue_binding_is_awaited_while_the_screen_shows_no_unsent_draft() {
     for case in [
         "running",
         "form",
         "bare form",
+        "workspace form",
         "no composer",
         "empty",
         "blank",
@@ -1917,15 +2003,19 @@ fn an_overdue_binding_is_awaited_while_the_screen_shows_no_unsent_draft() {
                 "running" => io.fallback = saved_screen(RUNNING, &io.token),
                 // A form in place of the composer, with and without the working indicator: the
                 // last column-zero prompt row is then the one in the history.
-                "form" | "bare form" => {
+                "form" | "bare form" | "workspace form" => {
+                    let question = match case {
+                        "workspace form" => format!("  Folder · {WORKSPACE} · ?\n  {WORKSPACE}"),
+                        _ => "  Which region?".to_owned(),
+                    };
                     let running = saved_screen(RUNNING, &io.token);
                     let composer = running.rfind("› Ask Codex").unwrap();
                     let mut above = running[..composer].to_owned();
-                    if case == "bare form" {
+                    if case != "form" {
                         above.truncate(above.find("• Working").unwrap());
                     }
                     io.fallback = format!(
-                        "{above}  Field 1/1\n  Which region?\n\n  › Type your answer\n\n  enter to submit | esc to cancel\n"
+                        "{above}  Field 1/1\n{question}\n\n  › Type your answer\n\n  enter to submit | esc to cancel\n"
                     );
                 }
                 // The history and the status rows, with no composer between them.
@@ -2051,6 +2141,11 @@ fn a_screen_read_that_outlasts_the_draft_limit_authorizes_no_return() {
             let limit = observed + Duration::from_secs(60) - (io.now - elapsed);
             assert!(elapsed <= limit + Duration::from_secs(if helper_keeps_limit { 0 } else { 2 }));
             assert!(!io.calls.contains(&"submit"));
+            let text = error.error().to_string();
+            assert!(
+                text.contains("the complete draft was not observed within 60 seconds"),
+                "{text}"
+            );
             settle(claim, Err(error));
         }
     }
