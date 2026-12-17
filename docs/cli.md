@@ -1818,9 +1818,11 @@ session could not be removed.
 No eligible sessions is success. Invalid retention, missing acknowledgement and I/O errors can fail
 the command. Correct the retention value or include `--explicit` only when you intend to delete the
 records. An unreadable or malformed native owner record or an unverified native owner blocks pruning
-of that session without adding it to `failed`. Removal is per directory: if a per-session
-filesystem check returns an error or removal fails, TAB reports the session under `failed`,
-continues with the remaining entries and exits nonzero with `ok: false`. An error reading the state
+of that session without adding it to `failed`. TAB skips a session if it cannot read the manifest
+contents, close tombstone or status. Removal is per directory: if TAB cannot determine the type of
+an entry named like a session, inspect the manifest's file type, resolve or recheck the session
+directory, or remove the directory, it reports the session under `failed`, continues with
+remaining entries and exits nonzero with `ok: false`. An error reading the state
 root itself ends the run, after reporting any removals made before it. Inspect the named session
 before retrying. Preserve any results you need before pruning.
 

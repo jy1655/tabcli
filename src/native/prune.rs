@@ -294,12 +294,44 @@ mod tests {
             .collect()
     }
 
+    const PARTIAL_PRUNE_CHILD: &str = "AGENT_BRIDGE_PARTIAL_PRUNE_TEST";
+    const PARTIAL_PRUNE_SENTINEL: &str = "partial-prune-test-root";
+
+    /// Runs the partial-prune test as a child whose role names `marker` as its root, with
+    /// `state` as the state root override.
+    fn partial_prune_child(marker: &Path, state: &Path) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::prune::tests::the_command_reports_a_partial_prune_before_it_fails",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PARTIAL_PRUNE_CHILD, marker)
+            .env(crate::native::session::primitives::STATE_DIR_ENV, state)
+            .output()
+            .unwrap()
+    }
+
     // The command boundary: what `prune-sessions --json` prints and returns when one
-    // session cannot be removed and another can, in either enumeration order.
+    // session cannot be removed and another can. The enumeration order is the file
+    // system's; the tests below pin the failing session first.
     #[test]
     fn the_command_reports_a_partial_prune_before_it_fails() {
-        const CHILD: &str = "AGENT_BRIDGE_PARTIAL_PRUNE_TEST";
-        if std::env::var_os(CHILD).is_some() {
+        if let Some(marker) = std::env::var_os(PARTIAL_PRUNE_CHILD) {
+            // The child prunes only the temporary root its parent made: the role names it,
+            // the state root override is that path, and the parent's sentinel is in it.
+            let marker = PathBuf::from(marker);
+            assert!(marker.is_absolute(), "the child role names no root");
+            assert_eq!(
+                std::env::var_os(crate::native::session::primitives::STATE_DIR_ENV).as_deref(),
+                Some(marker.as_os_str()),
+                "the state root override is not the child's root"
+            );
+            assert!(
+                marker.join(PARTIAL_PRUNE_SENTINEL).is_file(),
+                "the child's root has no sentinel"
+            );
             println!("PRUNE_BEGIN");
             let outcome = failing_removal("session-held", || {
                 crate::native::run(
@@ -323,20 +355,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let held = closed_session(root.path(), "session-held");
         let free = closed_session(root.path(), "session-free");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "native::prune::tests::the_command_reports_a_partial_prune_before_it_fails",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .env(
-                crate::native::session::primitives::STATE_DIR_ENV,
-                root.path(),
-            )
-            .output()
-            .unwrap();
+        fs::write(root.path().join(PARTIAL_PRUNE_SENTINEL), b"").unwrap();
+        let output = partial_prune_child(root.path(), root.path());
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         let printed = text
@@ -365,6 +385,22 @@ mod tests {
         );
         assert!(!free.exists());
         assert!(held.exists());
+    }
+
+    #[test]
+    fn a_partial_prune_child_refuses_a_root_its_parent_did_not_mark() {
+        let marked = tempfile::tempdir().unwrap();
+        fs::write(marked.path().join(PARTIAL_PRUNE_SENTINEL), b"").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let eligible = closed_session(other.path(), "session-free");
+        // Another root as the override, then a root without the sentinel.
+        for marker in [marked.path(), other.path()] {
+            let output = partial_prune_child(marker, other.path());
+            assert!(!output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(!text.contains("PRUNE_BEGIN"), "{text:?}");
+            assert!(eligible.exists());
+        }
     }
 
     #[test]
