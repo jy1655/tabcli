@@ -21,7 +21,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 mod reduce;
 
-// No whole-file ceiling. Each running poll reads at most 256 KiB; a JSONL record
+// No whole-file ceiling. Each running poll reads at most 256 KiB, and the next poll
+// follows at once while verified bytes remain unread; a JSONL record
 // (excluding LF) or partial tail is retained up to 8 MiB. A longer record continues in
 // `reduce` and is skipped only as a validated non-message `response_item`; its in-place
 // reduction and final parse are each at most 8 MiB of work within one poll. Shutdown
@@ -58,11 +59,13 @@ fn run(directory: &Path, stopping: &AtomicBool, mut wait: impl FnMut()) {
     let mut observer = Observer::default();
     loop {
         let drain = stopping.load(Ordering::Acquire);
-        observer.poll(directory, drain);
+        let backlog = observer.poll(directory, drain);
         if drain {
             break;
         }
-        wait();
+        if !backlog {
+            wait();
+        }
     }
 }
 impl Active {
@@ -380,7 +383,14 @@ struct Terminal {
     source: &'static str,
 }
 impl Observer {
-    fn poll(&mut self, directory: &Path, drain: bool) {
+    /// Returns whether verified bytes past the read offset remain for the next poll.
+    fn poll(&mut self, directory: &Path, drain: bool) -> bool {
+        self.observe(directory, drain);
+        self.cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.suspended.is_none() && cursor.offset < cursor.extent)
+    }
+    fn observe(&mut self, directory: &Path, drain: bool) {
         let token = match turn::current_claim_token(&Reader::open_unchecked(directory)) {
             Ok(Some(token)) if turn::valid_turn_claim_token(&token) => token,
             Ok(None) => {

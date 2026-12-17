@@ -316,8 +316,9 @@
   top-level `type` or `payload` or `payload.type` (`Value` keeps the last duplicate). Any
   other record past 8 MiB, a user message with pasted images included, stays `oversized`:
   cutting it could hide the framed prompt. A fault in cut text suspends with its own reason
-  as soon as it is read. Each running poll reads at most 256 KiB; the reduction at 8 MiB
-  and the final parse are each up to 8 MiB of work within one poll. Acceptance is
+  as soon as it is read. Each running poll reads at most 256 KiB, and the next poll follows
+  without the 200 ms wait while the verified length is past the bytes read. The reduction at
+  8 MiB and the final parse are each up to 8 MiB of work within one poll. Acceptance is
   proved by one `user.text` message of the bound turn
   (`payload.internal_chat_message_metadata_passthrough.turn_id`) that carries the framed
   prompt; its absence is proved only by a complete, validated prefix, and then the request
