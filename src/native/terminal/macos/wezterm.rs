@@ -50,7 +50,7 @@ use std::{
             process::CommandExt,
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
@@ -110,15 +110,39 @@ pub(super) trait Host {
 
 pub(super) struct Installed;
 
+/// The system's Applications folder.
+const SYSTEM_APPLICATIONS: &str = "/Applications";
+
+/// The executable `name` in each WezTerm.app TAB accepts: in the system's Applications
+/// folder (`system`), then in the user's.
+fn bundled_executables(system: &Path, home: Option<&Path>, name: &str) -> Vec<PathBuf> {
+    [
+        Some(system.to_path_buf()),
+        home.map(|home| home.join("Applications")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|folder| folder.join("WezTerm.app/Contents/MacOS").join(name))
+    .collect()
+}
+
+/// The CLI of the first of those bundles that holds one, else `wezterm` from `PATH`, where a
+/// GUI next to it is accepted too.
+fn wezterm_program(system: &Path, home: Option<&Path>) -> PathBuf {
+    bundled_executables(system, home, "wezterm")
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("wezterm"))
+}
+
 // A `wezterm` command that takes nothing about its target from the caller. A program
 // inside WezTerm inherits its socket, its pane and its configuration paths.
 fn wezterm_command(inherited: impl Iterator<Item = OsString>) -> Command {
-    let bundled = Path::new("/Applications/WezTerm.app/Contents/MacOS/wezterm");
-    let mut command = crate::native::process_env::helper_command(if bundled.is_file() {
-        bundled
-    } else {
-        Path::new("wezterm")
-    });
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let mut command = crate::native::process_env::helper_command(wezterm_program(
+        Path::new(SYSTEM_APPLICATIONS),
+        home.as_deref(),
+    ));
     for name in inherited {
         if name.to_string_lossy().starts_with("WEZTERM_") {
             command.env_remove(name);
@@ -365,10 +389,11 @@ fn verify_gui_executable(pid: u32, home: &str) -> Result<()> {
     // Match the executable in an installed bundle or next to an installed CLI. A
     // process named wezterm-mux-server (including a local relay to a remote mux) is
     // never a GUI target. canonicalize handles Homebrew's executable symlinks.
-    let mut candidates = vec![
-        Path::new("/Applications/WezTerm.app/Contents/MacOS/wezterm-gui").to_path_buf(),
-        Path::new(home).join("Applications/WezTerm.app/Contents/MacOS/wezterm-gui"),
-    ];
+    let mut candidates = bundled_executables(
+        Path::new(SYSTEM_APPLICATIONS),
+        Some(Path::new(home)),
+        "wezterm-gui",
+    );
     if let Some(paths) = env::var_os("PATH") {
         candidates.extend(
             env::split_paths(&paths)

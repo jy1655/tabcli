@@ -1064,6 +1064,30 @@ fn a_session_gets_a_process_of_its_own_and_the_pane_that_process_opened() {
     assert_eq!(commands(&host), ["list", "list", "list"]);
 }
 
+// WezTerm.app installed in the user's Applications folder, with no `wezterm` on PATH: the GUI
+// there is verified, so its CLI is the one that runs, not a bare `wezterm` that fails to start.
+#[test]
+fn the_cli_comes_from_the_bundle_whose_gui_is_verified() {
+    let temp = tempfile::tempdir().unwrap();
+    let system = temp.path().join("system");
+    let home = temp.path().join("home");
+    let bundle = home.join("Applications/WezTerm.app/Contents/MacOS");
+    fs::create_dir_all(&system).unwrap();
+    fs::create_dir_all(&bundle).unwrap();
+    for name in ["wezterm", "wezterm-gui"] {
+        fs::write(bundle.join(name), "").unwrap();
+    }
+    let program = wezterm_program(&system, Some(&home));
+    assert!(program.is_file(), "{}", program.display());
+    let accepted = bundled_executables(&system, Some(&home), "wezterm-gui");
+    assert!(
+        accepted.contains(&program.with_file_name("wezterm-gui")),
+        "{}",
+        program.display()
+    );
+    assert_eq!(wezterm_program(&system, None), PathBuf::from("wezterm"));
+}
+
 #[test]
 fn the_started_process_and_every_call_take_nothing_from_the_caller() {
     // What a pane of WezTerm, or a shell that kept the variables of one, passes on.
