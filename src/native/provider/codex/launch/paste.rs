@@ -34,6 +34,13 @@ const POLL: Duration = Duration::from_millis(250);
 // Remove this wait when every admitted Codex version ends the window when it applies a
 // paste, or when Codex offers an addressed way to submit the initial prompt.
 const SUBMIT_SETTLE: Duration = Duration::from_secs(1);
+// How long one wait for Codex after text was written may last while the screen gives no
+// progress, so that the caller is not left without an answer until the request deadline
+// (#500). 345 launches recorded on one Windows PC (2026-10-18 to 2026-12-17) were bound
+// within 34 s of the provider's spawn, which includes every step before the Return.
+const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+// Between two looks at the screen while the binding is overdue.
+const OVERDUE_POLL: Duration = Duration::from_secs(5);
 const RECOVERY: &str = "Check tabcli result <session> and the surface. Only if the entire draft remains in the composer with no dialog or running turn, consider pressing Enter once. Otherwise close the session or diagnose with doctor. TAB resends neither text nor Return.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -356,6 +363,15 @@ fn draft_summary(parsed: &std::result::Result<Vec<Segment>, Ambiguous>, tail: &s
         if marker { "ends" } else { "does not end" }
     )
 }
+// FIFO processing makes the final rendered marker the completion
+// evidence. A merged tail has only cardinality evidence, not identity.
+fn complete(segments: &[Segment], expected: &str, tail: &str) -> bool {
+    match segments.last() {
+        Some(Segment::Inline(last)) => last == tail,
+        Some(Segment::Placeholder(_)) => observe(segments, expected) == Observation::Complete,
+        None => false,
+    }
+}
 // A read that showed the complete draft, and when that read returned.
 struct Accepted {
     screen: String,
@@ -369,6 +385,7 @@ fn applied(
     workspace: &Path,
 ) -> Result<Accepted> {
     let mut observed = "unreadable: no screen observed".to_owned();
+    let limit = io.now().checked_add(ANSWER_LIMIT).unwrap_or(deadline);
     loop {
         check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
         let screen = io.screen();
@@ -386,15 +403,14 @@ fn applied(
         let parsed = composer_segments(&screen, tail, workspace);
         observed = draft_summary(&parsed, tail);
         check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
-        // FIFO processing makes the final rendered marker the completion
-        // evidence. A merged tail has only cardinality evidence, not identity.
-        let complete = parsed.is_ok_and(|segments| match segments.last() {
-            Some(Segment::Inline(last)) => last == tail,
-            Some(Segment::Placeholder(_)) => observe(&segments, expected) == Observation::Complete,
-            None => false,
-        });
-        if complete {
+        if parsed.is_ok_and(|segments| complete(&segments, expected, tail)) {
             return Ok(Accepted { screen, read_at });
+        }
+        if read_at >= limit {
+            bail!(
+                "the complete draft was not observed within {} seconds; no Return was sent; paste observation: {observed}",
+                ANSWER_LIMIT.as_secs()
+            );
         }
         wait(io, deadline);
     }
@@ -413,11 +429,35 @@ fn settle(io: &mut impl Input, deadline: Instant, first: &Accepted) -> Result<()
         io.sleep(remaining.min(deadline.saturating_duration_since(now)));
     }
 }
+// The screen from its last column-zero `› ` row on. After a Return, Codex can draw the framed
+// prompt in the history too, above the composer (a refused turn puts it back there), so the first
+// such row is not always the composer.
+fn last_prompt_row(screen: &str) -> &str {
+    let start = screen
+        .rmatch_indices("› ")
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || screen.as_bytes()[at - 1] == b'\n');
+    &screen[start.unwrap_or(0)..]
+}
+// Whether a screen read after the Return shows that no turn runs: the composer holds the
+// complete draft, or a dialog covers it. Anything else, a failed read included, proves nothing:
+// a running turn draws the framed prompt in the history above an empty composer.
+fn return_not_taken(screen: &Result<String>, expected: &str, tail: &str, workspace: &Path) -> bool {
+    screen.as_ref().is_ok_and(|screen| {
+        overlay(screen, tail, workspace) == Overlay::Blocked
+            || composer_segments(last_prompt_row(screen), tail, workspace)
+                .is_ok_and(|segments| complete(&segments, expected, tail))
+    })
+}
 fn classification(screen: Result<String>, tail: &str, workspace: &Path) -> String {
     match screen {
         Err(error) => format!("unreadable ({error})"),
         Ok(screen) if overlay(&screen, tail, workspace) == Overlay::Blocked => "blocked".into(),
-        Ok(screen) => composer_class(&composer_segments(&screen, tail, workspace)),
+        Ok(screen) => composer_class(&composer_segments(
+            last_prompt_row(&screen),
+            tail,
+            workspace,
+        )),
     }
 }
 fn run(
@@ -466,11 +506,27 @@ fn run(
         }
         let binding_result = (|| -> Result<()> {
             check(io, deadline)?;
+            let mut look = io.now().checked_add(ANSWER_LIMIT).unwrap_or(deadline);
+            let mut not_taken = false;
             loop {
                 let bound = io.bound()?;
                 check(io, deadline)?;
                 if bound {
                     return Ok(());
+                }
+                // The binding was read again after the screen that decides this.
+                if not_taken {
+                    bail!(
+                        "Codex started no turn within {} seconds of the Return",
+                        ANSWER_LIMIT.as_secs()
+                    );
+                }
+                if io.now() >= look {
+                    let screen = io.screen();
+                    not_taken = return_not_taken(&screen, prompt, tail, workspace);
+                    look = io.now().checked_add(OVERDUE_POLL).unwrap_or(deadline);
+                    check(io, deadline)?;
+                    continue;
                 }
                 wait(io, deadline);
                 check(io, deadline)?;

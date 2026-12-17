@@ -165,6 +165,78 @@ mod positive_gate {
     }
 
     #[test]
+    fn injected_gate_answers_at_once_when_codex_shows_its_sign_in_menu() {
+        // Read with `tabcli screen` from codex-cli 0.178.0 on 2026-12-17, right padding removed.
+        let menu = "  Welcome to Codex, OpenAI's command-line coding agent\n\n  Choose how you want to use Codex.\n\n> 1. Sign in with ChatGPT\n     Usage included with Plus, Pro, Business, and Enterprise plans\n\n  2. Sign in with Device Code\n     Sign in from another device with a one-time code\n\n  3. Sign in another way\n     Use an API key or another provider\n\n  Press enter to continue\n";
+        let padded: Vec<_> = menu.lines().map(|row| format!("{row:<120}")).collect();
+        let second = menu
+            .replace("> 1.", "  1.")
+            .replace("  2. Sign", "> 2. Sign");
+        for screen in [menu.to_owned(), padded.join("\n"), second] {
+            let (_root, dir) = fixture();
+            let start = Instant::now();
+            let mut clock = FakeClock::new(start);
+            let mut reads = 0;
+            let error = initial_readiness_with(
+                &dir,
+                start + Duration::from_secs(900),
+                &mut clock,
+                &mut || {
+                    reads += 1;
+                    // Codex draws nothing readable before the menu.
+                    Ok(if reads == 1 {
+                        String::new()
+                    } else {
+                        screen.clone()
+                    })
+                },
+                || panic!("legacy"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!((reads, clock.slept), (2, Duration::from_secs(1)));
+            assert!(error.contains("sign-in screen; no initial console input was sent"));
+            assert!(error.contains("codex login"));
+        }
+        // A part of the menu, its words in other text, or a composer is not that menu.
+        for (screen, ready) in [
+            (menu.replace("  Press enter to continue\n", ""), false),
+            (menu.replace("> 1. Sign in with ChatGPT\n", ""), false),
+            (menu.replace("  2. Sign in with Device Code\n", ""), false),
+            (
+                menu.replace(
+                    "1. Sign in with ChatGPT",
+                    "Notes on 1. Sign in with ChatGPT",
+                ),
+                false,
+            ),
+            (format!("{menu}\n{COMPOSER_ROW}"), true),
+        ] {
+            let (_root, dir) = fixture();
+            let start = Instant::now();
+            let mut clock = FakeClock::new(start);
+            let result = initial_readiness_with(
+                &dir,
+                start + Duration::from_secs(5),
+                &mut clock,
+                &mut || Ok(screen.clone()),
+                || panic!("legacy"),
+            );
+            if ready {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("readiness was not observed")
+                );
+                assert_eq!(clock.slept, Duration::from_secs(5));
+            }
+        }
+    }
+
+    #[test]
     fn injected_gate_uses_launch_record_after_settings_change_and_accepts_root_trust_composer() {
         let (root, dir) = fixture();
         Store::open_unchecked(root.path())

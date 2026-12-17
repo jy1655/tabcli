@@ -191,5 +191,6 @@
 ## Claim-bound console input
 
 The console helper checks the expected Claim, close tombstone, status and expiry under the
-lifecycle lock for each Claim-bound write, including a launch-dialog key. Screen reads, drains
+lifecycle lock for each Claim-bound write, including a launch-dialog key. It opens the console
+input before that check, so a slow open cannot carry a write past the expiry. Screen reads, drains
 and delays are outside that lock.

@@ -1,5 +1,5 @@
 mod lexical;
-use lexical::{COMPOSER_ROW, contains_hook_review_label};
+use lexical::{COMPOSER_ROW, contains_hook_review_label, is_sign_in_menu};
 #[cfg(any(windows, test))]
 mod paste;
 use super::PendingCodexTurn;
@@ -167,6 +167,13 @@ fn initial_readiness_with(
             last_screen = screen;
             if composer_is_ready(&last_screen) && clock.now() < deadline {
                 return Ok(());
+            }
+            // No composer follows until a person signs in, and nothing was written yet, so
+            // the caller gets its answer now instead of at the request deadline (#500).
+            if is_sign_in_menu(&last_screen) {
+                anyhow::bail!(
+                    "Codex shows its sign-in screen; no initial console input was sent. Sign in with `codex login`, close this session and ask again"
+                );
             }
         }
         let remaining = deadline.saturating_duration_since(clock.now());

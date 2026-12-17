@@ -163,6 +163,12 @@ struct Fake {
     fallback: String,
     last_screen: String,
     bound: bool,
+    // The binding appears only from this moment, however long TAB waits.
+    bind_at: Option<Instant>,
+    // From this moment every read shows this screen.
+    later: Option<(Instant, String)>,
+    // A read that starts from this moment takes this long.
+    read_takes: Option<(Instant, Duration)>,
     changed: bool,
     fail_text: Option<usize>,
     texts: usize,
@@ -214,6 +220,9 @@ impl Fake {
                 fallback: frame("Ask Codex to do anything"),
                 last_screen: String::new(),
                 bound: true,
+                bind_at: None,
+                later: None,
+                read_takes: None,
                 changed: false,
                 fail_text: None,
                 texts: 0,
@@ -296,6 +305,17 @@ impl Input for Fake {
         if self.expire_read {
             self.now += Duration::from_secs(30);
         }
+        if let Some((from, takes)) = self.read_takes
+            && self.now >= from
+        {
+            self.now += takes;
+        }
+        if let Some((from, screen)) = &self.later
+            && self.now >= *from
+        {
+            self.screens.clear();
+            self.fallback = screen.clone();
+        }
         self.last_screen = self
             .screens
             .pop_front()
@@ -366,7 +386,7 @@ impl Input for Fake {
         if self.fault == Some("binding_deadline") {
             self.now += Duration::from_secs(30);
         }
-        if self.bound {
+        if self.bound && self.bind_at.is_none_or(|at| self.now >= at) {
             Store::open_unchecked(self.root.path())
                 .private(&format!("codex-turn-{}.json", self.token))
                 .write_json(&serde_json::json!({
@@ -1782,4 +1802,172 @@ fn round_three_codex_paste_protocol_uses_the_original_deadline() {
             );
         },
     );
+}
+
+// The default request deadline, far past every limit under test.
+const REQUEST: Duration = Duration::from_secs(900);
+fn run_long(io: &mut Fake, prompt: &str, workspace: &str) -> (TerminalSendResult, Duration) {
+    let token = io.token.clone();
+    let start = io.now;
+    let result = super::run(io, prompt, &token, start + REQUEST, Path::new(workspace));
+    (result, io.now - start)
+}
+// Read with `tabcli screen` from codex-cli 0.178.0 on 2026-12-17 (120 columns), the workspace and
+// the claim replaced. REFUSED: ten minutes after the Return, with `daybreak = true` and a model
+// that does not support it; Codex put the draft back below its own copy in the history. RUNNING:
+// a turn in its first second, with its hooks still running.
+const REFUSED: &str = include_str!("fixtures/codex-0.178.0/refused-turn.txt");
+const RUNNING: &str = include_str!("fixtures/codex-0.178.0/running-turn.txt");
+fn saved_screen(json: &str, token: &str) -> String {
+    capture(json)
+        .split('\n')
+        .map(|row| {
+            if row.contains("turn:CLAIM") {
+                console_row(row.replace("CLAIM", token).trim_end())
+            } else {
+                row.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_return_that_started_no_turn_is_reported_before_the_request_deadline() {
+    let saved = |json: &str| {
+        let json = json.to_owned();
+        move |token: &str, _: &str| unsent(&json, token).absorbed
+    };
+    type Screen = Box<dyn Fn(&str, &str) -> String>;
+    let cases: [(Screen, &str, &str); 5] = [
+        (Box::new(saved(UNSENT[0])), UNSENT_WORKSPACE, "populated"),
+        (Box::new(saved(UNSENT[1])), UNSENT_WORKSPACE, "populated"),
+        (
+            Box::new(|token, _| saved_screen(REFUSED, token)),
+            UNSENT_WORKSPACE,
+            "populated",
+        ),
+        (Box::new(|_, prompt| frame(prompt)), WORKSPACE, "populated"),
+        (Box::new(|_, _| PICKER.into()), WORKSPACE, "blocked"),
+    ];
+    for (screen, workspace, class) in cases {
+        let (mut io, claim, prompt) = Fake::new();
+        io.bound = false;
+        io.fallback = screen(&io.token, &prompt);
+        let (result, elapsed) = run_long(&mut io, &prompt, workspace);
+        let error = result.unwrap_err();
+        assert!(error.delivery_may_have_occurred());
+        let text = error.error().to_string();
+        assert!(
+            text.contains("Codex started no turn within 60 seconds of the Return"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("final composer: {class}")), "{text}");
+        assert!(text.contains("TAB resends neither text nor Return"));
+        // The documented 60 seconds, written out, after the split gap and the settle second.
+        assert!(elapsed >= Duration::from_secs(61), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(63), "{elapsed:?}");
+        assert_eq!((io.texts, io.returns.len()), (2, 1));
+        settle(claim, Err(error));
+        // The claim stays, so a turn that starts later still settles this request.
+        assert_eq!(
+            turn::current_claim_token(&Reader::open_unchecked(io.root.path()))
+                .unwrap()
+                .as_deref(),
+            Some(io.token.as_str())
+        );
+    }
+}
+
+#[test]
+fn an_overdue_binding_is_awaited_while_the_screen_shows_no_unsent_draft() {
+    for case in ["running", "empty", "blank", "unreadable"] {
+        for arrives in [false, true] {
+            let (mut io, claim, prompt) = Fake::new();
+            match case {
+                "running" => io.fallback = saved_screen(RUNNING, &io.token),
+                "empty" => {}
+                "blank" => io.fallback = String::new(),
+                "unreadable" => io.fault = Some("final_read"),
+                _ => unreachable!(),
+            }
+            io.bound = arrives;
+            io.bind_at = Some(io.now + Duration::from_secs(300));
+            let (result, elapsed) = run_long(&mut io, &prompt, WORKSPACE);
+            if arrives {
+                assert!(result.is_ok(), "{case}");
+                assert!(elapsed >= Duration::from_secs(300) && elapsed < Duration::from_secs(301));
+                // One look at the screen every five seconds, not at every binding poll.
+                let reads = io.calls.iter().filter(|call| **call == "screen").count();
+                assert!((40..=52).contains(&reads), "{case}: {reads}");
+            } else {
+                let error = result.as_ref().unwrap_err();
+                assert!(error.delivery_may_have_occurred());
+                assert!(
+                    error.error().to_string().contains("deadline expired"),
+                    "{case}"
+                );
+                assert_eq!(elapsed, REQUEST, "{case}");
+            }
+            assert_eq!(io.returns.len(), 1);
+            settle(claim, result);
+        }
+    }
+}
+
+#[test]
+fn a_binding_that_arrives_with_the_overdue_screen_read_is_sent() {
+    let (mut io, claim, prompt) = Fake::new();
+    // The overdue read still shows the draft; the binding is there when TAB reads it again.
+    io.fallback = frame(&prompt);
+    let overdue = io.now + PASTE_SPLIT_GAP + SUBMIT_SETTLE + Duration::from_secs(60);
+    io.bind_at = Some(overdue + Duration::from_nanos(1));
+    io.read_takes = Some((overdue, Duration::from_millis(5)));
+    let (result, _) = run_long(&mut io, &prompt, WORKSPACE);
+    assert!(result.is_ok(), "{}", result.as_ref().unwrap_err().error());
+    assert_eq!(io.calls.last(), Some(&"binding"));
+    assert_eq!(io.calls[io.calls.len() - 2], "screen");
+    settle(claim, result);
+}
+
+#[test]
+fn a_draft_that_never_completes_is_reported_before_the_request_deadline() {
+    for during_settle in [false, true] {
+        let (mut io, claim, prompt) = Fake::new();
+        let unresolved = format!("{}\nReview hooks", frame(&prompt));
+        io.screens = if during_settle {
+            [frame(&prompt)].into()
+        } else {
+            Default::default()
+        };
+        io.fallback = unresolved;
+        let (result, elapsed) = run_long(&mut io, &prompt, WORKSPACE);
+        let error = result.unwrap_err();
+        assert!(error.delivery_may_have_occurred());
+        let text = error.error().to_string();
+        assert!(
+            text.contains(
+                "the complete draft was not observed within 60 seconds; no Return was sent"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("unresolved overlay"), "{text}");
+        let settled = Duration::from_secs(if during_settle { 61 } else { 60 });
+        assert!(elapsed >= settled, "{elapsed:?}");
+        assert!(elapsed < settled + Duration::from_secs(1), "{elapsed:?}");
+        assert!(!io.calls.contains(&"submit"));
+        settle(claim, Err(error));
+    }
+}
+
+#[test]
+fn a_draft_that_completes_late_within_the_limit_is_submitted_once() {
+    let (mut io, claim, prompt) = Fake::new();
+    io.screens.clear();
+    io.fallback = frame("bo");
+    io.later = Some((io.now + Duration::from_secs(59), frame(&prompt)));
+    let (result, _) = run_long(&mut io, &prompt, WORKSPACE);
+    assert!(result.is_ok(), "{}", result.as_ref().unwrap_err().error());
+    assert_eq!(io.returns.len(), 1);
+    settle(claim, result);
 }

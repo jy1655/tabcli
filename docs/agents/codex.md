@@ -189,9 +189,8 @@
   after blocking work and at input dispatch. See the [Windows helper write rule](windows.md#claim-bound-console-input).
   Submit one guarded Return against the exact accepted full screen; a changed screen gets
   none and ends the delivery uncertain. After the first complete read returned, wait one
-  second (`SUBMIT_SETTLE`), then observe the screen again as before, until a complete draft
-  or the request deadline (a hook-review picker or trust dialog ends it at once), and guard
-  the screen that observation accepts. When the draft was accepted by its exact marker,
+  second (`SUBMIT_SETTLE`), then observe the screen again as before (a hook-review picker or
+  trust dialog ends it at once), and guard the screen that observation accepts. When the draft was accepted by its exact marker,
   Codex read the last pasted character before it drew that marker, so the Return is outside
   the 120 ms window; a draft accepted by its placeholder count rests on the count heuristic.
   A diagnostic that describes a parsed screen names its class (for a draft
@@ -206,6 +205,19 @@
   a final composer classification. Recovery is conditional: inspect result and surface;
   consider Enter once only with the complete draft, no dialog and no running turn, otherwise
   close or diagnose. Never claim unreadable content was observed.
+- The injected Windows route answers before the request deadline where the screen shows that
+  waiting cannot help (#500). Codex's sign-in menu in place of the composer ends the launch at
+  once as not sent. Each observation of the draft ends after 60 s (`ANSWER_LIMIT`) without a
+  complete one, with no Return. After the Return, once the binding is 60 s overdue, TAB reads the
+  screen every 5 s and ends the delivery uncertain only when that read still shows the complete
+  draft in the composer, or a hook-review picker or trust dialog, and the binding read after it
+  finds none. Any other screen proves nothing, since a turn may be running without its binding, and
+  the wait goes on to the request deadline. The wait for the empty composer has no limit of its
+  own for other screens: a person can still answer a picker or dialog there. An uncertain end
+  keeps the claim, so a turn that starts later still settles its request. 345 launches recorded
+  on one Windows PC (2026-10-18 to 2026-12-17) were bound 14 to 34 s after the provider's spawn.
+  The menu is pinned to Codex 0.178.0 (2026-12-17). The legacy console route has none of these
+  limits.
 - Replace this protocol when Codex exposes a verified Windows console paste event or
   newline-preserving input API. The legacy delayed-Return machinery remains until its
   supported non-injected configurations have a replacement.
