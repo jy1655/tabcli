@@ -280,7 +280,7 @@ fn terminal_output_renders_controls_as_visible_text() {
 
 #[test]
 fn release_publication_requires_repository_immutable_releases() {
-    let workflow = include_str!("../.github/workflows/release.yml");
+    let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
     let guard = workflow
         .find("- name: Require immutable releases before publication")
         .expect("release workflow has no immutable-release preflight");
@@ -293,10 +293,41 @@ fn release_publication_requires_repository_immutable_releases() {
         guard < publish,
         "immutable-release preflight runs after publish"
     );
-    assert!(guard_step.contains("repos/${GH_REPO}/immutable-releases"));
-    assert!(guard_step.contains(".enabled == true"));
-    assert!(guard_step.contains("GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}"));
-    assert!(!guard_step.contains("GH_TOKEN: ${{ github.token }}"));
+    assert!(immutable_release_gate(guard_step));
+    for fallback in GITHUB_TOKEN_FALLBACKS {
+        assert!(
+            !immutable_release_gate(&with_token_fallback(guard_step, fallback)),
+            "{fallback}"
+        );
+    }
+}
+
+/// The gate asks the API with the read token and can never fall back to `github.token`.
+fn immutable_release_gate(step: &str) -> bool {
+    step.contains("repos/${GH_REPO}/immutable-releases")
+        && step.contains(".enabled == true")
+        && step.contains("GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}")
+        && !workflow_identifiers(&step.to_ascii_lowercase()).any(|(name, after)| {
+            name == "github_token" || name == "github" && workflow_github_reads_token(after)
+        })
+}
+
+const GITHUB_TOKEN_FALLBACKS: [&str; 4] = [
+    "${{ github.token }}",
+    "${{ secrets.GITHUB_TOKEN }}",
+    "${{github.token}}",
+    "${{ github['token'] }}",
+];
+
+/// The gate step with a second binding that holds `github.token` in the given spelling.
+fn with_token_fallback(step: &str, spelling: &str) -> String {
+    let binding = "GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}\n";
+    assert_eq!(step.matches(binding).count(), 1);
+    step.replacen(
+        binding,
+        &format!("{binding}          FALLBACK_TOKEN: {spelling}\n"),
+        1,
+    )
 }
 
 fn release_workflow_job<'a>(workflow: &'a str, job: &str) -> &'a str {
@@ -425,10 +456,13 @@ fn release_stops_before_building_when_immutable_releases_cannot_be_confirmed() {
         .expect("release validation has no early immutable-release gate");
     let gate_step = &validate[gate..];
 
-    assert!(gate_step.contains("repos/${GH_REPO}/immutable-releases"));
-    assert!(gate_step.contains(".enabled == true"));
-    assert!(gate_step.contains("GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}"));
-    assert!(!gate_step.contains("GH_TOKEN: ${{ github.token }}"));
+    assert!(immutable_release_gate(gate_step));
+    for fallback in GITHUB_TOKEN_FALLBACKS {
+        assert!(
+            !immutable_release_gate(&with_token_fallback(gate_step, fallback)),
+            "{fallback}"
+        );
+    }
     assert!(
         release_workflow_job(&workflow, "test").contains("\n    needs: validate\n"),
         "tests must not spend runners before the gate has passed"
@@ -567,6 +601,8 @@ fn release_job_needs(job: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+// The release-workflow checks below catch an ordinary edit made by mistake, not one written to
+// get past them: they read plain text through these helpers rather than parse YAML.
 fn workflow_identifier_part(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
@@ -602,18 +638,23 @@ fn workflow_text_may_read_credentials(text: &str) -> bool {
     alias
         || workflow_identifiers(&text).any(|(name, after)| match name {
             "secrets" => true,
-            "github" => after
-                .trim_start()
-                .strip_prefix('.')
-                .map(str::trim_start)
-                .is_none_or(|property| {
-                    let length = property
-                        .find(|c| !workflow_identifier_part(c))
-                        .unwrap_or(property.len());
-                    matches!(&property[..length], "" | "token")
-                }),
+            "github" => workflow_github_reads_token(after),
             _ => false,
         })
+}
+
+/// The property after a `github` identifier (`github.sha` gives `sha`); None without a `.`, as
+/// in an index (`github['sha']`) or the whole object.
+fn workflow_github_property(after: &str) -> Option<&str> {
+    let property = after.trim_start().strip_prefix('.')?.trim_start();
+    let length = property
+        .find(|c| !workflow_identifier_part(c))
+        .unwrap_or(property.len());
+    Some(&property[..length])
+}
+
+fn workflow_github_reads_token(after: &str) -> bool {
+    workflow_github_property(after).is_none_or(|property| matches!(property, "" | "token"))
 }
 
 /// Whether `text` has an `if` key, however it is quoted or spaced, or an explicit key (`? if`),
@@ -692,13 +733,30 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
         && !workflow_text_may_read_credentials(&header);
     let unconditional = !job.contains("continue-on-error") && !workflow_text_has_if_key(job);
     // Publication runs only after the check succeeded, and never runs the candidate itself.
+    let publish_keys = publish
+        .lines()
+        .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let publish_text = publish.to_ascii_lowercase();
+    let checkouts = workflow_identifiers(&publish_text)
+        .filter(|(name, after)| {
+            *name == "actions"
+                && after
+                    .strip_prefix("/checkout")
+                    .is_some_and(|rest| !rest.starts_with(workflow_identifier_part))
+        })
+        .count();
+    let candidate = workflow_identifiers(&publish_text).any(|(name, after)| match name {
+        "github" => workflow_github_property(after).is_none_or(|property| property == "sha"),
+        "github_sha" | "verify_windows_archive_text" => true,
+        _ => false,
+    });
     let publication_waits = release_job_needs(publish).contains(&WINDOWS_TEXT_JOB)
-        && !publish
-            .lines()
-            .any(|line| line.starts_with("    if:") || line.starts_with("    continue-on-error:"))
-        && publish.matches("uses: actions/checkout@").count() == 1
-        && !publish.contains("github.sha")
-        && !publish.contains(verifier);
+        && !workflow_text_has_if_key(&publish_keys)
+        && !publish_keys.contains("continue-on-error")
+        && checkouts == 1
+        && !candidate;
     release_job_needs(job) == ["validate", "build"]
         && inputs
         && check_runs
@@ -966,6 +1024,41 @@ fn release_checks_the_windows_text_members_before_publication() {
             "    needs: [validate, build, integrations]\n".to_owned(),
         ),
         ("publish", runs_on, format!("    if: always()\n{runs_on}")),
+        ("publish", runs_on, format!("    'if': always()\n{runs_on}")),
+        ("publish", runs_on, format!("    \"if\" : always()\n{runs_on}")),
+        ("publish", runs_on, format!("    if : always()\n{runs_on}")),
+        ("publish", runs_on, format!("    ? if\n    : always()\n{runs_on}")),
+        ("publish", runs_on, format!("    'continue-on-error': true\n{runs_on}")),
+        (
+            "publish",
+            "ref: ${{ needs.validate.outputs.commit }}",
+            "ref: ${{ github . sha }}".to_owned(),
+        ),
+        (
+            "publish",
+            "ref: ${{ needs.validate.outputs.commit }}",
+            "ref: ${{ github['sha'] }}".to_owned(),
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - run: git checkout \"$GITHUB_SHA\"\n".to_owned(),
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - uses: 'actions/checkout@fixture'\n".to_owned(),
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - uses:  actions/checkout@fixture\n".to_owned(),
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - run: python3 scripts/./verify_windows_archive_text.py\n".to_owned(),
+        ),
         (
             "publish",
             "    steps:\n",
@@ -981,30 +1074,97 @@ fn release_checks_the_windows_text_members_before_publication() {
     }
 }
 
+/// Whether a rehearsal (`workflow_dispatch`) of `workflow` can reach no release write.
+fn release_rehearsal_cannot_publish(workflow: &str) -> bool {
+    // Any `gh release` subcommand, however spaced.
+    let release_steps = workflow
+        .split("\n      - ")
+        .filter(|step| {
+            workflow_identifiers(step).any(|(name, after)| {
+                name == "gh"
+                    && after
+                        .trim_start_matches(' ')
+                        .strip_prefix("release")
+                        .is_some_and(|rest| !rest.starts_with(workflow_identifier_part))
+            })
+        })
+        .collect::<Vec<_>>();
+    // Only a rehearsal may continue without the immutable-release token: every `exit` without a
+    // failure status, `exit 0` or a bare `exit`, sits in the rehearsal branch.
+    let tolerated_only_in_rehearsal = workflow_identifiers(workflow)
+        .filter(|(name, after)| {
+            *name == "exit"
+                && !after
+                    .trim_start_matches(' ')
+                    .starts_with(|c: char| ('1'..='9').contains(&c))
+        })
+        .all(|(name, after)| {
+            let before = &workflow[..workflow.len() - after.len() - name.len()];
+            before
+                .rfind("if [ \"$GITHUB_EVENT_NAME\" = \"workflow_dispatch\" ]; then")
+                .is_some_and(|condition| !before[condition..].contains("\n            fi\n"))
+        });
+    release_steps.len() == 2
+        && release_steps
+            .iter()
+            .all(|step| step.contains("\n        if: github.event_name == 'push'\n"))
+        && tolerated_only_in_rehearsal
+}
+
+// Without the attempt check, a rerun of an older pull request commit shares the newest commit's
+// group and cancels its required checks; without the event check, runs on main would share one.
+#[test]
+fn ci_shares_a_cancellation_group_only_between_first_pull_request_runs() {
+    let workflow = include_str!("../.github/workflows/ci.yml").replace("\r\n", "\n");
+    let concurrency = workflow
+        .split_once("\nconcurrency:\n")
+        .and_then(|(_, rest)| rest.split_once("\njobs:\n"))
+        .map(|(block, _)| block.trim_end());
+    assert_eq!(
+        concurrency,
+        Some(concat!(
+            "  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == '1'",
+            " && github.ref || github.run_id }}\n",
+            "  cancel-in-progress: true"
+        ))
+    );
+}
+
 #[test]
 fn release_rehearsal_never_publishes() {
     let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
     assert!(workflow.contains("\n  workflow_dispatch:\n"));
+    assert!(release_rehearsal_cannot_publish(&workflow));
 
-    let release_steps = workflow
-        .split("\n      - ")
-        .filter(|step| step.contains("gh release create") || step.contains("gh release edit"))
-        .collect::<Vec<_>>();
-    assert_eq!(release_steps.len(), 2);
-    for step in release_steps {
+    // A failed token check that ends with a bare `exit` passes with the status of `echo`.
+    let failed_check = "is not configured.\"\n            exit 1\n";
+    for (job, old, new) in [
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - run: gh  release create \"$RELEASE_TAG\" dist/*\n",
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - run: gh release upload \"$RELEASE_TAG\" dist/*\n",
+        ),
+        (
+            "publish",
+            failed_check,
+            "is not configured.\"\n            exit\n",
+        ),
+        (
+            "validate",
+            failed_check,
+            "is not configured.\"\n            exit\n",
+        ),
+    ] {
+        let mutated = mutate_release_job(&workflow, job, old, new);
         assert!(
-            step.contains("\n        if: github.event_name == 'push'\n"),
-            "a rehearsal could reach: {step}"
+            !release_rehearsal_cannot_publish(&mutated),
+            "{job}: {new:?}"
         );
-    }
-
-    // Only a rehearsal may continue without the immutable-release token.
-    for tolerated in workflow.match_indices("exit 0") {
-        let before = &workflow[..tolerated.0];
-        let condition = before
-            .rfind("if [ \"$GITHUB_EVENT_NAME\" = \"workflow_dispatch\" ]; then")
-            .expect("a missing token is tolerated outside a rehearsal");
-        assert!(!before[condition..].contains("\n            fi\n"));
     }
 }
 
@@ -1018,9 +1178,30 @@ fn release_artifact_job_is_isolated_from_mutable_terminal_app_installs() {
         "artifact build must wait for the isolated release test job"
     );
     assert!(
-        !build_job.contains("brew install --cask"),
+        release_build_skips_mutable_installs(build_job),
         "mutable terminal app installers must not run in the artifact-producing job"
     );
+    let build = "      - shell: pwsh\n";
+    for install in [
+        "brew install iterm2 --cask",
+        "brew reinstall --cask iterm2",
+        "brew  install --cask iterm2",
+    ] {
+        let mutated = mutate_release_job(
+            &workflow,
+            "build",
+            build,
+            &format!("      - run: {install}\n{build}"),
+        );
+        assert!(
+            !release_build_skips_mutable_installs(release_workflow_job(&mutated, "build")),
+            "{install}"
+        );
+    }
+}
+
+fn release_build_skips_mutable_installs(build_job: &str) -> bool {
+    !workflow_identifiers(build_job).any(|(name, _)| name == "brew")
 }
 
 fn workflow_step_script(workflow: &str, marker: &str) -> String {

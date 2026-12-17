@@ -108,12 +108,13 @@ ELAPSED_REASONS = enum("""
 STAGES = enum("""
     cancel_request request_receipt completion delivery_refusal event_index request_index
     launch_phase completion_journal status closed_status terminal_closing terminal_closed launch_log turn_claim
+    launch_host
 """)
 RECORD_STATES = enum("observed missing unreadable unpublished")
 QUESTION_OBSERVATIONS = enum("incomplete unreadable")
 SOURCES = enum("""
     cancel.json manifest.json status.json turn.claim turn.completion.json launch.json launch.log
-    closed.json terminal.closing.json terminal.closed.json requests/ events/
+    closed.json terminal.closing.json terminal.closed.json requests/ events/ launch-host.json
 """)
 ORIGIN_REASONS = enum("""
     recorded_closed recorded_failed recorded_exited owner_exited owner_reused owner_live
