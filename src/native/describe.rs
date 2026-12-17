@@ -182,7 +182,7 @@ pub(super) const SETTINGS: Contract = Contract {
 pub(super) const REOPEN: Contract = Contract {
     summary: "Resume a closed provider conversation in a new TAB session.",
     synopsis: &[
-        "reopen <closed-session> (--prompt TEXT | --prompt-file PATH) [--title NAME]\n      [--model MODEL] [--effort EFFORT] [--terminal <windows-console>] [--yolo] [--timeout-secs N]\n      [--detach] [--json]",
+        "reopen <closed-session> (--prompt TEXT | --prompt-file PATH) [--title NAME]\n      [--model MODEL] [--effort EFFORT] [--terminal <windows-console|herdr>] [--yolo] [--timeout-secs N]\n      [--detach] [--json]",
     ],
     possible_effects: &[
         ReadsRecords,
