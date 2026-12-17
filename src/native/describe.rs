@@ -94,6 +94,7 @@ pub(super) const SELF_TEST: Contract = Contract {
         ClosesSurface,
         ModelCalls,
         RepairsRecords,
+        ProviderProbes,
     ],
     examples: &[&["self-test", "codex", "--json"]],
     features: &["isolated"],

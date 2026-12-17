@@ -214,7 +214,7 @@ impl Installed {
 
 impl Operations for Installed {
     fn call(&mut self, args: &[String], budget: Duration) -> Reply {
-        let label = format!("self-test {} command did not return", args[0]);
+        let label = format!("self-test {} command", args[0]);
         let output = checked_deadline_from(Instant::now(), budget).and_then(|deadline| {
             process_env::command_output_until(&mut self.command(args), deadline, &label)
         });
@@ -582,7 +582,13 @@ fn orchestrate(
             if current.outcome == Outcome::TimedOut
                 && let Some(detail) =
                     diagnostics::result_timeout_detail(ask.provider, session, request_id, |args| {
-                        let diagnosis = operations.call(args, COMMAND_MARGIN);
+                        // A probing doctor gets its own probe budget before the margin.
+                        let budget = if args.iter().any(|arg| arg == "--probe") {
+                            process_env::PROBE_TIMEOUT + COMMAND_MARGIN
+                        } else {
+                            COMMAND_MARGIN
+                        };
+                        let diagnosis = operations.call(args, budget);
                         diagnosis.ok.then_some(diagnosis.value)
                     })
             {
@@ -669,16 +675,24 @@ fn orchestrate(
             }
         }
         if closed.outcome != Outcome::Passed {
+            // A failed inspect's error is its own, not the session's recorded error.
+            let recorded = if observed.ok {
+                format!(
+                    "recorded error={:?}",
+                    observed.value["error"]
+                        .as_str()
+                        .unwrap_or("no recorded surface error")
+                )
+            } else {
+                "recorded error: not read".to_owned()
+            };
             let reason = format!(
-                "session {session}: surface cleanup not verified; {}; stored state={}; recorded error={:?}",
+                "session {session}: surface cleanup not verified; {}; stored state={}; {recorded}",
                 closed
                     .reason
                     .as_deref()
                     .unwrap_or("close was not confirmed"),
                 state.as_deref().unwrap_or("unknown"),
-                observed.value["error"]
-                    .as_str()
-                    .unwrap_or("no recorded surface error"),
             );
             reject(&mut closed, Outcome::NotVerified, &reason);
         }

@@ -821,7 +821,7 @@ fn command_deadlines_skip_later_requests_and_still_attempt_cleanup() {
             step.reason
                 .as_deref()
                 .unwrap()
-                .contains("command did not return")
+                .contains("command timed out")
         );
         assert!(
             operations
@@ -1024,6 +1024,16 @@ fn agy_result_timeouts_append_only_the_same_requests_doctor_observation() {
                 fake.calls.iter().filter(|args| args[0] == "tell").count(),
                 usize::from(follow_up)
             );
+            // A doctor that probes nothing keeps the command margin alone.
+            assert_eq!(
+                fake.calls
+                    .iter()
+                    .zip(&fake.budgets)
+                    .filter(|(args, _)| args[0] == "doctor")
+                    .map(|(_, budget)| *budget)
+                    .collect::<Vec<_>>(),
+                [COMMAND_MARGIN]
+            );
         }
     }
 }
@@ -1093,6 +1103,16 @@ fn pi_result_timeouts_append_session_credentials_without_resending() {
             assert_eq!(
                 fake.calls.iter().filter(|args| args[0] == "tell").count(),
                 usize::from(follow_up)
+            );
+            // Doctor's own probe budget, then the margin to report it.
+            assert_eq!(
+                fake.calls
+                    .iter()
+                    .zip(&fake.budgets)
+                    .filter(|(args, _)| args[0] == "doctor")
+                    .map(|(_, budget)| *budget)
+                    .collect::<Vec<_>>(),
+                [process_env::PROBE_TIMEOUT + COMMAND_MARGIN]
             );
         }
     }
@@ -1181,7 +1201,7 @@ fn close_deadline_child_report_and_outer_timeout_continue_cleanup() {
         );
         assert!(!reply.ok);
         assert!(reply.error.as_deref().unwrap().contains(if hangs {
-            "did not return"
+            "command timed out"
         } else {
             "close deadline"
         }));
@@ -1427,8 +1447,12 @@ fn a_successful_reply_passes_whatever_hint_it_carries() {
 
 #[test]
 fn an_inspect_hint_during_cleanup_still_leaves_cleanup_not_verified() {
-    let mut inspect = error("inspect failed: timed out after 10 seconds");
-    inspect.value = json!({"failure_kind": "unsupported", "stored_state": "working"});
+    // A failed JSON inspect carries its error in the envelope as well.
+    let inspect = reply_from_output(
+        false,
+        br#"{"ok":false,"error":"inspect failed: timed out after 10 seconds","failure_kind":"unsupported"}"#,
+        b"",
+    );
     let mut fake = fake([
         accepted("request-1"),
         result("request-1", "event-1.json"),
@@ -1440,12 +1464,12 @@ fn an_inspect_hint_during_cleanup_still_leaves_cleanup_not_verified() {
     let report = run_fake(&mut fake);
     let cleanup = report.steps.last().unwrap();
     assert_eq!(cleanup.outcome, Outcome::NotVerified);
-    assert!(
-        cleanup
-            .reason
-            .as_deref()
-            .unwrap()
-            .contains("inspect failed: timed out after 10 seconds")
+    // The inspect failure is reported once, never as the session's recorded error.
+    assert_eq!(
+        cleanup.reason.as_deref(),
+        Some(
+            "session session-owned: surface cleanup not verified; inspect failed: timed out after 10 seconds; stored state=unknown; recorded error: not read"
+        )
     );
 }
 
@@ -1470,7 +1494,7 @@ fn the_self_test_runner_classifies_its_own_deadlines_from_typed_evidence() {
     assert_eq!(reply.local_kind, Some(FailureKind::TimedOut));
     assert_eq!(
         reply.error.as_deref(),
-        Some("self-test --exact command did not return timed out before it started")
+        Some("self-test --exact command timed out before it started")
     );
     assert_eq!(failure(&reply).0, Outcome::TimedOut);
     // After the spawn: the child is ended at the deadline.
@@ -1485,19 +1509,16 @@ fn the_self_test_runner_classifies_its_own_deadlines_from_typed_evidence() {
     assert_eq!(reply.local_kind, Some(FailureKind::TimedOut));
     assert_eq!(
         reply.error.as_deref(),
-        Some("self-test --exact command did not return timed out")
+        Some("self-test --exact command timed out")
     );
     assert_eq!(failure(&reply).0, Outcome::TimedOut);
     // A start failure is no deadline: the wording classification applies.
     installed.executable = PathBuf::from("definitely-not-an-agent-bridge-executable");
     let reply = installed.call(&arguments(&["ask"]), Duration::from_secs(5));
     assert_eq!(reply.local_kind, None);
-    assert!(
-        reply
-            .error
-            .as_deref()
-            .unwrap()
-            .starts_with("failed to start self-test ask command did not return")
+    assert_eq!(
+        reply.error.as_deref(),
+        Some("failed to start self-test ask command")
     );
     assert_eq!(failure(&reply), legacy_failure(&reply));
     assert_eq!(failure(&reply).0, Outcome::Failed);

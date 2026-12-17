@@ -1611,8 +1611,11 @@ reports a tool confirmation for that request, the step's `reason` includes the t
 approval observation. Without that evidence, the timeout reason is unchanged. The step
 remains `timed_out`; TAB does not answer the approval or resend the request. `result`
 and `inspect` retain their existing output; use `doctor` for this Agy log diagnosis. On a
-Pi result timeout, self-test calls `doctor SESSION --probe --json` within five seconds
-and appends the same session's credential readiness to the step reason. This is a
+Pi result timeout, self-test calls `doctor SESSION --probe --json` within doctor's five-second
+probe budget plus five seconds and appends the same session's credential readiness to the step
+reason. The Pi diagnosis requests the full set of applicable doctor probes. On macOS iTerm2,
+WezTerm or Herdr, shell preparation can run your zsh startup files if enough probe time remains.
+This is a
 configuration observation, not proof of why the turn timed out; the request stays pending
 and claimed until ordinary cleanup closes the session.
 
