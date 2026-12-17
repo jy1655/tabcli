@@ -273,13 +273,13 @@ caller's terminal, an explicit launch creates a parentless terminal.
 The terminal runs TAB's launch host, which waits for its binding and then starts the same
 PowerShell 7 root that a managed console runs, so PowerShell 7 must be on the core's `PATH`.
 Pi and Agy keep their Windows input rules (a one-line prompt, their startup checks and
-receipts), delivered by Herdr's `terminal.send`; Claude uses its own messaging. Codex is refused:
-Codex itself runs in an hc terminal, but TAB pastes its Windows initial prompt and then submits
-it against the exact console screen, which Herdr cannot do (the
-[Herdr boundary](agents/herdr.md) records the measurements and the upstream changes that would
-lift this), so use `--terminal windows-console` for it; inside an hc terminal the automatic
-choice already gives it the managed console. The returned `attach_command` is a
-PowerShell line that sets `HC_SOCKET` for `hc attach` only and then restores it. For close, see
+receipts), delivered by Herdr's `terminal.send`; Claude uses its own messaging. Codex is refused
+at every version: Codex itself runs in an hc terminal, but TAB cannot deliver its Windows
+initial prompt there (the [Herdr boundary](agents/herdr.md) gives the reason, the measurements
+and the upstream changes that would lift this), so use `--terminal windows-console` for it;
+inside an hc terminal the automatic choice already gives it the managed console. The returned
+`attach_command` is a PowerShell line that sets `HC_SOCKET` for `hc attach` only and then
+restores it. For close, see
 [Closing a Herdr session](#closing-a-herdr-session). Only Pi has completed a live TAB-managed run on
 Windows Herdr.
 In a run on 2026-12-09 (hc 0.1.23, Herdr app 0.1.21, Pi 1.8.0), a Pi session launched from a

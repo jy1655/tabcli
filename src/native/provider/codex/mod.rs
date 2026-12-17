@@ -521,7 +521,7 @@ pub(super) fn windows_herdr_refusal() -> &'static str {
 
 const HERDR_MINIMUM_VERSION: Version = Version::new(0, 169, 0);
 
-const CODEX_WINDOWS_HERDR_UNSUPPORTED: &str = "Codex's Windows initial prompt is the injected console paste (#124), which writes the text without Return and then sends one Return only against the exact accepted screen; Herdr's terminal.send always submits with the text and compares no screen. The launch-argument route Herdr uses on macOS and Linux would put the framed multi-line prompt on a Windows command line, which holds at most 32,767 characters (8,191 and no line break through an npm codex.cmd), less than a prompt can be with context attached. Choose --terminal windows-console";
+const CODEX_WINDOWS_HERDR_UNSUPPORTED: &str = "Codex's Windows initial prompt is the injected console paste (#124), which writes the text without Return and then sends one Return only against the exact accepted screen; Herdr's terminal.send writes Return after the text and does not compare the screen. The launch-argument route Herdr uses on macOS and Linux would put the framed multi-line prompt on a Windows command line, which holds at most 32,767 characters (8,191 and no line break through an npm codex.cmd), less than a prompt can be with context attached. Choose --terminal windows-console";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SurfaceRoute {
