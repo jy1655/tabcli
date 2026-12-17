@@ -969,7 +969,8 @@ fn watcher_reads_a_backlog_to_its_terminal_before_it_waits() {
     backlog(root.path(), &payload, &complete(json!("caught up")));
     let stopping = AtomicBool::new(false);
     let mut published_at_first_wait = None;
-    run(root.path(), &stopping, || {
+    run(root.path(), &stopping, |interval| {
+        assert_eq!(interval, Duration::from_millis(200));
         published_at_first_wait.get_or_insert_with(|| events(root.path()).len());
         stopping.store(true, Ordering::Release);
     });
@@ -983,15 +984,16 @@ fn caught_up_or_suspended_watcher_waits_and_stop_during_a_backlog_drains_without
         let (waited, wait) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
-                run(root, &stopping, || {
-                    let _ = waited.send(());
+                run(root, &stopping, |interval| {
+                    let _ = waited.send(interval);
                     stopping.store(true, Ordering::Release);
                 })
             });
             let result = wait.recv_timeout(Duration::from_secs(60));
             stopping.store(true, Ordering::Release);
             observer.join().unwrap();
-            result.expect("the watcher waits for the next poll");
+            let interval = result.expect("the watcher waits for the next poll");
+            assert_eq!(interval, Duration::from_millis(200));
         });
     }
     let (root, pending, _, _) = bound();
@@ -1008,20 +1010,32 @@ fn caught_up_or_suspended_watcher_waits_and_stop_during_a_backlog_drains_without
         "observation_unavailable: invalid_json"
     );
 
-    let (root, pending, payload) = fixture();
-    let terminal = complete(json!("unterminated"));
-    backlog(root.path(), &payload, &terminal[..terminal.len() - 1]);
-    let stopping = std::rc::Rc::new(AtomicBool::new(false));
-    let stop = stopping.clone();
-    during_read(
-        move |point| {
-            if matches!(point, ReadCheckpoint::AfterPostReadVerify) {
-                stop.store(true, Ordering::Release);
-            }
-        },
-        || run(root.path(), &stopping, || panic!("waited after stop")),
-    );
-    assert_pending(root.path(), &pending);
+    for terminated in [false, true] {
+        let (root, pending, payload) = fixture();
+        let terminal = complete(json!("drained after stop"));
+        backlog(
+            root.path(),
+            &payload,
+            &terminal[..terminal.len() - usize::from(!terminated)],
+        );
+        let stopping = std::rc::Rc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        during_read(
+            move |point| {
+                if matches!(point, ReadCheckpoint::AfterPostReadVerify) {
+                    stop.store(true, Ordering::Release);
+                }
+            },
+            || run(root.path(), &stopping, |_| panic!("waited after stop")),
+        );
+        if terminated {
+            let results = events(root.path());
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["message"], "drained after stop");
+        } else {
+            assert_pending(root.path(), &pending);
+        }
+    }
 }
 
 // The provider writer acknowledges the flushed append before shutdown/drain.

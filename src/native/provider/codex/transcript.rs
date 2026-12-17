@@ -48,14 +48,14 @@ impl CompletionWatcher for Watcher {
         let flag = stopping.clone();
         let handle = thread::Builder::new()
             .name("agent-bridge-codex-transcript".into())
-            .spawn(move || run(&directory, &flag, || thread::park_timeout(POLL_INTERVAL)))?;
+            .spawn(move || run(&directory, &flag, thread::park_timeout))?;
         Ok(Box::new(Active {
             stopping,
             handle: Some(handle),
         }))
     }
 }
-fn run(directory: &Path, stopping: &AtomicBool, mut wait: impl FnMut()) {
+fn run(directory: &Path, stopping: &AtomicBool, mut wait: impl FnMut(Duration)) {
     let mut observer = Observer::default();
     loop {
         let drain = stopping.load(Ordering::Acquire);
@@ -64,7 +64,7 @@ fn run(directory: &Path, stopping: &AtomicBool, mut wait: impl FnMut()) {
             break;
         }
         if !backlog {
-            wait();
+            wait(POLL_INTERVAL);
         }
     }
 }
