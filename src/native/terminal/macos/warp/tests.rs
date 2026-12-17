@@ -2777,8 +2777,8 @@ fn warp_r2_proof_wrong_identity_or_ack_never_binds_or_closes() {
         fs::create_dir(&directory).unwrap();
         let mut runner = FakeRunner::new(&directory, &attempt);
         runner.proof_reply = Some(code);
-        // A busy macOS runner stalled one such launch for about 500 ms, which spent the 450 ms
-        // the fixture used to give the whole launch, so the deadline answered before the proof.
+        // An injected 500 ms dispatch delay reproduces the earlier assertion failure with the
+        // old 450 ms launch budget.
         runner.dispatch_delay = Duration::from_millis(500);
         let bound = Cell::new(false);
         let error =
