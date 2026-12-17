@@ -261,13 +261,18 @@ fn run_with(
     } else {
         verify_owner(&directory, id, &session)?;
     }
-    let provider =
-        agent_bridge::FirstPartyCli::from_str(&manifest.provider).map_err(anyhow::Error::msg)?;
+    // A provider name this binary does not support stops every action but a verified close.
+    let action = if request.is_close() {
+        ResolvedAction::Close
+    } else {
+        let provider = agent_bridge::FirstPartyCli::from_str(&manifest.provider)
+            .map_err(anyhow::Error::msg)?;
+        resolve_action(request, &directory, provider)?
+    };
     let records = terminal::WindowsSessionRecords {
         directory: &directory,
         root_never_ran: terminal::windows_console_root_never_ran(&directory),
     };
-    let action = resolve_action(request, &directory, provider)?;
     execute(action, &session, &records)
 }
 

@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNOACTIVATE, WM_CLOSE};
 use windows_sys::Win32::{
     Foundation::{
-        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
@@ -838,7 +838,7 @@ pub(in crate::native) fn console_control(
         },
         ResolvedAction::Close => {
             console_processes = attached_console_processes()?;
-            tab_host = tab_host_among(&console_processes, recorded_host.as_ref());
+            tab_host = tab_host_among(&console_processes, recorded_host.as_ref())?;
             let window = unsafe { GetConsoleWindow() };
             if !window.is_null() {
                 // Closing the surface is best-effort. Conhost can invalidate the HWND
@@ -895,16 +895,23 @@ fn end_console_processes(
 // the root has ended. One that does not is stalled, and its tab would stay open after
 // the session is closed: it is ended here, without a failure code, so that Windows
 // Terminal closes the tab. A host that has ended, or another process behind its pid, is
-// left alone.
+// left alone; a host that cannot be inspected is an error. An inspection error prevents this
+// function from ending the host.
 fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> {
     let Some((pid, identity)) = recorded else {
         return Ok(());
     };
-    // Verify the host before asking for termination access. An inspection error supplies
-    // no identity match.
+    // Verify the host before asking for termination access.
     let watched = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, *pid) };
     if watched.is_null() {
-        return Ok(());
+        let error = std::io::Error::last_os_error();
+        // Win32 reports ERROR_INVALID_PARAMETER for a PID that no process has.
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(());
+        }
+        return Err(error).with_context(|| {
+            format!("the Windows Terminal tab host {pid} could not be inspected")
+        });
     }
     let watched = unsafe { OwnedHandle::from_raw_handle(watched) };
     let ended = |wait: Duration| {
@@ -913,12 +920,7 @@ fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> 
         waited == WAIT_OBJECT_0
     };
     // Only a process that is positively the recorded host is ever ended here.
-    let is_host = || {
-        query_process_identity_from_handle(watched.as_raw_handle()).is_ok_and(|live| {
-            super::WindowsIncarnation::compare_observed(identity, &live)
-                == super::WindowsIdentityMatch::Same
-        })
-    };
+    let is_host = || is_recorded_host(&watched, *pid, identity);
     let host_wait = || -> Result<Duration> {
         use crate::native::session::close::budget;
         Ok(budget::deadline()
@@ -927,7 +929,7 @@ fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> 
             .unwrap_or(TAB_HOST_EXIT_WAIT)
             .min(TAB_HOST_EXIT_WAIT))
     };
-    if ended(Duration::ZERO) || !is_host() || ended(host_wait()?) {
+    if ended(Duration::ZERO) || !is_host()? || ended(host_wait()?) {
         return Ok(());
     }
     // The pid cannot be given to another process while `watched` is open, so this is
@@ -1332,22 +1334,38 @@ fn attached_console_processes_from(
 // Terminal keeps the tab open when it ends with a failure code.
 //
 // The host records its own pid and identity in the session directory. A process of the
-// console is the host when its PID and held incarnation match the record.
+// console is the host when its PID and held incarnation match the record. A running process
+// with the host's PID whose identity cannot be read may be the host, and is an error.
 fn tab_host_among(
     processes: &[ConsoleProcess],
     recorded: Option<&(u32, WindowsProcessIdentity)>,
-) -> Option<u32> {
-    let (pid, identity) = recorded?;
-    processes
-        .iter()
-        .find(|process| process.pid == *pid)
-        .filter(|process| {
-            query_process_identity_from_handle(process.handle.as_raw_handle()).is_ok_and(|live| {
-                super::WindowsIncarnation::compare_observed(identity, &live)
-                    == super::WindowsIdentityMatch::Same
-            })
-        })
-        .map(|process| process.pid)
+) -> Result<Option<u32>> {
+    let Some((pid, identity)) = recorded else {
+        return Ok(None);
+    };
+    let Some(process) = processes.iter().find(|process| process.pid == *pid) else {
+        return Ok(None);
+    };
+    Ok(is_recorded_host(&process.handle, *pid, identity)?.then_some(process.pid))
+}
+
+// Whether the process held by `handle` is the recorded tab host. A process that has ended is
+// not; one that runs and cannot be inspected is an error.
+fn is_recorded_host(
+    handle: &OwnedHandle,
+    pid: u32,
+    identity: &WindowsProcessIdentity,
+) -> Result<bool> {
+    match query_process_identity_from_handle(handle.as_raw_handle()) {
+        Ok(live) => Ok(super::WindowsIncarnation::compare_observed(identity, &live)
+            == super::WindowsIdentityMatch::Same),
+        Err(_) if unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } == WAIT_OBJECT_0 => {
+            Ok(false)
+        }
+        Err(error) => Err(error.context(format!(
+            "the Windows Terminal tab host {pid} could not be inspected"
+        ))),
+    }
 }
 
 // Ends the process with this pid if it is still the process of this identity. A process
@@ -1413,7 +1431,11 @@ fn console_close_message() -> u32 {
 fn wait_for_console_process_exit(process: &OwnedHandle) -> Result<()> {
     #[cfg(test)]
     tests::before_console_exit_wait();
-    match unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) } {
+    let millis = 5_000;
+    // A test that expects the timeout records the bound and waits for none of it.
+    #[cfg(test)]
+    let millis = tests::console_exit_wait(process, millis);
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), millis) } {
         WAIT_OBJECT_0 => Ok(()),
         WAIT_TIMEOUT => bail!("managed Windows console did not close within 5 seconds"),
         WAIT_FAILED => Err(std::io::Error::last_os_error())

@@ -770,6 +770,29 @@ fn provider_facts_resolve_from_the_manifest_after_surface_verification() {
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "owner refused");
+    let (_, request) = decode_arguments(&args).unwrap();
+    let error = run_with(
+        request,
+        &id,
+        |_, _, _| Ok(()),
+        |_, _, _| panic!("an unsupported provider's send executed"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("unsupported"), "{error:#}");
+    let closes = std::cell::Cell::new(0);
+    let (_, request) = decode_arguments(&["close".to_owned(), id.clone()]).unwrap();
+    run_with(
+        request,
+        &id,
+        |_, _, _| panic!("bound-surface operation asked for an owner"),
+        |action, _, _| {
+            assert!(matches!(action, ResolvedAction::Close));
+            closes.set(closes.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(closes.get(), 1, "a verified close needs no provider");
     let store = crate::native::session::Store::open_unchecked(&directory);
     let mut foreign = session;
     foreign.managed_session_id = Some("session-foreign".into());
