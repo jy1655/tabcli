@@ -585,18 +585,20 @@ fn workflow_identifiers(text: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-/// Whether `text` may reach a credential or bring in YAML from elsewhere. The scan reads plain
-/// text, without YAML, comment, quote or expression syntax, so none of them can hide a
-/// reference, and it may refuse harmless text. Refused: any identifier `secrets` (GitHub
+/// Whether `text` may reach a credential or bring in YAML from elsewhere. The scan guards edits
+/// made to this repository's workflow, not every form YAML allows: it reads plain text, so a
+/// comment, a quote or an expression cannot hide a reference, and it may refuse harmless text. Refused: any identifier `secrets` (GitHub
 /// ignores case and accepts `secrets['NAME']`, `secrets . NAME` and `toJSON(secrets)`); any
 /// identifier `github` not followed by `.` and a property other than `token`; a YAML alias
 /// (`*name`).
 fn workflow_text_may_read_credentials(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     // A merge key (`<<`) takes an alias or a mapping written in place, which the scan reads.
-    let alias = text
-        .match_indices('*')
-        .any(|(index, _)| text[index + 1..].starts_with(workflow_identifier_part));
+    // A shell `case` pattern `*)` and a glob inside a word are not aliases.
+    let alias = text.match_indices('*').any(|(index, _)| {
+        text[..index].ends_with([' ', '[', ',', '\n'])
+            && text[index + 1..].starts_with(|c: char| !c.is_whitespace() && c != ')')
+    });
     alias
         || workflow_identifiers(&text).any(|(name, after)| match name {
             "secrets" => true,
@@ -614,15 +616,20 @@ fn workflow_text_may_read_credentials(text: &str) -> bool {
         })
 }
 
-/// Whether `text` has an `if` key, however it is quoted or spaced.
+/// Whether `text` has an `if` key, however it is quoted or spaced, or an explicit key (`? if`),
+/// whose `:` is on a line of its own.
 fn workflow_text_has_if_key(text: &str) -> bool {
-    workflow_identifiers(&text.to_ascii_lowercase()).any(|(name, after)| {
-        name == "if"
-            && after
-                .trim_start_matches(['\'', '"'])
-                .trim_start()
-                .starts_with(':')
-    })
+    let explicit = text
+        .lines()
+        .any(|line| line.trim_start_matches([' ', '-']).starts_with("? "));
+    explicit
+        || workflow_identifiers(&text.to_ascii_lowercase()).any(|(name, after)| {
+            name == "if"
+                && after
+                    .trim_start_matches(['\'', '"'])
+                    .trim_start()
+                    .starts_with(':')
+        })
 }
 
 /// The candidate verifier runs in its own read-only job, which publication waits for.
@@ -677,7 +684,10 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
                 .join("\n")
         })
         .unwrap_or_default();
-    let read_only = job.contains("\n    permissions:\n      contents: read\n    steps:\n")
+    // GitHub reads top-level keys in any order; this workflow keeps them above `jobs`.
+    let env_in_header = workflow.matches("\nenv:").count() == 1 && header.contains("\nenv:");
+    let read_only = env_in_header
+        && job.contains("\n    permissions:\n      contents: read\n    steps:\n")
         && !workflow_text_may_read_credentials(job)
         && !workflow_text_may_read_credentials(&header);
     let unconditional = !job.contains("continue-on-error") && !workflow_text_has_if_key(job);
@@ -832,11 +842,27 @@ fn release_checks_the_windows_text_members_before_publication() {
     }
     // A comment that opens a quote or an expression hides nothing from the plain-text scan.
     let secret = "${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}";
-    let shared = workflow.replacen(
-        "\nenv:\n  RELEASE_TAG: ",
-        "\nenv: *shared\n  RELEASE_TAG: ",
-        1,
-    );
+    // The alias cases anchor the environment of the preflight step, which binds the secret.
+    let secret_env =
+        "        env:\n          GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}\n";
+    let anchored = |alias: &str, mutated: String| {
+        assert!(mutated.contains(secret_env));
+        mutated.replacen(
+            secret_env,
+            &secret_env.replacen("env:", &format!("env: &{alias}"), 1),
+            1,
+        )
+    };
+    let late_env = {
+        let start = workflow.find("\nenv:\n").unwrap() + 1;
+        let end = workflow.find("\njobs:\n").unwrap() + 1;
+        let env = workflow[start..end].trim_end();
+        format!(
+            "{}{}\n{env}\n  CHECK: {secret}\n",
+            &workflow[..start],
+            workflow[end..].trim_end()
+        )
+    };
     for (case, mutated) in [
         (
             "comment in the workflow env",
@@ -854,13 +880,28 @@ fn release_checks_the_windows_text_members_before_publication() {
         (
             "comment in a flow mapping",
             in_job(&format!(
-                "    env: {{ NOTE: note, # ${{{{ '\n      CHECK: {secret} }}\n"
+                "    env: {{ NOTE: note, # ${{{{ '\n      CHECK: \"{secret}\" }}\n"
             )),
         ),
         ("quoted if key", in_step("        'if': false\n")),
         ("spaced if key", in_step("        \"if\" : false\n")),
-        ("alias in the job", in_job("    env: *shared\n")),
-        ("alias in the workflow env", shared),
+        (
+            "explicit if key",
+            in_step("        ? if # guard\n        : false\n"),
+        ),
+        (
+            "alias in the job",
+            anchored("shared", in_job("    env: *shared\n")),
+        ),
+        (
+            "dotted alias in the job",
+            anchored(".shared", in_job("    env: *.shared\n")),
+        ),
+        (
+            "alias as a workflow env value",
+            anchored("shared", after_release_tag(&workflow, "  <<: *shared\n")),
+        ),
+        ("workflow env after the jobs", late_env),
     ] {
         assert!(
             !release_checks_windows_text_before_publication(&mutated),
