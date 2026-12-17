@@ -1111,6 +1111,25 @@ fn release_rehearsal_cannot_publish(workflow: &str) -> bool {
         && tolerated_only_in_rehearsal
 }
 
+// Without the attempt check, a rerun of an older pull request commit shares the newest commit's
+// group and cancels its required checks; without the event check, runs on main would share one.
+#[test]
+fn ci_shares_a_cancellation_group_only_between_first_pull_request_runs() {
+    let workflow = include_str!("../.github/workflows/ci.yml").replace("\r\n", "\n");
+    let concurrency = workflow
+        .split_once("\nconcurrency:\n")
+        .and_then(|(_, rest)| rest.split_once("\njobs:\n"))
+        .map(|(block, _)| block.trim_end());
+    assert_eq!(
+        concurrency,
+        Some(concat!(
+            "  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == '1'",
+            " && github.ref || github.run_id }}\n",
+            "  cancel-in-progress: true"
+        ))
+    );
+}
+
 #[test]
 fn release_rehearsal_never_publishes() {
     let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
