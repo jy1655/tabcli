@@ -70,14 +70,18 @@
   must report case-insensitive names. Codex's `\\?\unc\` is a different spelling from `\\?\UNC\`.
   A case-sensitive directory or an unreadable flag leaves a grant only to an exact spelling of a
   path that contains an ASCII upper-case letter.
-- On Windows, Pi 1.8.0 compares its trust-store keys lowercased (JavaScript `toLowerCase` of the
-  resolved path), so TAB counts every key whose Rust `to_lowercase` equals the folder key's. Both
-  apply Unicode's default lowercase mapping, so non-ASCII names agree up to the Unicode version
-  each runtime implements; TAB does not resolve `/`, `.` or `..` in a key. A decline under any
-  such spelling, at the folder or at the nearest ancestor with a decision, declines. Only the
-  exact spelling's trust is Pi's exact trust; a trust under another spelling ends the ancestor
-  walk without one. On every platform a `null` value is no decision and a leading byte order
-  mark is skipped, as Pi reads its store.
+- Pi 1.8.0 compares a trust-store key with the folder after `path.resolve`, lowercased on
+  Windows (`pathsEqual`). TAB resolves each key the same way without the filesystem: separators,
+  a trailing separator, `.` and `..`, and on Windows letter case by Rust's `to_lowercase`, which
+  applies the same Unicode default mapping as JavaScript's `toLowerCase` up to the Unicode version
+  each implements. A decline under a key that names the folder, or the nearest ancestor with a
+  decision, declines. A relative, rooted or drive-relative key depends on Pi's working directory,
+  so its decline counts wherever it could name the folder: a rooted key's segments are the
+  folder's, another key's segments after leading `..` end the folder's path, and a drive the key
+  names is the folder's. Only the exact spelling's trust is Pi's exact
+  trust; a trust under another spelling ends the ancestor walk without one. Pi rejects a store
+  holding any value other than a boolean or null, and so does TAB; a `null` value is no decision
+  and a leading byte order mark is skipped.
 - When acquiring a source, TAB considers inheritance only if no provider trusts the workspace exactly
   (`exact_trust_comes_first_and_consent_extends_to_no_child_or_parent`).
 - A linked worktree can inherit the consent of its main working tree when Git's registration

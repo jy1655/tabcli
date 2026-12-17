@@ -328,7 +328,8 @@ impl ResolvedReopen {
         };
         let _ = retry_interrupted_launch_fence(&source_directory);
         let (manifest, workspace) = source_paths?;
-        // A provider that has no reopen refuses before any record of the source is read.
+        // After the manifest and launch-fence retry, refuse unsupported providers before checking
+        // closure, requests or events.
         if let Ok(cli) = FirstPartyCli::from_str(&manifest.provider)
             && let Err(error) = provider::reopen(cli)
         {
@@ -778,16 +779,15 @@ pub(super) fn parse_reopen(args: &[OsString]) -> Result<NativeCommand> {
     }))
 }
 
-// A source of a provider without reopen is refused as provider-unsupported, whatever its
-// records hold; here it is not even closed.
+// A source of a provider without reopen is refused as provider-unsupported before its closure
+// is checked; here it is not even closed.
 #[cfg(test)]
 #[test]
-fn a_provider_without_reopen_is_refused_before_the_source_records_are_read() {
+fn unsupported_provider_precedes_source_closure_checks() {
     use crate::native::session::primitives::{STATE_DIR_ENV, write_json_atomic};
     use crate::native::session::schema::SESSION_SCHEMA;
     const CHILD: &str = "TABCLI_REOPEN_UNSUPPORTED_PROVIDER_CHILD";
-    const TEST: &str =
-        "native::reopen::a_provider_without_reopen_is_refused_before_the_source_records_are_read";
+    const TEST: &str = "native::reopen::unsupported_provider_precedes_source_closure_checks";
     if std::env::var_os(CHILD).is_none() {
         let base = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir_in(base.path()).unwrap();
@@ -802,7 +802,7 @@ fn a_provider_without_reopen_is_refused_before_the_source_records_are_read() {
         return;
     }
     let root = Reader::state_root().unwrap();
-    for provider in ["agy", "pi"] {
+    for provider in ["codex", "agy", "pi"] {
         let id = format!("session-{provider}source");
         let directory = root.join(&id);
         std::fs::create_dir(&directory).unwrap();

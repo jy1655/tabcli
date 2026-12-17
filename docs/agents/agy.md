@@ -7,11 +7,12 @@
   every platform; the macOS and Linux initial prompt is a launch argument and TAB never
   withholds it.
 - Without a session-only trust setting, Agy keeps its workspace-trust dialog over the composer until the
-  exact workspace is in its own trust store (`trustedWorkspaces`). Agy before 1.5.32 runs an
-  argument-delivered initial prompt behind the dialog; Agy 1.5.32 or newer holds it until the
-  dialog is answered and exits without running it on a decline (`agy changelog`, 1.5.32). No screen
-  of that hold is measured, so TAB declares no initial-wait observation for Agy and such an `ask`
-  waits for its deadline unless the user answers the dialog. A paste onto the dialog is discarded and its Enter
+  exact workspace is in its own trust store (`trustedWorkspaces`). On macOS and Linux, TAB passes
+  the initial prompt as a launch argument. Before 1.5.32 Agy runs it behind the trust dialog.
+  From 1.5.32 Agy waits for the answer and exits without running the prompt on a decline (`agy
+  changelog`, 1.5.32). No screen of that hold is measured, so TAB declares no initial-wait
+  observation for Agy and such an `ask` waits for its deadline unless the user answers the
+  dialog. A paste onto the dialog is discarded and its Enter
   confirms the preselected "Yes, I trust this folder"; Agy then logs the trust reload
   (`Reloading system slash commands and skills` and three companion lines, 356 bytes) and
   no receipt. That is the "deferred skills reload" of issues #43 and #48: it trailed every

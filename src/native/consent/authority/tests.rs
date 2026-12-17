@@ -736,3 +736,56 @@ fn a_pi_store_with_a_byte_order_mark_or_a_null_decision_is_read() {
             .starts_with("pi declines")
     );
 }
+
+// Pi resolves a key lexically before it compares it, so a decline under another spelling of
+// the workspace or its parent refuses; a relative key declines a folder it could name.
+#[test]
+fn a_pi_decline_under_another_spelling_refuses() {
+    let (_temp, workspace, fixture) = setup();
+    trust_codex(&fixture, &workspace);
+    let session = launched(&workspace, &fixture);
+    let separator = std::path::MAIN_SEPARATOR;
+    let spellings = |path: &Path| {
+        let key = native_key(path).unwrap();
+        let mut spellings = vec![
+            format!("{key}{separator}"),
+            format!("{key}{separator}child{separator}.."),
+            format!("{key}{separator}.{separator}"),
+        ];
+        if cfg!(windows) {
+            spellings.push(key.replace('\\', "/").to_uppercase());
+        }
+        spellings
+    };
+    for declined in [&*workspace, workspace.parent().unwrap()] {
+        for key in spellings(declined) {
+            let mut bom = b"\xef\xbb\xbf".to_vec();
+            bom.extend(
+                serde_json::json!({ key.clone(): false })
+                    .to_string()
+                    .as_bytes(),
+            );
+            pi_store(&fixture, &bom);
+            assert!(
+                verdict(&session, FirstPartyCli::Pi, &fixture)
+                    .unwrap_err()
+                    .starts_with("pi declines"),
+                "{key}"
+            );
+        }
+    }
+    let name = workspace.file_name().unwrap().to_str().unwrap().to_owned();
+    for (relative, declines) in [(".", true), (name.as_str(), true), ("unrelated", false)] {
+        pi_store(
+            &fixture,
+            serde_json::json!({ relative: false })
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(
+            verdict(&session, FirstPartyCli::Pi, &fixture).is_err(),
+            declines,
+            "{relative}"
+        );
+    }
+}

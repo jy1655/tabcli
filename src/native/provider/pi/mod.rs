@@ -218,10 +218,111 @@ fn cancel_forwarding(intent: startup_ready::CancelIntent) -> super::CancelForwar
 
 const APPLIED_MARKER: &str = "pi-approve-once";
 
-// Pi's decisions for one folder key. Pi skips a `null` value. On Windows Pi compares keys
-// lowercased (`pathsEqual`: JavaScript `toLowerCase` of the resolved path), so every key equal
-// to `key` under Rust's `to_lowercase`, the same Unicode default mapping up to the Unicode
-// version, counts; only the exact spelling can be exact trust.
+// A Pi trust-store key as Pi 1.8.0 compares it (`pathsEqual` in `dist/utils/paths.js`):
+// `path.resolve`, lowercased on Windows, done here lexically without the filesystem.
+// Rust's `to_lowercase` and JavaScript's `toLowerCase` apply the same Unicode default
+// mapping, up to the Unicode version each implements. A key whose resolution depends on
+// Pi's working directory or drive keeps what is known of it.
+#[derive(Debug, PartialEq)]
+enum PiKey {
+    // `prefix`: the drive (`c:`), the share (`\\server\share`), or empty for the Unix root.
+    Absolute {
+        prefix: String,
+        segments: Vec<String>,
+    },
+    Relative {
+        drive: Option<String>,
+        rooted: bool,
+        segments: Vec<String>,
+    },
+}
+
+impl PiKey {
+    fn of(text: &str) -> Self {
+        let (text, separator) = if cfg!(windows) {
+            (text.replace('/', "\\").to_lowercase(), '\\')
+        } else {
+            (text.to_owned(), '/')
+        };
+        let mut rest = text.as_str();
+        let mut prefix = None;
+        let mut drive = None;
+        if cfg!(windows) {
+            let bytes = rest.as_bytes();
+            if let Some(unc) = rest.strip_prefix(r"\\")
+                && !unc.starts_with('\\')
+            {
+                let mut parts = unc.splitn(3, '\\');
+                let (server, share) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                // A device path (`\\?\`, `\\.\`) or a share without a name is left relative.
+                if !share.is_empty() && server != "?" && server != "." {
+                    prefix = Some(format!(r"\\{server}\{share}"));
+                    rest = parts.next().unwrap_or("");
+                }
+            } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                if bytes.get(2) == Some(&b'\\') {
+                    prefix = Some(rest[..2].to_owned());
+                } else {
+                    drive = Some(rest[..2].to_owned());
+                }
+                rest = &rest[2..];
+            }
+        } else if rest.starts_with('/') {
+            prefix = Some(String::new());
+        }
+        let rooted = prefix.is_none() && rest.starts_with(separator);
+        let mut segments: Vec<String> = Vec::new();
+        for segment in rest.split(separator) {
+            match segment {
+                "" | "." => {}
+                ".." if segments.last().is_some_and(|last| last != "..") => {
+                    segments.pop();
+                }
+                ".." if prefix.is_some() || rooted => {}
+                segment => segments.push(segment.to_owned()),
+            }
+        }
+        match prefix {
+            Some(prefix) => Self::Absolute { prefix, segments },
+            None => Self::Relative {
+                drive,
+                rooted,
+                segments,
+            },
+        }
+    }
+
+    // Whether this key names `folder`, an absolute key, or for a relative key could name it.
+    fn may_name(&self, folder: &Self) -> bool {
+        let Self::Absolute {
+            prefix: folder_prefix,
+            segments: folder_segments,
+        } = folder
+        else {
+            return false;
+        };
+        match self {
+            Self::Absolute { .. } => self == folder,
+            Self::Relative {
+                drive,
+                rooted,
+                segments,
+            } => {
+                if drive.as_ref().is_some_and(|drive| drive != folder_prefix) {
+                    false
+                } else if *rooted {
+                    segments == folder_segments
+                } else {
+                    let ups = segments.iter().take_while(|s| *s == "..").count();
+                    folder_segments.ends_with(&segments[ups..])
+                }
+            }
+        }
+    }
+}
+
+// Pi's decisions for one folder: a decline under any key that names it (or, relative, could),
+// Pi's trust under a key that names it, and exact trust under the folder's own spelling.
 #[derive(Default)]
 struct Decision {
     exact: bool,
@@ -229,31 +330,20 @@ struct Decision {
     declined: bool,
 }
 
-fn store_decision(
-    entries: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<Decision> {
-    let folded = cfg!(windows).then(|| key.to_lowercase());
+fn store_decision(entries: &[(&str, bool, PiKey)], key: &str) -> Decision {
+    let folder = PiKey::of(key);
     let mut decision = Decision::default();
-    for (entry, value) in entries {
-        let names_key = match &folded {
-            Some(folded) => entry.to_lowercase() == *folded,
-            None => entry == key,
-        };
-        if !names_key {
-            continue;
-        }
-        match value {
-            serde_json::Value::Bool(true) => {
+    for (entry, value, pi_key) in entries {
+        if *value {
+            if *pi_key == folder && matches!(folder, PiKey::Absolute { .. }) {
                 decision.trusted = true;
-                decision.exact |= entry == key;
+                decision.exact |= *entry == key;
             }
-            serde_json::Value::Bool(false) => decision.declined = true,
-            serde_json::Value::Null => {}
-            _ => bail!("unknown Pi trust value"),
+        } else if pi_key.may_name(&folder) {
+            decision.declined = true;
         }
     }
-    Ok(decision)
+    decision
 }
 
 // Pi's home: `trust.json` under `PI_CODING_AGENT_DIR`, or under `.pi/agent` in the user
@@ -380,23 +470,32 @@ impl NativeProviderAdapter for PiAdapter {
         let entries = config
             .as_object()
             .context("Pi trust store is not an object")?;
+        // Pi rejects the whole store for a value other than a boolean or null, and skips null.
+        let mut decisions = Vec::new();
+        for (entry, value) in entries {
+            match value {
+                serde_json::Value::Bool(decision) => {
+                    decisions.push((entry.as_str(), *decision, PiKey::of(entry)))
+                }
+                serde_json::Value::Null => {}
+                _ => bail!("unknown Pi trust value"),
+            }
+        }
         let key = consent::native_key(workspace)?;
-        match store_decision(entries, &key)? {
+        match store_decision(&decisions, &key) {
             Decision { declined: true, .. } => Ok(Trust::Declined),
             Decision { exact: true, .. } => Ok(Trust::Trusted(Evidence {
                 provider: "pi".into(),
                 store,
                 key,
             })),
-            // A trust under another letter case is Pi's decision, not exact-workspace consent.
+            // A trust under another spelling is Pi's decision, not exact-workspace consent.
             Decision { trusted: true, .. } => Ok(Trust::Absent),
             Decision { .. } => {
                 // A parent's positive decision is not exact-workspace consent; a
                 // nearer negative decision still prevents overriding Pi's refusal.
                 for parent in workspace.ancestors().skip(1) {
-                    let decision = store_decision(entries, &consent::native_key(parent)?)
-                        .map_err(|_| anyhow::anyhow!("unknown Pi ancestor trust value"))?;
-                    match decision {
+                    match store_decision(&decisions, &consent::native_key(parent)?) {
                         Decision { declined: true, .. } => return Ok(Trust::Declined),
                         Decision { trusted: true, .. } => break,
                         Decision { .. } => {}

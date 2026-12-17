@@ -110,6 +110,69 @@ fn workspace_trust_requires_exact_positive_but_respects_parent_decline() {
     assert!(ADAPTER.workspace_trust(&workspace, &env, None).is_err());
 }
 
+// Pi's trust under another spelling of the folder ends the walk: Pi stops there, so a parent's
+// decline does not apply, and the folder has no exact trust. Without it the parent declines.
+#[test]
+fn a_trust_under_another_spelling_ends_the_parent_walk() {
+    use super::super::super::consent::{self, Trust};
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().canonicalize().unwrap().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let env = consent::Environment::at_home(tmp.path());
+    std::fs::create_dir_all(tmp.path().join(".pi/agent")).unwrap();
+    let store = tmp.path().join(".pi/agent").join("trust.json");
+    let key = consent::native_key(&workspace).unwrap();
+    let mut other = format!("{key}{}", std::path::MAIN_SEPARATOR);
+    if cfg!(windows) {
+        other = other.to_uppercase();
+    }
+    let parent = consent::native_key(workspace.parent().unwrap()).unwrap();
+    for (value, expected) in [
+        (serde_json::json!(true), Trust::Absent),
+        (serde_json::Value::Null, Trust::Declined),
+    ] {
+        std::fs::remove_file(&store).ok();
+        write_json_atomic(
+            &store,
+            &serde_json::json!({ other.clone(): value, parent.clone(): false }),
+        )
+        .unwrap();
+        assert_eq!(
+            ADAPTER.workspace_trust(&workspace, &env, None).unwrap(),
+            expected
+        );
+    }
+}
+
+// Pi rejects a whole store that holds a value other than a boolean or null, so it supplies no
+// trust; the same store with null there does.
+#[test]
+fn a_store_with_an_unknown_value_supplies_no_trust() {
+    use super::super::super::consent::{self, Trust};
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().canonicalize().unwrap();
+    let env = consent::Environment::at_home(tmp.path());
+    std::fs::create_dir_all(tmp.path().join(".pi/agent")).unwrap();
+    let store = tmp.path().join(".pi/agent").join("trust.json");
+    let key = consent::native_key(&workspace).unwrap();
+    for (elsewhere, trusted) in [
+        (serde_json::json!("no"), false),
+        (serde_json::Value::Null, true),
+    ] {
+        std::fs::remove_file(&store).ok();
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend(
+            serde_json::json!({ key.clone(): true, "elsewhere": elsewhere })
+                .to_string()
+                .as_bytes(),
+        );
+        crate::native::session::primitives::write_private(&store, &bom).unwrap();
+        let trust = ADAPTER.workspace_trust(&workspace, &env, None);
+        assert_eq!(matches!(trust, Ok(Trust::Trusted(_))), trusted, "{trust:?}");
+        assert_eq!(trust.is_err(), !trusted, "{trust:?}");
+    }
+}
+
 #[test]
 fn the_pi_home_is_trust_json_under_the_agent_dir_or_the_user_home() {
     use crate::native::consent::Environment;
