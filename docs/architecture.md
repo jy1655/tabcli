@@ -687,6 +687,13 @@ without an error; Repair does not count it as damage of the completion journal a
 nothing on it. The round then reads the records as they are, so the claim and the request stay
 pending and the wait ends as a timeout unless a published result is already there.
 
+The answer of that wait is its own request's event. Once the claim is released, the wait reads
+the event that the receipt named before delivery. Only when a completion could not read the
+receipt and named the event itself does it take an event recorded since the claim (with a
+correlation, the one of its turn); it refuses when there is more than one such event, or when
+the number of events before delivery differs from the number the claim counted. An earlier
+event is never the answer, whatever the order of the event names.
+
 Every release of a claim retires it first: under the lifecycle lock an adapter whose own launch
 decision record shows that it installed a component for the session removes the private records
 that would let that component treat the claim as current or act for it, and the claim file is

@@ -1305,9 +1305,82 @@ pub(in crate::native) fn wait_for_status(
     }
 }
 
+/// The request an attached wait holds: the event its receipt named before delivery, and the
+/// events recorded before its Claim, when they are known.
+pub(in crate::native) struct HeldRequest {
+    event_file: String,
+    earlier: Option<std::collections::BTreeSet<std::ffi::OsString>>,
+}
+
+impl HeldRequest {
+    /// Read before delivery: the events now are the ones the Claim counted (`baseline`),
+    /// unless their number differs.
+    pub(in crate::native) fn before_delivery(
+        directory: &Path,
+        receipt: &requests::Receipt,
+        baseline: usize,
+    ) -> Self {
+        let earlier = Reader::open_unchecked(directory)
+            .events()
+            .ok()
+            .filter(|paths| paths.len() == baseline)
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(|path| path.file_name().map(ToOwned::to_owned))
+                    .collect()
+            });
+        Self {
+            event_file: receipt.event_file.clone(),
+            earlier,
+        }
+    }
+
+    /// Read once the Claim is released: the receipt's event, which is written only for this
+    /// request; or, when a completion that could not read the receipt chose a name of its
+    /// own, the event recorded since the Claim: of its turn when the wait is correlated, and
+    /// refused when there is more than one, or when the earlier events are not known. An
+    /// earlier event is never the answer.
+    fn result(
+        &self,
+        paths: &[PathBuf],
+        expected_turn_id: Option<&str>,
+    ) -> Result<Option<SessionEvent>> {
+        let read = |path: &PathBuf| CoreRecordReader::at(path).json_with(super::record::event);
+        let correlated = |event: &SessionEvent| {
+            expected_turn_id.is_none_or(|expected| event.turn_id.as_deref() == Some(expected))
+        };
+        let name = std::ffi::OsStr::new(&self.event_file);
+        if let Some(path) = paths.iter().find(|path| path.file_name() == Some(name)) {
+            return read(path).map(Some);
+        }
+        const UNIDENTIFIED: &str = "the request's result cannot be identified: no event is recorded under its receipt's name, and the events recorded since its claim do not single one out";
+        let Some(earlier) = &self.earlier else {
+            bail!("{UNIDENTIFIED}");
+        };
+        let mut found = None;
+        for path in paths
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|name| !earlier.contains(name)))
+        {
+            let event = read(path)?;
+            if !correlated(&event) {
+                continue;
+            }
+            if found.is_some() {
+                bail!("{UNIDENTIFIED}");
+            }
+            found = Some(event);
+        }
+        Ok(found)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wait_for_event_for_turn_until(
     directory: &Path,
     baseline: usize,
+    held: Option<&HeldRequest>,
     expected_turn_id: Option<&str>,
     expected_claim_token: Option<&str>,
     deadline: Instant,
@@ -1317,34 +1390,20 @@ fn wait_for_event_for_turn_until(
     loop {
         // A lock held past the deadline leaves this round to the records as they are.
         Store::open_unchecked(directory).converge_for_wait(deadline)?;
-        let paths = Reader::open_unchecked(directory).events()?;
-        if paths.len() > baseline {
-            let candidates = &paths[baseline..];
-            let event = if let Some(expected_turn_id) = expected_turn_id {
-                let mut matched = None;
-                for path in candidates {
-                    let event: SessionEvent =
-                        CoreRecordReader::at(path).json_with(super::record::event)?;
-                    if event.turn_id.as_deref() == Some(expected_turn_id) {
-                        matched = Some(event);
-                        break;
-                    }
-                }
-                matched
-            } else {
-                Some(
-                    CoreRecordReader::at(candidates.first().context("event path disappeared")?)
-                        .json_with(super::record::event)?,
-                )
-            };
-            if let Some(event) = event
-                && published(&Reader::open_unchecked(directory), expected_claim_token)?
-            {
-                if let Some(error) = event.error.as_deref() {
-                    bail!("{error}");
-                }
-                return Ok(event);
+        let reader = Reader::open_unchecked(directory);
+        let event = match held {
+            // The release comes after the event; its address is the held request's.
+            Some(held) if published(&reader, expected_claim_token)? => {
+                held.result(&reader.events()?, expected_turn_id)?
             }
+            Some(_) => None,
+            None => unheld_result(&reader, baseline, expected_turn_id, expected_claim_token)?,
+        };
+        if let Some(event) = event {
+            if let Some(error) = event.error.as_deref() {
+                bail!("{error}");
+            }
+            return Ok(event);
         }
         if let Ok(status) = Reader::open_unchecked(directory).status()
             && status.state.ended()
@@ -1368,6 +1427,40 @@ fn wait_for_event_for_turn_until(
             })?;
         thread::sleep(remaining.min(Duration::from_millis(200)));
     }
+}
+
+// The first event past `baseline` (of the expected turn), once published.
+fn unheld_result(
+    reader: &Reader,
+    baseline: usize,
+    expected_turn_id: Option<&str>,
+    expected_claim_token: Option<&str>,
+) -> Result<Option<SessionEvent>> {
+    let paths = reader.events()?;
+    if paths.len() <= baseline {
+        return Ok(None);
+    }
+    let candidates = &paths[baseline..];
+    let event = if let Some(expected_turn_id) = expected_turn_id {
+        let mut matched = None;
+        for path in candidates {
+            let event: SessionEvent = CoreRecordReader::at(path).json_with(super::record::event)?;
+            if event.turn_id.as_deref() == Some(expected_turn_id) {
+                matched = Some(event);
+                break;
+            }
+        }
+        matched
+    } else {
+        Some(
+            CoreRecordReader::at(candidates.first().context("event path disappeared")?)
+                .json_with(super::record::event)?,
+        )
+    };
+    Ok(match event {
+        Some(event) if published(reader, expected_claim_token)? => Some(event),
+        _ => None,
+    })
 }
 
 /// Command wait barrier, addressed by the claim rather than a receipt: a missing or
@@ -1638,6 +1731,7 @@ pub(in crate::native) fn require_running_wait_owner(directory: &Path) -> Result<
 /// Wait for a delivered turn, converging its journal before observing its result; also end
 /// with the error `early_end` returns, asked once a round after neither a result nor the
 /// session's end was found.
+#[cfg(test)]
 pub(in crate::native) fn wait(
     store: &Store,
     baseline: usize,
@@ -1650,8 +1744,32 @@ pub(in crate::native) fn wait(
     wait_for_event_for_turn_until(
         store.directory(),
         baseline,
+        None,
         expected_turn_id,
         expected_claim_token,
+        deadline,
+        requested,
+        early_end,
+    )
+}
+
+/// [`wait`] for the request `held`: once its Claim (`claim_token`) is released, the answer is
+/// that request's event and never an earlier one.
+pub(in crate::native) fn wait_for_request(
+    store: &Store,
+    held: &HeldRequest,
+    expected_turn_id: Option<&str>,
+    claim_token: &str,
+    deadline: Instant,
+    requested: Duration,
+    early_end: &mut dyn FnMut() -> Option<anyhow::Error>,
+) -> Result<SessionEvent> {
+    wait_for_event_for_turn_until(
+        store.directory(),
+        0,
+        Some(held),
+        expected_turn_id,
+        Some(claim_token),
         deadline,
         requested,
         early_end,

@@ -1836,3 +1836,168 @@ fn an_attached_wait_past_its_deadline_still_converges_a_free_lock() {
     assert!(turn::current_claim_token(&f.store).unwrap().is_none());
     assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
 }
+
+/// The fake's delivery without a correlation, as Codex, Pi and Agy follow-ups are sent.
+struct Uncorrelated<'a>(&'a crate::native::delivery::test_support::Fake);
+
+impl Transport for Uncorrelated<'_> {
+    fn facts(&self) -> delivery::TransportFacts {
+        self.0.facts()
+    }
+    fn prepare(&self, turn: &delivery::TurnContext<'_>) -> Result<delivery::Prepared> {
+        let mut prepared = self.0.prepare(turn)?;
+        prepared.correlation_id = None;
+        Ok(prepared)
+    }
+    fn send(
+        &self,
+        turn: &delivery::TurnContext<'_>,
+        prepared: &delivery::Prepared,
+        file: Option<&Path>,
+    ) -> delivery::Outcome {
+        self.0.send(turn, prepared, file)
+    }
+    fn discard_prepared(
+        &self,
+        turn: &delivery::TurnContext<'_>,
+        prepared: Option<&delivery::Prepared>,
+    ) {
+        self.0.discard_prepared(turn, prepared)
+    }
+}
+
+/// Writes a published event of another turn under `name`, as its writer named it.
+fn write_other_event(f: &Fixture, name: &str, message: &str) {
+    let event = crate::native::session::schema::SessionEvent {
+        cancelled: false,
+        provider: "pi".into(),
+        message: message.into(),
+        error: None,
+        provider_session_id: Some("pi-session".into()),
+        turn_id: Some(format!("{message}-turn")),
+        created_unix_ms: Some(1),
+        provenance: None,
+        usage: None,
+        usage_error: None,
+    };
+    fs::write(
+        f.store.record(CoreRecord::Events).path().join(name),
+        serde_json::to_vec_pretty(&event).unwrap(),
+    )
+    .unwrap();
+}
+
+// An earlier turn's result written while the wall clock stood later: its name sorts after any
+// name this run writes.
+const PRIOR: &str = "event-1999999999999999999-111.json";
+// A later turn's result, also sorted after this request's.
+const LATER: &str = "event-1999999999999999999-222.json";
+
+/// A follow-up run after the earlier result `PRIOR`, whose completion publishes "new"; with
+/// `damaged`, the receipt cannot be read by then and the completion names the event itself;
+/// with `later`, a later turn's result follows it; and with `stray`, an event this Claim did not
+/// count is recorded before the run.
+fn follow_up_after_prior(
+    f: &Fixture,
+    correlated: bool,
+    damaged: bool,
+    later: bool,
+    stray: bool,
+) -> Result<()> {
+    write_other_event(f, PRIOR, "prior");
+    let (claim, baseline) = f.claim_ready();
+    assert_eq!(baseline, 1);
+    if stray {
+        write_other_event(f, "event-1999999999999999999-333.json", "stray");
+    }
+    let token = claim.token().to_owned();
+    let dir = f.store.directory().to_owned();
+    let receipt = f
+        .store
+        .record(CoreRecord::Requests)
+        .path()
+        .join(format!("{token}.json"));
+    let events = f.store.record(CoreRecord::Events).path().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        if damaged {
+            fs::write(&receipt, "invalid").unwrap();
+        }
+        complete_for(&dir, &token, "new");
+        if later {
+            let later = fs::read(events.join(PRIOR)).unwrap();
+            let later = String::from_utf8(later).unwrap().replace("prior", "later");
+            fs::write(events.join(LATER), later).unwrap();
+        }
+    }));
+    let extra = ResultExtra::new();
+    let requested = Duration::from_secs(5);
+    let run = run_fixture(
+        f,
+        Timing {
+            deadline: Instant::now() + requested,
+            requested,
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let uncorrelated = Uncorrelated(&f.fake);
+    let transport: &dyn Transport = if correlated { &f.fake } else { &uncorrelated };
+    run_with(
+        &mut report(),
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        &run,
+        |_| unreachable!("delivery succeeded"),
+        transport,
+        &f.checks,
+    )
+}
+
+// The answer of a waiting follow-up is its own request's event, whatever the order of the
+// event names: the receipt's event, or, when the completion could not read the receipt, the one
+// event recorded since the Claim (of its turn, when the send has a correlation).
+#[test]
+fn a_waiting_follow_up_returns_its_own_result_and_never_an_earlier_one() {
+    const CHILD: &str = "AGENT_BRIDGE_TURN_RUN_HELD_RESULT_FIXTURE";
+    const CASES: [(&str, bool, bool, bool); 4] = [
+        ("correlated", true, false, true),
+        ("uncorrelated", false, false, true),
+        ("damaged_correlated", true, true, true),
+        ("damaged_uncorrelated", false, true, false),
+    ];
+    if std::env::var_os(CHILD).is_some() {
+        for (label, correlated, damaged, later) in CASES {
+            let f = Fixture::new();
+            println!("SECTION_BEGIN {label}");
+            follow_up_after_prior(&f, correlated, damaged, later, false).unwrap();
+            println!("SECTION_END");
+        }
+        return;
+    }
+    let sections = capture(
+        "a_waiting_follow_up_returns_its_own_result_and_never_an_earlier_one",
+        CHILD,
+    );
+    assert_eq!(sections.len(), CASES.len());
+    for (label, ..) in CASES {
+        let value = section_json(&sections, label);
+        assert_eq!(value["result"], "new", "{label}");
+        assert_eq!(value["turn_id"], "correlation", "{label}");
+    }
+}
+
+// A completion that named its event itself cannot be told apart from another event recorded
+// since the Claim without a correlation, nor, even with one, once an event the Claim did not
+// count was recorded before delivery: the wait refuses rather than answer with any of them.
+#[test]
+fn a_wait_refuses_a_result_it_cannot_single_out() {
+    for (correlated, later, stray) in [(false, true, false), (true, false, true)] {
+        let f = Fixture::new();
+        let error = follow_up_after_prior(&f, correlated, true, later, stray).unwrap_err();
+        assert!(
+            format!("{error:#}").ends_with(": the request's result cannot be identified: no event is recorded under its receipt's name, and the events recorded since its claim do not single one out"),
+            "{correlated}: {error:#}"
+        );
+    }
+}

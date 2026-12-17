@@ -43,7 +43,7 @@ pub(super) struct TurnRun<'a> {
     pub(super) output: Output,
     /// Fields added to the success rendering (reopen's `source_session`, `resumed_from`).
     pub(super) extra: &'a ResultExtra,
-    /// Events already present when the Claim was taken; the wait looks past them.
+    /// The number of events present when the Claim was taken.
     pub(super) baseline: usize,
 }
 
@@ -113,6 +113,8 @@ pub(super) fn run_with(
     let claim_token = claim.token().to_owned();
     let receipt = claim.receipt().clone();
     report.addressed(facts.id.to_owned(), receipt.request_id.clone());
+    // Before delivery, so that no event of this request is among the earlier ones.
+    let held = turn::HeldRequest::before_delivery(facts.directory, &receipt, *baseline);
     // Only a launch-argument prompt counts as sent with no screen check before it.
     let launch_argument = transport.facts().readiness == delivery::Readiness::LaunchArgument;
     let delivered = delivery::deliver(
@@ -169,11 +171,11 @@ pub(super) fn run_with(
             name,
             timing.deadline,
         ),
-        None => turn::wait(
+        None => turn::wait_for_request(
         &Store::open_unchecked(facts.directory),
-        *baseline,
+        &held,
         delivered.correlation_id.as_deref(),
-        Some(&claim_token),
+        &claim_token,
         timing.deadline,
         timing.requested,
         &mut || {
