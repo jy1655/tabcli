@@ -115,7 +115,9 @@ pub(in crate::native) fn create(
         .record(CoreRecord::Requests)
         .path()
         .to_owned();
+    // The readers' directory check, before anything is changed or written through the path.
     fs::create_dir_all(&root)?;
+    requests_directory_present(store)?;
     RecordStore::at(&root).set_directory_private()?;
     // Atomic publication avoids exposing a partial receipt to readers after a crash.
     store
@@ -248,6 +250,39 @@ mod tests {
         )
         .unwrap();
         symlink(outside.path(), directory.join(REQUESTS_DIRECTORY)).unwrap();
+
+        // A follow-up's receipt is refused before anything is changed or written there, and
+        // its claim is removed.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            update_status(&directory, SessionState::Ready, None, None).unwrap();
+            let names = || {
+                let mut names: Vec<_> = fs::read_dir(outside.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let before = names();
+            let error =
+                turn::claim_ready(&Store::open_unchecked(&directory), "session-linked", &[])
+                    .err()
+                    .expect("refused");
+            assert!(
+                format!("{error:#}").contains("refusing linked requests directory"),
+                "{error:#}"
+            );
+            assert_eq!(names(), before);
+            assert_eq!(
+                fs::metadata(outside.path()).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert!(!directory.join(TURN_CLAIM_FILE).exists());
+            let status: SessionStatus = read_json(&directory.join(STATUS_FILE)).unwrap();
+            assert_eq!(status.state, SessionState::Ready);
+        }
 
         let error = list(&Reader::open_unchecked(&directory))
             .err()
