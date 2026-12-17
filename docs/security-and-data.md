@@ -143,7 +143,7 @@ Unless you set `AGENT_BRIDGE_NATIVE_STATE_DIR`, TAB stores records at:
 
 | Platform | State root |
 | --- | --- |
-| macOS and Linux | `$HOME/.agent-bridge/native-sessions` |
+| macOS and Linux, with `HOME` set | `$HOME/.agent-bridge/native-sessions` |
 | Windows, with `HOME` set | `$env:HOME\.agent-bridge\native-sessions` |
 | Windows, with `HOME` unset | `$env:USERPROFILE\.agent-bridge\native-sessions` |
 
@@ -319,10 +319,11 @@ Some transient delivery records are removed as turns settle, so retained history
 every intermediate delivery artifact.
 
 To remove all TAB records, first close every session in the root you intend to delete. For
-the default macOS or Linux root, run this only after those closes succeed:
+the default macOS or Linux root under a nonempty `HOME`, run the following command after those
+closes succeed. If `HOME` is unset, use the exact root under `USERPROFILE`.
 
 ```sh
-rm -rf -- "$HOME/.agent-bridge/native-sessions"
+rm -rf -- "${HOME:?HOME is unset or empty}/.agent-bridge/native-sessions"
 ```
 
 For the default Windows root when `HOME` is unset, the PowerShell command is:
