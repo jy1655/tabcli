@@ -850,22 +850,27 @@ fn a_waiting_ask_ends_when_codex_shows_its_sign_in_menu_and_the_request_stays_pe
 }
 
 #[test]
-fn a_read_ends_the_wait_no_later_than_the_request_deadline() {
+fn no_look_starts_in_the_last_seconds_before_the_request_deadline() {
     let (f, reads) =
         signed_out_fixture("tmux", Duration::from_secs(60), |_| Ok(COMPOSER.to_owned()));
     let claim = launched_claim(&f);
     let extra = ResultExtra::new();
-    let deadline = Instant::now() + LOOK * 2;
+    let started = Instant::now();
+    let deadline = started + NO_READ_BEFORE_DEADLINE + LOOK * 4;
     let error =
         run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap_err();
     assert!(format!("{error:#}").contains("timed out"), "{error:#}");
     let reads = reads.borrow();
-    assert_eq!(reads.len(), 1);
-    assert_eq!(reads[0].3, deadline);
+    assert!(!reads.is_empty());
+    // A read lasts 2 s at most, so every one leaves the wait a second.
+    for read in reads.iter() {
+        assert!(read.3 + Duration::from_millis(900) <= deadline);
+    }
 }
 
 #[test]
 fn a_waiting_ask_reads_no_screen_once_codex_bound_the_turn() {
+    crate::native::delivery::test_support::bound_checks();
     let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), |_| {
         Ok(sign_in(SIGN_IN_TMUX))
     });
@@ -875,11 +880,19 @@ fn a_waiting_ask_reads_no_screen_once_codex_bound_the_turn() {
     let error = run_launch_argument(
         &f,
         claim,
-        &codex_run(&f, Instant::now() + LOOK * 8, false, &extra),
+        &codex_run(
+            &f,
+            Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 8,
+            false,
+            &extra,
+        ),
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("timed out"), "{error:#}");
     assert!(reads.borrow().is_empty());
+    // Asked once an interval in the two seconds in which a look may start, not in every round.
+    let checks = crate::native::delivery::test_support::bound_checks();
+    assert!((1..=5).contains(&checks), "{checks}");
 }
 
 #[test]
@@ -893,7 +906,12 @@ fn looks_stop_at_the_declared_end_of_looking() {
     let error = run_launch_argument(
         &f,
         claim,
-        &codex_run(&f, started + LOOK * 14, false, &extra),
+        &codex_run(
+            &f,
+            started + NO_READ_BEFORE_DEADLINE + LOOK * 14,
+            false,
+            &extra,
+        ),
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("timed out"), "{error:#}");
@@ -933,9 +951,8 @@ fn a_result_published_while_codex_shows_the_menu_is_the_answer() {
 }
 
 #[test]
-fn a_result_published_during_a_read_that_lasts_past_the_deadline_is_returned() {
+fn a_result_published_during_the_slowest_last_read_is_returned() {
     let extra = ResultExtra::new();
-    let deadline = Instant::now() + Duration::from_secs(3);
     let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), move |directory| {
         let token = claim_token(directory);
         turn::Report::for_claim(
@@ -945,11 +962,12 @@ fn a_result_published_during_a_read_that_lasts_past_the_deadline_is_returned() {
         )
         .complete("answer", None, None)
         .unwrap();
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(SCREEN_READ_LIMIT);
         anyhow::bail!("the terminal did not answer")
     });
     let claim = launched_claim(&f);
+    // The first look is due just before no look may start.
+    let deadline = Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 2;
     run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap();
     assert_eq!(reads.borrow().len(), 1);
 }
@@ -983,7 +1001,12 @@ fn a_menu_read_after_the_claim_changed_ends_nothing() {
         let error = run_launch_argument(
             &f,
             claim,
-            &codex_run(&f, Instant::now() + LOOK * 8, false, &extra),
+            &codex_run(
+                &f,
+                Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 8,
+                false,
+                &extra,
+            ),
         )
         .unwrap_err();
         assert!(
@@ -1033,7 +1056,12 @@ fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
         let error = run_launch_argument(
             &f,
             claim,
-            &codex_run(&f, Instant::now() + LOOK * 6, false, &extra),
+            &codex_run(
+                &f,
+                Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 6,
+                false,
+                &extra,
+            ),
         )
         .unwrap_err();
         assert!(
@@ -1047,7 +1075,12 @@ fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
         Ok(sign_in(SIGN_IN_TMUX))
     });
     let extra = ResultExtra::new();
-    let run = codex_run(&f, Instant::now() + LOOK * 6, false, &extra);
+    let run = codex_run(
+        &f,
+        Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 6,
+        false,
+        &extra,
+    );
     let claim = f.claim(true);
     let initial = run_with(
         &mut report(),
@@ -1065,7 +1098,12 @@ fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
         Ok(sign_in(SIGN_IN_TMUX))
     });
     let (claim, baseline) = f.claim_ready();
-    let mut run = codex_run(&f, Instant::now() + LOOK * 6, false, &extra);
+    let mut run = codex_run(
+        &f,
+        Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 6,
+        false,
+        &extra,
+    );
     run.baseline = baseline;
     let follow = run_with(
         &mut report(),

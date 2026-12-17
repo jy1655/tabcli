@@ -92,6 +92,13 @@ pub(in crate::native) struct Check {
     /// The initial-wait observation's times and screen; none by default.
     pub(in crate::native) initial_wait: RefCell<Option<InitialWaitFake>>,
 }
+thread_local! {
+    static BOUND_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// How often this test's thread asked whether a Codex turn is bound, since the last call.
+pub(in crate::native) fn bound_checks() -> usize {
+    BOUND_CHECKS.replace(0)
+}
 pub(in crate::native) struct InitialWaitFake {
     /// The first look, the interval and the end of looking.
     pub(in crate::native) times: (Duration, Duration, Duration),
@@ -109,6 +116,13 @@ impl Checks for Check {
         let fake = fake.as_ref()?;
         let mut observation = super::super::provider::initial_wait_observation(provider)?;
         (observation.after, observation.every, observation.until) = fake.times;
+        observation.bound = |reader, token| {
+            BOUND_CHECKS.set(BOUND_CHECKS.get() + 1);
+            let codex = super::super::provider::initial_wait_observation(
+                agent_bridge::FirstPartyCli::Codex,
+            );
+            (codex.unwrap().bound)(reader, token)
+        };
         Some(observation)
     }
     fn screen(&self, context: &DeliveryContext<'_>, deadline: Instant) -> Result<String> {

@@ -185,7 +185,10 @@ pub(super) fn run_with(
                 return Some(anyhow::Error::msg(message));
             }
             let now = Instant::now();
-            if now < due || now >= began + observation.until {
+            if now < due
+                || now >= began + observation.until
+                || timing.deadline.saturating_duration_since(now) < NO_READ_BEFORE_DEADLINE
+            {
                 return None;
             }
             due = now + observation.every;
@@ -220,6 +223,9 @@ pub(super) fn run_with(
 
 // The longest one look holds the wait, and so a result published meanwhile.
 const SCREEN_READ_LIMIT: Duration = Duration::from_secs(2);
+// No read starts this close to the deadline, so that the rounds after a slow one still find a
+// result published meanwhile.
+const NO_READ_BEFORE_DEADLINE: Duration = Duration::from_secs(3);
 
 /// Whether the Claim `token` is still the session's and the provider bound no turn to it.
 fn unbound(

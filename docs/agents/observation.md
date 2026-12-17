@@ -74,9 +74,9 @@
   due at the declared delay, then at the declared interval, until the declared end of looking,
   and is taken only while the Claim is still this request's and the adapter reports no turn
   bound to it (a binding it cannot read counts as one). It reads with the `screen` reader
-  (`query::screen::read_launch_surface`), bounded by 2 s and the request deadline, so a result
-  published meanwhile waits at most one read. The reader resolves the handle once and reads only
-  if it is the launch handle and its kind's registration declares `background_screen_read`
+  (`query::screen::read_launch_surface`), bounded by 2 s and never begun in the last 3 s before
+  the request deadline, so a result published meanwhile waits at most one read and is still
+  found. The reader resolves the handle once and reads only if it is the launch handle and its kind's registration declares `background_screen_read`
   (tmux, Herdr, WezTerm and the Windows console; not Terminal.app and iTerm2, whose reads are
   Apple events that can raise the Automation prompt, nor Ghostty and Warp, which refuse screen
   reads), before any ownership check. A screen the adapter recognizes ends the wait with the
