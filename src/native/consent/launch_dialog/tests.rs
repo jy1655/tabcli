@@ -768,9 +768,9 @@ fn inherited(provider: FirstPartyCli, yolo: bool) -> Consented {
     }
 }
 
-// Consent that a launch applied through a launch option, which no answering adapter declares,
-// refuses the step, and consent inherited from a repository's main working tree takes no key, on
-// any surface: neither the policy, the provider's store nor the surface is consulted.
+// An answering adapter refuses a recorded launch option, which no answering adapter declares, and
+// consent inherited from a repository's main working tree authorizes no key. Both decisions
+// precede the dialog policy and any surface access and leave the provider stores unchanged.
 #[test]
 fn applied_or_inherited_consent_takes_no_key() {
     for target in [FirstPartyCli::Claude, FirstPartyCli::Agy] {

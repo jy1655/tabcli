@@ -35,7 +35,7 @@
   The store is shared by every Agy process, so a dialog approved in one session leaves another
   session's dialog open; the log line is per process and appears at startup in a workspace
   trusted before launch or when the dialog is approved in that session.
-  Do not put a time window in their place, and do not answer the dialog without verified consent.
+  Do not put a time window in their place, and do not answer the dialog.
 - A log without that line withholds the paste but does not prove an open dialog: the log
   can be missing, or cut before the line, in a session that has none. Report what was
   read (the session's trust is unverified) and keep the recovery conditional on what the

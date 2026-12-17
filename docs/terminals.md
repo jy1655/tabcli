@@ -320,7 +320,7 @@ does not stop delivery. `screen` uses `capture-pane -p` to read the application'
 50 rows, including while a viewer scrolls in copy mode.
 
 TAB never answers dialogs in tmux: `tmux cannot compare the screen and send a key in one
-call; answer the dialog in its pane`. A Claude or Agy workspace-trust dialog stops launch with
+call; answer the dialog in its pane`. A Claude workspace-trust dialog stops launch with
 `the workspace trust dialog cannot be answered with a guarded key in tmux; no key was sent;
 use the provider's own workspace trust prompt, then launch again`. The pane is kept so you can
 attach and answer. Trust the workspace through the provider beforehand to avoid this stop;
@@ -361,7 +361,7 @@ Review and answer prompts yourself; TAB does not grant system access. After hand
 permission prompt, inspect the failed session and close any surface it created before starting
 another. WezTerm uses its official CLI and a verified local GUI connection.
 
-Claude and Agy workspace-trust recognition requires the complete exact path on one screen
+Claude workspace-trust recognition requires the complete exact path on one screen
 line. A long path wrapped across rows is not an exact match. Use a wider terminal or the
 provider's own trust prompt; TAB does not guess the wrapped path or approve a different
 dialog. If the launch has already failed, inspect and close that session before starting a

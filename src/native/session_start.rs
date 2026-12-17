@@ -786,9 +786,8 @@ impl Start {
 // (the wrapper recorded that this provider's prompt is delivered after launch, and only
 // this start's delivery could have sent it), the Claim is still current in an unclosed
 // session, and the publication succeeds. Every other outcome is left as recorded for
-// inspection: an argument-delivered prompt (`running`) keeps its fenced Claim because the
-// provider has it; an ended or closed session, an unreadable status or a Claim that is no
-// longer current records nothing; an interrupted publication leaves the steps it reached,
+// inspection: a session no longer `awaiting-initial-input` keeps its fenced Claim; an ended
+// or closed session, an unreadable status or a Claim that is no longer current records nothing; an interrupted publication leaves the steps it reached,
 // and a journal it left is completed by the next lifecycle recovery.
 pub(super) fn settle_consent_failure(
     directory: &Path,
