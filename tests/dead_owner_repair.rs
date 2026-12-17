@@ -2,7 +2,7 @@
 //! repair a session whose recorded native owner is no longer running; `result` never does.
 mod support;
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf};
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -49,9 +49,8 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        support::tabcli(self.root.path())
             .args(args)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.root.path())
             .output()
             .unwrap()
     }

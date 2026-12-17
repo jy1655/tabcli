@@ -282,12 +282,27 @@ fn run_native_adapter_smoke(provider: &str) {
     assert_eq!(closed_session["state"], "closed");
 
     assert_eq!(response["provider"], provider);
+    // Without a selection the platform chooses, Herdr inside an hc terminal and tmux on Linux
+    // included.
+    let terminal = response["terminal"].as_str();
     assert!(
-        matches!(
-            response["terminal"].as_str(),
-            Some("ghostty" | "iterm2" | "apple-terminal" | "windows-console" | "warp" | "wezterm")
-        ),
-        "native response is missing a supported terminal kind: {}",
+        match selected_terminal.as_deref() {
+            Some(selected) => terminal == Some(selected),
+            None => matches!(
+                terminal,
+                Some(
+                    "ghostty"
+                        | "iterm2"
+                        | "apple-terminal"
+                        | "windows-console"
+                        | "warp"
+                        | "wezterm"
+                        | "tmux"
+                        | "herdr"
+                )
+            ),
+        },
+        "native response is missing the selected or a supported terminal kind: {}",
         String::from_utf8_lossy(&output.stdout)
     );
     assert!(

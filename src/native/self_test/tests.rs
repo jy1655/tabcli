@@ -1197,7 +1197,12 @@ fn close_deadline_child_report_and_outer_timeout_continue_cleanup() {
                 "--timeout-secs",
                 "10",
             ]),
-            CLEANUP_BUDGET + COMMAND_MARGIN,
+            // The fixture that hangs outlasts any budget; a short one ends it sooner.
+            if hangs {
+                Duration::from_secs(1)
+            } else {
+                CLEANUP_BUDGET + COMMAND_MARGIN
+            },
         );
         assert!(!reply.ok);
         assert!(reply.error.as_deref().unwrap().contains(if hangs {

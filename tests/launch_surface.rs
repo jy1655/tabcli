@@ -941,11 +941,12 @@ impl Drop for ScriptedCore {
 #[test]
 fn doctor_runs_the_deciding_probe_under_its_diagnostic_limits() {
     let fixture = Fixture::new();
+    // Each probe records the PID of the process it leaves running beside it.
     let survivor = fixture.base.join("survivor");
     let path = fixture.provider_path(
         "codex-noisy",
         "codex",
-        "if [ \"$1\" = --version ]; then\n  ( sleep 1; touch \"$TABCLI_TEST_SURVIVOR\" ) &\n  echo 'codex-cli 0.170.0'\n  printf '%66000s' ''\nfi",
+        "if [ \"$1\" = --version ]; then\n  sleep 30 &\n  echo $! >> \"$TABCLI_TEST_SURVIVOR\"\n  echo 'codex-cli 0.170.0'\n  printf '%66000s' ''\nfi",
     );
     let report = fixture.doctor_from(
         &fixture.base,
@@ -961,11 +962,21 @@ fn doctor_runs_the_deciding_probe_under_its_diagnostic_limits() {
         "{selection}"
     );
     assert!(selection["evidence"]["terminal"].is_null(), "{selection}");
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    assert!(
-        !survivor.exists(),
-        "a process the deciding probe started outlived doctor"
-    );
+    let pids = std::fs::read_to_string(&survivor).unwrap();
+    assert!(!pids.trim().is_empty());
+    // Ending is asynchronous; the survivor's own 30 s outlast this bound.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for pid in pids.lines() {
+        let pid: libc::pid_t = pid.parse().unwrap();
+        // Signal 0 checks only that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a process the deciding probe started outlived doctor"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -978,6 +978,8 @@ fn a_menu_read_after_the_claim_changed_ends_nothing() {
     // During the read that shows the menu, Codex binds its turn (someone signed in), a binding
     // record appears that cannot be read, or the Claim becomes another request's: the request
     // is not shown to be an unbound one of this caller, and no further screen is read.
+    // Looks may start until the deadline, so that later looks stay due without the margin's wait.
+    super::NO_READ_MARGIN.set(Duration::ZERO);
     for change in ["bound", "unreadable binding", "other claim"] {
         let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), move |directory| {
             let token = claim_token(directory);
@@ -1002,12 +1004,7 @@ fn a_menu_read_after_the_claim_changed_ends_nothing() {
         let error = run_launch_argument(
             &f,
             claim,
-            &codex_run(
-                &f,
-                Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 8,
-                false,
-                &extra,
-            ),
+            &codex_run(&f, Instant::now() + LOOK * 8, false, &extra),
         )
         .unwrap_err();
         assert!(
@@ -1048,7 +1045,11 @@ fn no_look_after_the_waiting_command_has_returned() {
 
 #[test]
 fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
-    // Terminal.app and iTerm2 read through Apple events; Ghostty and Warp cannot read.
+    // Terminal.app and iTerm2 read through Apple events; Ghostty and Warp cannot read. No run
+    // asks for the observation, which is what any look starts from; looks may start until the
+    // deadline, so that a look would be due in each run without the margin's wait.
+    super::NO_READ_MARGIN.set(Duration::ZERO);
+    crate::native::delivery::test_support::initial_waits();
     for kind in ["apple-terminal", "iterm2", "ghostty", "warp"] {
         let (f, reads) =
             signed_out_fixture(kind, Duration::from_secs(60), |_| Ok(sign_in(SIGN_IN_TMUX)));
@@ -1057,12 +1058,7 @@ fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
         let error = run_launch_argument(
             &f,
             claim,
-            &codex_run(
-                &f,
-                Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 6,
-                false,
-                &extra,
-            ),
+            &codex_run(&f, Instant::now() + LOOK * 2, false, &extra),
         )
         .unwrap_err();
         assert!(
@@ -1070,18 +1066,18 @@ fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
             "{kind}: {error:#}"
         );
         assert!(reads.borrow().is_empty(), "{kind}");
+        assert_eq!(
+            crate::native::delivery::test_support::initial_waits(),
+            0,
+            "{kind}"
+        );
     }
     // A prompt delivered after launch, and a follow-up, passed their own checks.
     let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), |_| {
         Ok(sign_in(SIGN_IN_TMUX))
     });
     let extra = ResultExtra::new();
-    let run = codex_run(
-        &f,
-        Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 6,
-        false,
-        &extra,
-    );
+    let run = codex_run(&f, Instant::now() + LOOK * 2, false, &extra);
     let claim = f.claim(true);
     let initial = run_with(
         &mut report(),
@@ -1099,12 +1095,7 @@ fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
         Ok(sign_in(SIGN_IN_TMUX))
     });
     let (claim, baseline) = f.claim_ready();
-    let mut run = codex_run(
-        &f,
-        Instant::now() + NO_READ_BEFORE_DEADLINE + LOOK * 6,
-        false,
-        &extra,
-    );
+    let mut run = codex_run(&f, Instant::now() + LOOK * 2, false, &extra);
     run.baseline = baseline;
     let follow = run_with(
         &mut report(),
@@ -1118,6 +1109,7 @@ fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
     assert!(format!("{:#}", follow.unwrap_err()).contains("timed out"));
     assert!(reads.borrow().is_empty());
     assert!(follow_reads.borrow().is_empty());
+    assert_eq!(crate::native::delivery::test_support::initial_waits(), 0);
 }
 
 #[test]
