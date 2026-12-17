@@ -411,6 +411,7 @@ mod tests {
         let judged = Cell::new(false);
         let result = close_io_test::during(
             move |point| {
+                assert_ne!(point, Point::BlockingLock, "Repair waits for the lock");
                 if point != LIFECYCLE {
                     return;
                 }
