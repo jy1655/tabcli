@@ -618,6 +618,141 @@ fn reopen_marker_is_released_when_the_new_session_is_never_created() {
 }
 
 #[test]
+fn a_marker_write_that_fails_after_creating_the_file_leaves_the_source_reopenable() {
+    use crate::native::session::primitives::with_fault_at;
+    for label in [
+        "writing a private record's permissions and content",
+        "syncing a private record",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let id = "session-unwritten-marker";
+        let directory = write_closed_reopen_source(
+            root.path(),
+            id,
+            "claude",
+            Some(REOPEN_TEST_CONVERSATION),
+            true,
+        );
+        let source = inspect_reopen_source(&directory, id).unwrap();
+        let before = snapshot_directory(&directory);
+        let Err(error) = with_fault_at(label, || {
+            create_reopened_session(&directory, id, &source, || bail!("creation started"))
+        }) else {
+            panic!("{label}: the reopen must fail");
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!("injected fault before {label}")),
+            "{text}"
+        );
+        assert!(!text.contains("creation started"), "{text}");
+        assert_eq!(snapshot_directory(&directory), before, "{label}");
+        let source = inspect_reopen_source(&directory, id).unwrap();
+        Reservation::claim(&directory, id, &source.provider_session_id)
+            .unwrap()
+            .finalize("session-retried-child")
+            .unwrap();
+        let marker: ReopenMarker = Reader::open_unchecked(&directory)
+            .record(CoreRecord::ReopenMarker)
+            .json()
+            .unwrap();
+        assert_eq!(marker.reopened_by.as_deref(), Some("session-retried-child"));
+    }
+}
+
+#[test]
+fn an_incomplete_marker_that_cannot_be_removed_is_reported_and_kept() {
+    use crate::native::session::primitives::{with_fault_budget, with_sync_failure};
+    let mut kept = 0;
+    for budget in 0.. {
+        let root = tempfile::tempdir().unwrap();
+        let id = "session-kept-marker";
+        let directory = write_closed_reopen_source(
+            root.path(),
+            id,
+            "claude",
+            Some(REOPEN_TEST_CONVERSATION),
+            true,
+        );
+        let source = inspect_reopen_source(&directory, id).unwrap();
+        // Every boundary after the budget fails, the marker's removal included.
+        let result = with_fault_budget(budget, || {
+            Reservation::claim(&directory, id, &source.provider_session_id)
+        });
+        let Err(error) = result else {
+            break;
+        };
+        let text = format!("{error:#}");
+        if directory.join(REOPEN_MARKER_FILE).exists() {
+            assert!(
+                text.contains("the incomplete reopen marker could not be removed"),
+                "{text}"
+            );
+            assert_eq!(
+                reopen_refusal_gate(&error),
+                Some(ReopenGate::AlreadyReopened)
+            );
+            kept += 1;
+        }
+    }
+    assert!(kept > 0);
+
+    // A directory that cannot be synced fails the marker's write and then its removal's sync.
+    let root = tempfile::tempdir().unwrap();
+    let id = "session-unsynced-marker";
+    let directory = write_closed_reopen_source(
+        root.path(),
+        id,
+        "claude",
+        Some(REOPEN_TEST_CONVERSATION),
+        true,
+    );
+    let source = inspect_reopen_source(&directory, id).unwrap();
+    let error = with_sync_failure(&directory, || {
+        Reservation::claim(&directory, id, &source.provider_session_id)
+    })
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(
+            "the incomplete reopen marker was removed, but its removal could not be made durable"
+        ),
+        "{error:#}"
+    );
+    assert!(!directory.join(REOPEN_MARKER_FILE).exists());
+}
+
+#[test]
+fn a_marker_that_another_writer_created_first_is_never_removed() {
+    use crate::native::session::primitives::with_step_at;
+    let root = tempfile::tempdir().unwrap();
+    let id = "session-competing-marker";
+    let directory = write_closed_reopen_source(
+        root.path(),
+        id,
+        "claude",
+        Some(REOPEN_TEST_CONVERSATION),
+        true,
+    );
+    let source = inspect_reopen_source(&directory, id).unwrap();
+    let path = directory.join(REOPEN_MARKER_FILE);
+    let competing =
+        b"{\"schema\":1,\"claim\":\"other\",\"provider_session_id\":\"p\",\"created_unix_ms\":1}";
+    let step_path = path.clone();
+    let Err(error) = with_step_at(
+        "creating a private record file",
+        move || fs::write(&step_path, competing).unwrap(),
+        || create_reopened_session(&directory, id, &source, || bail!("creation started")),
+    ) else {
+        panic!("the reopen must fail");
+    };
+    assert_eq!(
+        reopen_refusal_gate(&error),
+        Some(ReopenGate::AlreadyReopened)
+    );
+    assert_eq!(fs::read(&path).unwrap(), competing);
+}
+
+#[test]
 fn reopen_gates_refuse_open_unconverged_identity_less_and_delivery_uncertain_sources() {
     let root = tempfile::tempdir().unwrap();
 
