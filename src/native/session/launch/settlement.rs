@@ -366,9 +366,7 @@ pub(in crate::native) fn terminal_failure(
     deadline: Instant,
 ) -> anyhow::Error {
     let handoff = terminal_handoff(store, token, &error, deadline, &mut SystemClock);
-    let residual = error
-        .downcast_ref::<terminal::RetainedLaunchSurface>()
-        .is_some_and(|surface| surface.unverified_cleanup || handoff.is_err());
+    let residual = error.is::<terminal::RetainedLaunchSurface>() && handoff.is_err();
     let error = report_handoff(error, handoff);
     if residual && !format!("{error:#}").contains(RESIDUAL_SURFACE_MARKER) {
         error.context(RESIDUAL_SURFACE_MARKER)
@@ -479,8 +477,7 @@ pub(super) fn terminal_handoff(
             .to_owned(),
     );
     let persisted = store.write_terminal(&surface);
-    let residual =
-        (retained.unverified_cleanup || persisted.is_err()).then_some(ResidualSurface::Unverified);
+    let residual = persisted.is_err().then_some(ResidualSurface::Unverified);
     let reason = if residual.is_some() && !reason.contains(RESIDUAL_SURFACE_MARKER) {
         format!("{reason}; {RESIDUAL_SURFACE_MARKER}")
     } else {

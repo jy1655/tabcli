@@ -279,25 +279,13 @@ pub(in crate::native) use record::TerminalSession;
 #[derive(Debug)]
 pub(super) struct RetainedLaunchSurface {
     pub(super) surface: TerminalSession,
-    pub(super) unverified_cleanup: bool,
     message: String,
 }
 
 impl RetainedLaunchSurface {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn new(surface: TerminalSession, message: String) -> Self {
-        Self {
-            surface,
-            message,
-            unverified_cleanup: false,
-        }
-    }
-
-    // Only the macOS adapters retain a surface whose cleanup is unverified.
-    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
-    pub(super) fn with_unverified_cleanup(mut self) -> Self {
-        self.unverified_cleanup = true;
-        self
+        Self { surface, message }
     }
 }
 
@@ -836,7 +824,7 @@ pub(super) fn verify_windows_surface(
 
 // Windows production closes through the authority's own mapping in `close_authority`.
 #[cfg(any(
-    all(test, any(target_os = "macos", windows)),
+    all(test, windows),
     not(any(target_os = "macos", target_os = "linux", windows))
 ))]
 pub(super) fn close_session_until(
@@ -846,10 +834,6 @@ pub(super) fn close_session_until(
 ) -> Result<CloseOutcome> {
     #[cfg(not(windows))]
     crate::native::session::close::budget::close_remaining(deadline)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        posix::close_session_until(posix_installed(), directory, session, deadline)
-    }
     #[cfg(windows)]
     {
         windows_dispatch::close_session_until(windows_installed(), directory, session, deadline)
