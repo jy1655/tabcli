@@ -1084,7 +1084,13 @@ fn owner_stop_runs_proof_shell_incarnation_intent_and_stop_in_order() {
         (OwnerStopIntent::Close, true),
         (OwnerStopIntent::Teardown, false),
     ] {
-        let (dir, owner, surface, live) = fixture(terminal::TerminalKind::AppleTerminal);
+        // Terminal.app is the kind that checks the shell again; WezTerm's stop does not.
+        let kind = if fresh {
+            terminal::TerminalKind::AppleTerminal
+        } else {
+            terminal::TerminalKind::WezTerm
+        };
+        let (dir, owner, surface, live) = fixture(kind);
         let store = Store::open_unchecked(dir.path());
         let events = std::cell::RefCell::new(Vec::<String>::new());
         let attest = || {
