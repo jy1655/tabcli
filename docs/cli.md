@@ -1726,6 +1726,13 @@ tabcli settings codex-question-notice on|off [--json] # default: off
 The report names the settings file beneath the state root, so a state root that is not Unicode
 text is refused before anything is written.
 
+A change holds `settings.lock` in the state root while it reads and rewrites `settings.json`. A
+change that cannot take the lock within ten seconds fails and changes nothing. A change keeps the
+keys of `settings.json` that this binary does not know; 0.4.56 and earlier drop them, so a change
+made with such a binary returns a newer binary's settings to their defaults. 0.4.56 and earlier
+change `settings.json` without taking the lock and leave `settings.lock` in place, so a change they
+make at the same time can still undo one made with the lock.
+
 `codex-lifecycle-hooks` controls hook injection for new Codex launches only. It writes TAB's
 setting, never Codex configuration. Existing sessions retain their recorded launch mode and
 Windows composer gate. Injection requires stable Codex 0.163.0+ and a supported executable

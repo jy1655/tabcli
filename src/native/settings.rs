@@ -1,12 +1,18 @@
 //! Settings that a user changes with `tabcli settings`. They are one private
 //! record in the state root; a missing record, or a missing key, means the default.
+use crate::native::clock::{Clock, SystemClock};
 use crate::native::session::{Reader, RecordReader, RecordStore, Store};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
 const FILE: &str = "settings.json";
+// Held while a change reads and rewrites FILE, so that concurrent changes keep one another.
+const LOCK: &str = "settings.lock";
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 // A setting's wire values, parser, default and usage share this declaration. The
 // record and its callers still own storage shape, read timing and error policy.
 macro_rules! setting {
@@ -180,6 +186,9 @@ struct Record {
     claude_question_deflection: Option<ClaudeQuestionDeflection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_question_notice: Option<CodexQuestionNotice>,
+    // Keys of a newer binary, written back unchanged.
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
 }
 
 fn read(root: &Path) -> Result<Record> {
@@ -193,6 +202,7 @@ fn read(root: &Path) -> Result<Record> {
             codex_lifecycle_hooks: None,
             claude_question_deflection: None,
             codex_question_notice: None,
+            other: serde_json::Map::new(),
         });
     };
     let record: Record = serde_json::from_str(&text)
@@ -240,6 +250,71 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Rewrites the record under the settings lock with one change applied.
+fn change(root: &Path, set: impl FnOnce(&mut Record)) -> Result<()> {
+    Store::create_settings_root(root, &Reader::home_directories())?;
+    let _lock = lock(root, &mut SystemClock)?;
+    let mut record = read(root)?;
+    #[cfg(test)]
+    tests::after_read();
+    set(&mut record);
+    RecordStore::at(Reader::open_unchecked(root).private(FILE).path()).write_json(&record)
+}
+
+// Opens the lock without following a link and refuses anything but a regular file before
+// changing its permissions; the lock is taken by the deadline or not at all.
+fn lock(root: &Path, clock: &mut dyn Clock) -> Result<File> {
+    let path = root.join(LOCK);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = options
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    if !file
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?
+        .is_file()
+    {
+        bail!(
+            "{} is not a regular file; nothing was changed",
+            path.display()
+        );
+    }
+    RecordStore::set_file_private(&file)?;
+    let deadline = clock.now() + LOCK_WAIT;
+    #[cfg(test)]
+    let deadline = tests::lock_deadline(deadline);
+    loop {
+        match file.try_lock() {
+            Ok(()) if clock.now() <= deadline => return Ok(file),
+            Ok(()) | Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(clock.now());
+                if remaining.is_zero() {
+                    bail!(
+                        "another settings change held {} for {} seconds; nothing was changed",
+                        path.display(),
+                        LOCK_WAIT.as_secs()
+                    );
+                }
+                clock.sleep(remaining.min(Duration::from_millis(25)));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("failed to lock {}", path.display()));
+            }
+        }
+    }
+}
+
 // Changes the named setting, if one is named, and reports every setting as it now is.
 fn apply(root: &Path, args: &[String]) -> Result<serde_json::Value> {
     let named: Vec<&str> = args
@@ -254,51 +329,29 @@ fn apply(root: &Path, args: &[String]) -> Result<serde_json::Value> {
         [] => {}
         [MacosOpenMode::NAME, value] => {
             let value = value.parse::<MacosOpenMode>()?;
-            Store::create_settings_root(root, &Reader::home_directories())?;
-            let mut record = read(root)?;
-            record.macos_open_mode = Some(value);
-            RecordStore::at(Reader::open_unchecked(root).private(FILE).path())
-                .write_json(&record)?;
+            change(root, |record| record.macos_open_mode = Some(value))?;
         }
         [WindowsTabWindow::NAME, value] => {
             let value = value.parse::<WindowsTabWindow>()?;
-            Store::create_settings_root(root, &Reader::home_directories())?;
-            let mut record = read(root)?;
-            record.windows_tab_window = Some(value);
-            RecordStore::at(Reader::open_unchecked(root).private(FILE).path())
-                .write_json(&record)?;
+            change(root, |record| record.windows_tab_window = Some(value))?;
         }
         [CodexLifecycleHooks::NAME, value] => {
             let value = value.parse::<CodexLifecycleHooks>()?;
-            Store::create_settings_root(root, &Reader::home_directories())?;
-            let mut record = read(root)?;
-            record.codex_lifecycle_hooks = Some(value);
-            RecordStore::at(Reader::open_unchecked(root).private(FILE).path())
-                .write_json(&record)?;
+            change(root, |record| record.codex_lifecycle_hooks = Some(value))?;
         }
         [CodexMemoryWorkspace::NAME, value] => {
             let value = value.parse::<CodexMemoryWorkspace>()?;
-            Store::create_settings_root(root, &Reader::home_directories())?;
-            let mut record = read(root)?;
-            record.codex_memory_workspace = Some(value);
-            RecordStore::at(Reader::open_unchecked(root).private(FILE).path())
-                .write_json(&record)?;
+            change(root, |record| record.codex_memory_workspace = Some(value))?;
         }
         [ClaudeQuestionDeflection::NAME, value] => {
             let value = value.parse::<ClaudeQuestionDeflection>()?;
-            Store::create_settings_root(root, &Reader::home_directories())?;
-            let mut record = read(root)?;
-            record.claude_question_deflection = Some(value);
-            RecordStore::at(Reader::open_unchecked(root).private(FILE).path())
-                .write_json(&record)?;
+            change(root, |record| {
+                record.claude_question_deflection = Some(value)
+            })?;
         }
         [CodexQuestionNotice::NAME, value] => {
             let value = value.parse::<CodexQuestionNotice>()?;
-            Store::create_settings_root(root, &Reader::home_directories())?;
-            let mut record = read(root)?;
-            record.codex_question_notice = Some(value);
-            RecordStore::at(Reader::open_unchecked(root).private(FILE).path())
-                .write_json(&record)?;
+            change(root, |record| record.codex_question_notice = Some(value))?;
         }
         _ => bail!(usage()),
     }
@@ -317,7 +370,166 @@ fn apply(root: &Path, args: &[String]) -> Result<serde_json::Value> {
 mod tests {
     use super::*;
     use crate::native::session::primitives::read_json;
+    use std::cell::{Cell, RefCell};
     use std::fs;
+    use std::time::Instant;
+
+    type Hook = Box<dyn FnOnce()>;
+    thread_local! {
+        static AFTER_READ: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static LOCK_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn after_read() {
+        if let Some(hook) = AFTER_READ.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    pub(super) fn lock_deadline(deadline: Instant) -> Instant {
+        LOCK_DEADLINE.with(Cell::get).unwrap_or(deadline)
+    }
+
+    // A second setter that runs between the first one's read and write either waits for it or
+    // fails; it never reports a change that the first one's write then reverts.
+    #[test]
+    fn a_concurrent_change_is_kept_or_refused_never_lost() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let other = root.clone();
+        let second = std::rc::Rc::new(RefCell::new(None));
+        let slot = second.clone();
+        AFTER_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let outcome = std::thread::spawn(move || {
+                    // This thread's lock wait ends at once, so a held lock refuses it.
+                    LOCK_DEADLINE.with(|deadline| deadline.set(Some(Instant::now())));
+                    apply(&other, &arguments(&["codex-question-notice", "on"]))
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                })
+                .join()
+                .unwrap();
+                *slot.borrow_mut() = Some(outcome);
+            }))
+        });
+        apply(&root, &arguments(&["windows-tab-window", "current"])).unwrap();
+        let second = second.borrow_mut().take().expect("the second setter ran");
+        assert_eq!(
+            windows_tab_window(&root).unwrap(),
+            WindowsTabWindow::Current
+        );
+        match second {
+            Ok(()) => assert_eq!(
+                codex_question_notice(&root).unwrap(),
+                CodexQuestionNotice::On,
+                "the second setter reported a change that is not in the record"
+            ),
+            Err(error) => {
+                assert_eq!(
+                    error,
+                    format!(
+                        "another settings change held {} for 10 seconds; nothing was changed",
+                        root.join(LOCK).display()
+                    )
+                );
+                assert_eq!(
+                    codex_question_notice(&root).unwrap(),
+                    CodexQuestionNotice::Off
+                );
+            }
+        }
+    }
+
+    // A clock whose sleeps run one millisecond long and which releases another holder's lock
+    // once it reaches `release`.
+    struct Releasing {
+        now: Instant,
+        release: Instant,
+        holder: Option<File>,
+    }
+    impl Clock for Releasing {
+        fn now(&mut self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, duration: Duration) {
+            self.now += duration + Duration::from_millis(1);
+            if self.now >= self.release {
+                self.holder = None;
+            }
+        }
+    }
+
+    // A lock released before the deadline is taken; one released only after it, or never, is
+    // refused, and the wait ends at the deadline.
+    #[test]
+    fn the_lock_is_taken_by_its_deadline_or_not_at_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let start = Instant::now();
+        for (release_ms, taken) in [(5_000, true), (10_001, false), (u64::MAX, false)] {
+            let holder = File::create(root.join(LOCK)).unwrap();
+            holder.lock().unwrap();
+            let mut clock = Releasing {
+                now: start,
+                release: start + Duration::from_millis(release_ms.min(3_600_000)),
+                holder: Some(holder),
+            };
+            let outcome = lock(root, &mut clock);
+            assert_eq!(outcome.is_ok(), taken, "{release_ms}");
+            if !taken {
+                assert!(
+                    clock.now <= start + LOCK_WAIT + Duration::from_millis(1),
+                    "{release_ms}"
+                );
+            }
+        }
+    }
+
+    // A link at the lock's name is refused before anything changes the file it points to.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_lock_is_refused_without_changing_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        apply(&root, &arguments(&["macos-open-mode", "new-window"])).unwrap();
+        let target = temp.path().join("tool");
+        fs::write(&target, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(root.join(LOCK)).unwrap();
+        std::os::unix::fs::symlink(&target, root.join(LOCK)).unwrap();
+        assert!(apply(&root, &arguments(&["windows-tab-window", "current"])).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\n");
+        assert_eq!(
+            windows_tab_window(&root).unwrap(),
+            WindowsTabWindow::Dedicated
+        );
+    }
+
+    // A setter keeps the keys of a newer binary's record.
+    #[test]
+    fn a_change_keeps_keys_this_binary_does_not_know() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        apply(&root, &arguments(&["macos-open-mode", "new-window"])).unwrap();
+        fs::write(
+            root.join(FILE),
+            r#"{"schema":1,"macos_open_mode":"new-window","future_key":{"x":[1]}}"#,
+        )
+        .unwrap();
+        apply(&root, &arguments(&["windows-tab-window", "current"])).unwrap();
+        let record: serde_json::Value = read_json(&root.join(FILE)).unwrap();
+        assert_eq!(
+            record,
+            serde_json::json!({"schema":1,"windows_tab_window":"current",
+                "macos_open_mode":"new-window","future_key":{"x":[1]}})
+        );
+    }
 
     #[test]
     fn setting_values_keep_their_parse_serde_order_and_defaults() {
