@@ -131,6 +131,33 @@ impl<'ast> Visit<'ast> for Constructors {
         }
         syn::visit::visit_use_rename(self, rename);
     }
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        // An import or rename of provider_process or of its constructors hides the
+        // `provider_process::command` pair that visit_path looks for.
+        if imports_provider_constructors(&item.tree, false) {
+            self.provider_constructors.push(self.function.clone());
+        }
+        syn::visit::visit_item_use(self, item);
+    }
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        // `<std::process::Command>::new` keeps the type in the qualified self, not in the path.
+        if let Some(qself) = &expr.qself
+            && let syn::Type::Path(qualified) = &*qself.ty
+            && qualified
+                .path
+                .segments
+                .last()
+                .is_some_and(|part| part.ident == "Command")
+            && expr
+                .path
+                .segments
+                .last()
+                .is_some_and(|part| part.ident == "new")
+        {
+            self.found.push(self.function.clone());
+        }
+        syn::visit::visit_expr_path(self, expr);
+    }
     fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
         let old = std::mem::replace(&mut self.in_type_alias, true);
         syn::visit::visit_item_type(self, item);
@@ -164,6 +191,25 @@ impl<'ast> Visit<'ast> for Constructors {
         if contains_command(mac.tokens.clone()) {
             self.rejected.push("Command in macro tokens");
         }
+    }
+}
+
+fn imports_provider_constructors(tree: &syn::UseTree, in_provider_process: bool) -> bool {
+    let constructor = |ident: &syn::Ident| ident == "command" || ident == "version_command";
+    match tree {
+        syn::UseTree::Path(path) => {
+            imports_provider_constructors(&path.tree, path.ident == "provider_process")
+        }
+        syn::UseTree::Name(name) => in_provider_process && constructor(&name.ident),
+        syn::UseTree::Rename(rename) => {
+            rename.ident == "provider_process"
+                || in_provider_process && (rename.ident == "self" || constructor(&rename.ident))
+        }
+        syn::UseTree::Glob(_) => in_provider_process,
+        syn::UseTree::Group(group) => group
+            .items
+            .iter()
+            .any(|tree| imports_provider_constructors(tree, in_provider_process)),
     }
 }
 
@@ -251,6 +297,32 @@ fn constructor_function_values_cannot_bypass_the_policy() {
     ] {
         assert_eq!(inspect(source).found, ["f"], "{source}");
     }
+}
+
+#[test]
+fn qualified_and_imported_constructors_cannot_bypass_the_policy() {
+    for source in [
+        r#"fn f() { <std::process::Command>::new("bad"); }"#,
+        "fn f() { let build = <Command>::new; }",
+    ] {
+        assert_eq!(inspect(source).found, ["f"], "{source}");
+    }
+    for source in [
+        "use crate::native::provider_process as pp; fn f() { pp::command(); }",
+        "use crate::native::provider_process::command; fn f() { command(); }",
+        "use super::provider_process::{self as pp}; fn f() { pp::version_command(); }",
+        "use crate::native::provider_process::{version_command as build}; fn f() { build(); }",
+        "use crate::native::provider_process::*; fn f() { command(); }",
+        "fn f() { use crate::native::{provider_process as pp}; pp::command(); }",
+    ] {
+        assert!(
+            !inspect(source).provider_constructors.is_empty(),
+            "{source}"
+        );
+    }
+    let other_items =
+        "use crate::native::provider_process::{ProviderProcessTree, configure_process_tree};";
+    assert!(inspect(other_items).provider_constructors.is_empty());
 }
 
 #[test]

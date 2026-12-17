@@ -317,9 +317,11 @@ these rules when you write or change a test:
 The formatting command in CI is `cargo fmt --all -- --check`; Clippy uses
 `cargo clippy --all-targets --all-features -- -D warnings`. Tests use the serial command above
 with `--no-fail-fast`, here and in the Release workflow, and a failing stable Rust runner does not
-cancel the others, so one run reports every failing test target on every runner. On Windows a
-release rehearsal of `v0.4.27` to `v0.4.51` runs that tag's recorder and still stops at the first
-failing target; an earlier tag has no recorder and takes the workflow's command.
+cancel the others, so one run reports every failing test target on every runner. A newer push to
+a pull request cancels the first CI run of its older commit; runs on the main branch and reruns
+are never cancelled and cancel nothing.
+On Windows a release rehearsal of `v0.4.27` to `v0.4.51` runs that tag's recorder and still stops
+at the first failing target; an earlier tag has no recorder and takes the workflow's command.
 Each serial test step has a `timeout-minutes` bound so that a hang fails in bounded time: 20
 minutes for the minimum Rust job, 30 for Linux and macOS, and 60 for Windows and for both Release
 test steps, one of which also runs Windows tests for historical tags.
@@ -334,10 +336,11 @@ over SSH with tmux 3.6; WSL and other distributions were not verified.
 
 ### Windows CI performance observations
 
-Windows CI and Release tests run the same serial Cargo command through
-`scripts/ci_test_timing.py`. It streams combined stdout/stderr, preserves a failed Cargo
-exit status, and uploads `windows-test-timing-ci-windows-latest-<attempt>` or
-`windows-test-timing-release-windows-latest-<attempt>` for 30 days, including after a failed test step.
+The stable Rust CI tests on every runner and the Windows Release tests run the same serial Cargo
+command through `scripts/ci_test_timing.py`. It streams combined stdout/stderr, preserves a failed
+Cargo exit status, and uploads `test-timing-ci-<runner>-<attempt>` (`<runner>` is `ubuntu-latest`,
+`macos-latest` or `windows-latest`) or `windows-test-timing-release-windows-latest-<attempt>` for
+30 days, including after a failed test step.
 No artifact is available if the test step never started; cancellation or runner loss can
 also prevent a final record or upload. Historical release rehearsals whose checked-out tag
 predates the script keep the ordinary serial command.
@@ -346,8 +349,8 @@ Cargo run fails the step; if Cargo itself fails, its failure status takes preced
 
 When `CI_TEST_FIXTURE_TEMP` names an absolute directory, the recorder points the tests'
 `TEMP` and `TMP` there, but only if that directory's volume reports NTFS; the variable itself
-is not passed to the tests. CI and Release set it to `RUNNER_TEMP/test-fixtures` on the
-runner's temporary-storage volume. The default `TEMP` is on the OS disk, where a file flush
+is not passed to the tests. The Windows CI and Release steps set it to `RUNNER_TEMP/test-fixtures`
+on the runner's temporary-storage volume. The default `TEMP` is on the OS disk, where a file flush
 took 4–7 ms instead of 0.1–0.3 ms and the main unit tests ran 3.1–5.5 times longer
 ([2026-11-17 measurement](verification/2026-11-17-windows-test-fixture-volume.md)). The same
 tests, permissions, flushes and serial harness run; only the fixtures' volume changes.

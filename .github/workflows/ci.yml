@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the first run of the older commit. Every other run,
+# including a rerun, has a group of its own, so no run on main and no rerun waits, is cancelled
+# or cancels the newest commit's run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   msrv:
     runs-on: ubuntu-latest
@@ -23,7 +30,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-targets --all-features --no-fail-fast -- --test-threads=1
-        # A hang fails here instead of at the 6-hour job limit; this step normally takes under 3 minutes.
+        # A hang fails here instead of at the 6-hour job limit; this step took 4-6 minutes in December 2026.
         timeout-minutes: 20
 
   rust:
@@ -64,11 +71,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Run serial tests
+      - name: Run serial tests with timing
         if: runner.os != 'Windows'
-        # A hang fails here instead of at the 6-hour job limit; macOS normally takes 3-7 minutes.
+        # A hang fails here instead of at the 6-hour job limit; macOS took 7-11 minutes in
+        # December 2026. The recorder keeps a failing Cargo status, and a capture failure after a
+        # passing run fails the step.
         timeout-minutes: 30
-        run: cargo test --all-targets --all-features --no-fail-fast -- --test-threads=1
+        env:
+          TEST_TIMING_DIR: ${{ runner.temp }}/ci-test-timing
+        run: python -I scripts/ci_test_timing.py run --output-dir "$TEST_TIMING_DIR"
       - name: Run Windows serial tests with timing
         if: runner.os == 'Windows'
         # Fixtures use the runner's temporary-storage volume while it is NTFS; see
@@ -79,11 +90,11 @@ jobs:
           TEST_TIMING_DIR: ${{ runner.temp }}/ci-test-timing
           CI_TEST_FIXTURE_TEMP: ${{ runner.temp }}/test-fixtures
         run: python -I scripts/ci_test_timing.py run --output-dir "$env:TEST_TIMING_DIR"
-      - name: Preserve Windows test timing
-        if: always() && runner.os == 'Windows'
+      - name: Preserve test timing
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: windows-test-timing-ci-${{ matrix.os }}-${{ github.run_attempt }}
+          name: test-timing-ci-${{ matrix.os }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-test-timing/
           if-no-files-found: warn
           retention-days: 30
