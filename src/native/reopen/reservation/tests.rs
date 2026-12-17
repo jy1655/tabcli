@@ -289,8 +289,9 @@ fn creation_binds_both_sessions_or_releases_the_source_reservation() {
             )?;
             created_directory = Some(created.directory.clone());
             if failure == Some("consent") {
-                // The consent record is written inside create, before the provenance and
-                // the marker; an unwritable record releases the reservation (#202 review).
+                // The consent record is written after the source is reserved and before
+                // provenance is recorded and the marker is finalized. A failed consent write
+                // releases the reservation.
                 fs::create_dir(created.directory.join("workspace-consent.json"))?;
                 let assessment = consent::assess(root.path(), root.path())?;
                 session_start::record_consent(&created, Some(&assessment))?;
@@ -1356,8 +1357,6 @@ fn resumed_session_launch_passes_the_official_resume_plan_and_no_policy_the_requ
     assert!(directory.join("initial-prompt.txt").is_file());
 }
 
-// A receipt whose recorded result exists but cannot be read, or belongs to another provider,
-// resolves nothing, however healthy the latest identity-bearing event is.
 #[test]
 fn reopen_inspection_decodes_each_recorded_result_once() {
     let root = tempfile::tempdir().unwrap();
@@ -1427,6 +1426,8 @@ fn reopen_inspection_decodes_each_recorded_result_once() {
     assert!(format!("{error:#}").contains("event-9-9.json"), "{error:#}");
 }
 
+// A receipt whose recorded result exists but cannot be read, or belongs to another provider,
+// resolves nothing, however healthy the latest identity-bearing event is.
 #[test]
 fn reopen_refuses_receipts_whose_recorded_result_is_empty_malformed_or_foreign() {
     let root = tempfile::tempdir().unwrap();

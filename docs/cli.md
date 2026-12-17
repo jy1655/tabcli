@@ -453,8 +453,8 @@ TAB's shared consent records, never from the source session's records; with veri
 and without `--yolo`, a reopened session can take the same guarded trust-dialog answer as a fresh
 `ask`. The assessment precedes the source marker. The new session is created and records the
 assessment after the marker is saved, and the marker names the new session only after that. If a
-step fails before the marker names the new session, TAB marks a created session failed and
-removes the marker again, so the source stays reopenable unless that removal fails.
+step fails before the marker names the new session, TAB tries to mark any session it created as
+failed and to remove its own marker. A marker left behind can block another reopen.
 
 Options follow `ask`, with a 900-second default timeout. The default title is `<provider> ·
 <workspace-basename> (reopened <source-session>)`. Model, effort, and bypass options are not copied
