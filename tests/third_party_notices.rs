@@ -198,8 +198,9 @@ fn generate_notices(root: &Path, lock: &str) -> Result<String> {
         let files = fs::read_dir(directory)
             .with_context(|| format!("cannot list licence files for {name} {version}"))?
             .collect::<std::io::Result<Vec<_>>>()?;
-        let mit_file = if name == "r-efi" && version == "6.0.0" {
-            // This crate ships its complete MIT text and copyright notices in AUTHORS.
+        let mit_file = if name == "r-efi" && version == "7.2.0" {
+            // This crate ships its complete MIT text and copyright notices in AUTHORS
+            // (reviewed 2026-12-18).
             "AUTHORS"
         } else if name == "generic-array" && version == "0.14.7" {
             // Declared MIT only; the complete MIT text and copyright notice are in LICENSE
