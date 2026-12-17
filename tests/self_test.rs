@@ -1,3 +1,5 @@
+mod support;
+
 #[cfg(any(windows, target_os = "linux"))]
 use serde_json::Value;
 use std::process::Command;
@@ -229,22 +231,18 @@ impl AdmissionFixture {
         let mut args = vec!["self-test", "codex", "--workspace"];
         args.push(self.memory.to_str().unwrap());
         args.extend(extra);
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        support::tabcli(root)
             .args(args)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", root)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env_remove("CODEX_HOME")
-            .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
-            .stdin(std::process::Stdio::null())
             .output()
             .unwrap()
     }
 
     fn allow(&self, root: &std::path::Path) {
-        let output = Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        let output = support::tabcli(root)
             .args(["settings", "codex-memory-workspace", "allow"])
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", root)
             .env("HOME", &self.home)
             .output()
             .unwrap();

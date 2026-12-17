@@ -941,11 +941,17 @@ impl Drop for ScriptedCore {
 #[test]
 fn doctor_runs_the_deciding_probe_under_its_diagnostic_limits() {
     let fixture = Fixture::new();
-    let survivor = fixture.base.join("survivor");
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    // Each probe leaves a process beside it that holds a FIFO open: a killed process closes it
+    // even while it waits, as a zombie, to be reaped.
+    let fifo = fixture.base.join("survivor");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let started = fixture.base.join("survivor-started");
     let path = fixture.provider_path(
         "codex-noisy",
         "codex",
-        "if [ \"$1\" = --version ]; then\n  ( sleep 1; touch \"$TABCLI_TEST_SURVIVOR\" ) &\n  echo 'codex-cli 0.170.0'\n  printf '%66000s' ''\nfi",
+        "if [ \"$1\" = --version ]; then\n  exec 3<>\"$TABCLI_TEST_SURVIVOR\"\n  sleep 30 &\n  : > \"$TABCLI_TEST_SURVIVOR-started\"\n  echo 'codex-cli 0.170.0'\n  printf '%66000s' ''\nfi",
     );
     let report = fixture.doctor_from(
         &fixture.base,
@@ -953,7 +959,7 @@ fn doctor_runs_the_deciding_probe_under_its_diagnostic_limits() {
         true,
         Caller::Herdr,
         Some(&path),
-        &[("TABCLI_TEST_SURVIVOR", survivor.as_os_str())],
+        &[("TABCLI_TEST_SURVIVOR", fifo.as_os_str())],
     );
     let selection = terminal_selection(&report);
     assert_eq!(
@@ -961,11 +967,26 @@ fn doctor_runs_the_deciding_probe_under_its_diagnostic_limits() {
         "{selection}"
     );
     assert!(selection["evidence"]["terminal"].is_null(), "{selection}");
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    assert!(
-        !survivor.exists(),
-        "a process the deciding probe started outlived doctor"
-    );
+    assert!(started.exists());
+    // Ending is asynchronous; the survivor's own 30 s outlast this bound. A write end opens
+    // without blocking only while a process still holds the FIFO.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+        {
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => break,
+            Ok(writer) => drop(writer),
+            Err(error) => panic!("failed to inspect the survivor's FIFO: {error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a process the deciding probe started outlived doctor"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(unix)]

@@ -94,10 +94,15 @@ pub(in crate::native) struct Check {
 }
 thread_local! {
     static BOUND_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INITIAL_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 /// How often this test's thread asked whether a Codex turn is bound, since the last call.
 pub(in crate::native) fn bound_checks() -> usize {
     BOUND_CHECKS.replace(0)
+}
+/// How often this test's thread asked for the initial-wait observation, since the last call.
+pub(in crate::native) fn initial_waits() -> usize {
+    INITIAL_WAITS.replace(0)
 }
 pub(in crate::native) struct InitialWaitFake {
     /// The first look, the interval and the end of looking.
@@ -112,6 +117,7 @@ impl Checks for Check {
         &self,
         provider: agent_bridge::FirstPartyCli,
     ) -> Option<super::super::provider::InitialWaitObservation> {
+        INITIAL_WAITS.set(INITIAL_WAITS.get() + 1);
         let fake = self.initial_wait.borrow();
         let fake = fake.as_ref()?;
         let mut observation = super::super::provider::initial_wait_observation(provider)?;

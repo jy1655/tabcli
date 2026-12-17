@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
+use support::{success, write};
 
 const SESSION: &str = "session-closing";
 const TARGET: &str = "session-target";
@@ -106,11 +107,8 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        support::tabcli(self.root.path())
             .args(args)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.root.path())
-            .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
-            .stdin(std::process::Stdio::null())
             .output()
             .unwrap()
     }
@@ -141,19 +139,6 @@ fn journal() -> Value {
     json!({"schema": 1, "claim_token": CLAIM, "event_file": EVENT,
         "event": serde_json::from_str::<Value>(&event_text()).unwrap(),
         "status_error": null, "status_state": "ready"})
-}
-
-fn write(path: &Path, value: &Value) {
-    fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
-}
-
-fn success(output: Output) -> Value {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 fn assert_completed(fixture: &Fixture, phase: &str) {

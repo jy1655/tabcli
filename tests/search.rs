@@ -50,10 +50,9 @@ impl Fixture {
     }
 
     fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        support::tabcli(self.root.path())
             .args(args)
             .current_dir(cwd)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.root.path())
             // Opens the undocumented `--max-bytes` test aid, which the release binary
             // otherwise rejects as an unknown option.
             .env("AGENT_BRIDGE_TEST_SEARCH_AIDS", "1")
@@ -67,10 +66,9 @@ impl Fixture {
 
     /// The binary exactly as a user runs it: the test aids are closed.
     fn run_as_user(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+        support::tabcli(self.root.path())
             .args(args)
             .current_dir(&self.workspace_a)
-            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", self.root.path())
             .env_remove("AGENT_BRIDGE_TEST_SEARCH_AIDS")
             .output()
             .unwrap()

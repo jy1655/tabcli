@@ -187,7 +187,7 @@ pub(super) fn run_with(
             let now = Instant::now();
             if now < due
                 || now >= began + observation.until
-                || timing.deadline.saturating_duration_since(now) < NO_READ_BEFORE_DEADLINE
+                || timing.deadline.saturating_duration_since(now) < no_read_before_deadline()
             {
                 return None;
             }
@@ -226,6 +226,19 @@ const SCREEN_READ_LIMIT: Duration = Duration::from_secs(2);
 // No read starts this close to the deadline, so that the rounds after a slow one still find a
 // result published meanwhile.
 const NO_READ_BEFORE_DEADLINE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+thread_local! {
+    // A test whose subject is not this margin shortens it, so that it waits less.
+    static NO_READ_MARGIN: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(NO_READ_BEFORE_DEADLINE) };
+}
+
+fn no_read_before_deadline() -> Duration {
+    #[cfg(test)]
+    return NO_READ_MARGIN.get();
+    #[cfg(not(test))]
+    NO_READ_BEFORE_DEADLINE
+}
 
 /// Whether the Claim `token` is still the session's and the provider bound no turn to it.
 fn unbound(
