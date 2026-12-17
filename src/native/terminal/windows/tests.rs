@@ -2840,6 +2840,51 @@ fn round_two_windows_dialog_checks_payload_expiry_under_the_lock() {
 }
 
 #[test]
+fn a_console_open_that_outlasts_the_dialog_deadline_writes_no_key() {
+    use crate::native::session::{CoreRecord, SessionState, Store, update_status};
+    for (opening, reply) in [(4, "sent\n"), (5, "stale\n")] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_unchecked(dir.path());
+        update_status(dir.path(), SessionState::Working, None, None).unwrap();
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(b"original")
+            .unwrap();
+        let payload = serde_json::to_vec(&terminal::GuardedDialogInput {
+            screen: "draft".into(),
+            key: terminal::DialogKey::Enter,
+            expected_claim: Some("original".into()),
+            expires_unix_ms: Some(u128::MAX),
+        })
+        .unwrap();
+        let start = Instant::now();
+        let mut clock = FakeClock::new(start);
+        let now = clock.shared();
+        let mut written = 0;
+        let mut output = Vec::new();
+        super::dispatch_attached_dialog(
+            dir.path(),
+            &payload,
+            start + Duration::from_secs(5),
+            || {
+                now.set(start + Duration::from_secs(opening));
+                Ok(())
+            },
+            || Ok("draft".into()),
+            |(), chunk| {
+                written += chunk.len();
+                Ok(chunk.len() as u32)
+            },
+            &mut output,
+            &mut clock,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), reply);
+        assert_eq!(written > 0, reply == "sent\n");
+    }
+}
+
+#[test]
 fn round_three_windows_send_preserves_the_helper_budget_through_console_open() {
     use crate::native::session::{CoreRecord, SessionState, Store, update_status};
     for count in [0, 1] {

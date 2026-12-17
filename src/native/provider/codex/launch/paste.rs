@@ -34,6 +34,13 @@ const POLL: Duration = Duration::from_millis(250);
 // Remove this wait when every admitted Codex version ends the window when it applies a
 // paste, or when Codex offers an addressed way to submit the initial prompt.
 const SUBMIT_SETTLE: Duration = Duration::from_secs(1);
+// How long one wait for Codex after text was written may last while the screen gives no
+// progress, so that the caller is not left without an answer until the request deadline
+// (#500). 345 launches recorded on one Windows PC (2026-10-18 to 2026-12-17) were bound
+// within 34 s of the provider's spawn, which includes every step before the Return.
+const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+// Between two looks at the screen while the binding is overdue, and the longest one look lasts.
+const OVERDUE_POLL: Duration = Duration::from_secs(5);
 const RECOVERY: &str = "Check tabcli result <session> and the surface. Only if the entire draft remains in the composer with no dialog or running turn, consider pressing Enter once. Otherwise close the session or diagnose with doctor. TAB resends neither text nor Return.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -304,7 +311,7 @@ trait Input {
     fn now(&mut self) -> Instant;
     fn sleep(&mut self, duration: Duration);
     fn current(&mut self) -> Result<()>;
-    fn screen(&mut self) -> Result<String>;
+    fn screen(&mut self, until: Instant) -> Result<String>;
     fn text(&mut self, text: &str) -> std::result::Result<usize, Failure>;
     fn submit(&mut self, screen: &str) -> Result<bool>;
     fn bound(&mut self) -> Result<bool>;
@@ -319,6 +326,12 @@ fn check(io: &mut impl Input, deadline: Instant) -> Result<()> {
 fn wait(io: &mut impl Input, deadline: Instant) {
     let remaining = deadline.saturating_duration_since(io.now());
     io.sleep(POLL.min(remaining));
+}
+// This long from now, but never past the request deadline.
+fn until(io: &mut impl Input, limit: Duration, deadline: Instant) -> Instant {
+    io.now()
+        .checked_add(limit)
+        .map_or(deadline, |at| at.min(deadline))
 }
 // What a parse shows without its content: the class `classification` reports.
 fn composer_class(parsed: &std::result::Result<Vec<Segment>, Ambiguous>) -> String {
@@ -356,10 +369,25 @@ fn draft_summary(parsed: &std::result::Result<Vec<Segment>, Ambiguous>, tail: &s
         if marker { "ends" } else { "does not end" }
     )
 }
+// FIFO processing makes the final rendered marker the completion
+// evidence. A merged tail has only cardinality evidence, not identity.
+fn complete(segments: &[Segment], expected: &str, tail: &str) -> bool {
+    match segments.last() {
+        Some(Segment::Inline(last)) => last == tail,
+        Some(Segment::Placeholder(_)) => observe(segments, expected) == Observation::Complete,
+        None => false,
+    }
+}
 // A read that showed the complete draft, and when that read returned.
 struct Accepted {
     screen: String,
     read_at: Instant,
+}
+fn incomplete_draft(observed: &str) -> String {
+    format!(
+        "the complete draft was not observed within {} seconds; no Return was sent; paste observation: {observed}",
+        ANSWER_LIMIT.as_secs()
+    )
 }
 fn applied(
     io: &mut impl Input,
@@ -369,34 +397,36 @@ fn applied(
     workspace: &Path,
 ) -> Result<Accepted> {
     let mut observed = "unreadable: no screen observed".to_owned();
+    let limit = until(io, ANSWER_LIMIT, deadline);
     loop {
         check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
-        let screen = io.screen();
+        // The limit ends the observation at a read it refused or cut short, and after one that
+        // outlasted it, whatever that one shows.
+        let screen = io.screen(limit);
+        let read_at = io.now();
         // A blocking read cannot extend the request budget or authorize a stale claim.
         let screen = match screen {
             Ok(s) => s,
+            Err(_) if read_at >= limit && read_at < deadline => {
+                bail!("{}", incomplete_draft(&observed));
+            }
             Err(e) => {
                 bail!("unreadable composer: {e}");
             }
         };
-        let read_at = io.now();
         if overlay(&screen, tail, workspace) == Overlay::Blocked {
             bail!("blocked composer: dialog or hook-review picker; no further input");
         }
         let parsed = composer_segments(&screen, tail, workspace);
         observed = draft_summary(&parsed, tail);
         check(io, deadline).with_context(|| format!("paste observation: {observed}"))?;
-        // FIFO processing makes the final rendered marker the completion
-        // evidence. A merged tail has only cardinality evidence, not identity.
-        let complete = parsed.is_ok_and(|segments| match segments.last() {
-            Some(Segment::Inline(last)) => last == tail,
-            Some(Segment::Placeholder(_)) => observe(&segments, expected) == Observation::Complete,
-            None => false,
-        });
-        if complete {
+        if read_at >= limit {
+            bail!("{}", incomplete_draft(&observed));
+        }
+        if parsed.is_ok_and(|segments| complete(&segments, expected, tail)) {
             return Ok(Accepted { screen, read_at });
         }
-        wait(io, deadline);
+        wait(io, limit);
     }
 }
 // Wait until SUBMIT_SETTLE after the first complete read returned, checking the claim, the
@@ -413,11 +443,63 @@ fn settle(io: &mut impl Input, deadline: Instant, first: &Accepted) -> Result<()
         io.sleep(remaining.min(deadline.saturating_duration_since(now)));
     }
 }
+// The screen from its last column-zero `› ` row on. After a Return, Codex can draw the framed
+// prompt in the history too, above the composer (a refused turn puts it back there), so the first
+// such row is not always the composer.
+fn last_prompt_row(screen: &str) -> &str {
+    let start = screen
+        .rmatch_indices("› ")
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || screen.as_bytes()[at - 1] == b'\n');
+    &screen[start.unwrap_or(0)..]
+}
+// Whether the rows below the claim marker are the composer's own: its status row, which holds
+// the workspace among other ` · ` fields or is a known footer, and at most one row of hints or
+// notices under it, all indented. Below the framed prompt in the history Codex draws a
+// column-zero row (its working indicator, a message, the composer) or a form, whose title,
+// question, input and hints are more rows than that.
+fn composer_rows_below(screen: &str, tail: &str, workspace: &Path) -> bool {
+    let below: Vec<_> = screen
+        .lines()
+        .map(str::trim_end)
+        .skip_while(|row| row.trim_start_matches("› ").trim_start() != tail)
+        .skip(1)
+        .filter(|row| !row.is_empty())
+        .collect();
+    let workspace_field = |row: &str| {
+        row.contains(" · ")
+            && row.trim().split(" · ").any(|field| {
+                normalized_workspace(field) == normalized_workspace(&workspace.to_string_lossy())
+            })
+    };
+    below.len() <= 2
+        && below.iter().all(|row| row.starts_with("  "))
+        && below
+            .first()
+            .is_some_and(|row| footer(row, workspace) || workspace_field(row))
+}
+// Whether a screen read after the Return shows that no turn runs: the composer holds the
+// complete draft, or a dialog covers it. Anything else, a failed read included, proves nothing:
+// a running turn draws the framed prompt in the history, above the composer or above a form that
+// took its place. A draft whose marker is inside a placeholder gives no such evidence either.
+fn return_not_taken(screen: &Result<String>, expected: &str, tail: &str, workspace: &Path) -> bool {
+    screen.as_ref().is_ok_and(|screen| {
+        let composer = last_prompt_row(screen);
+        overlay(screen, tail, workspace) == Overlay::Blocked
+            || (composer_rows_below(composer, tail, workspace)
+                && composer_segments(composer, tail, workspace)
+                    .is_ok_and(|segments| complete(&segments, expected, tail)))
+    })
+}
 fn classification(screen: Result<String>, tail: &str, workspace: &Path) -> String {
     match screen {
         Err(error) => format!("unreadable ({error})"),
         Ok(screen) if overlay(&screen, tail, workspace) == Overlay::Blocked => "blocked".into(),
-        Ok(screen) => composer_class(&composer_segments(&screen, tail, workspace)),
+        Ok(screen) => composer_class(&composer_segments(
+            last_prompt_row(&screen),
+            tail,
+            workspace,
+        )),
     }
 }
 fn run(
@@ -464,22 +546,44 @@ fn run(
         if !io.submit(&fresh.screen)? {
             bail!("composer changed before guarded submission");
         }
+        // The class of the screen that showed the Return was not taken.
+        let mut not_taken = None;
         let binding_result = (|| -> Result<()> {
             check(io, deadline)?;
+            let mut look = until(io, ANSWER_LIMIT, deadline);
             loop {
                 let bound = io.bound()?;
                 check(io, deadline)?;
                 if bound {
                     return Ok(());
                 }
+                // The binding was read again after the screen that decides this.
+                if not_taken.is_some() {
+                    bail!(
+                        "Codex started no turn within {} seconds of the Return",
+                        ANSWER_LIMIT.as_secs()
+                    );
+                }
+                if io.now() >= look {
+                    look = until(io, OVERDUE_POLL, deadline);
+                    let screen = io.screen(look);
+                    not_taken = return_not_taken(&screen, prompt, tail, workspace)
+                        .then(|| classification(screen, tail, workspace));
+                    check(io, deadline)?;
+                    continue;
+                }
                 wait(io, deadline);
                 check(io, deadline)?;
             }
         })();
         binding_result.map_err(|error| {
-            // Diagnostic only. The bounded reader may refuse an expired deadline;
+            // Diagnostic only. The screen that decided is not read again: a binding could
+            // arrive meanwhile. Otherwise the bounded reader may refuse an expired deadline;
             // report unreadable rather than pretending the last draft is still there.
-            let state = classification(io.screen(), tail, workspace);
+            let state = not_taken.unwrap_or_else(|| {
+                let until = until(io, OVERDUE_POLL, deadline);
+                classification(io.screen(until), tail, workspace)
+            });
             anyhow::anyhow!("no claim binding observed: {error:#}; final composer: {state}")
         })
     })();
@@ -505,8 +609,9 @@ impl<H: console_control::HelperProcess> Input for Console<'_, H> {
         super::check_input_claim(self.claim)
     }
 
-    fn screen(&mut self) -> Result<String> {
-        self.client.read_screen(self.session, self.deadline)
+    fn screen(&mut self, until: Instant) -> Result<String> {
+        self.client
+            .read_screen(self.session, until.min(self.deadline))
     }
     fn text(&mut self, text: &str) -> std::result::Result<usize, Failure> {
         let file = (|| -> Result<_> {

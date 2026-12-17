@@ -8,6 +8,21 @@ pub(super) fn contains_hook_review_label(screen: &str) -> bool {
     screen.contains(REVIEW_HOOKS) || screen.contains(TRUST_ALL_AND_CONTINUE)
 }
 
+// Codex's sign-in menu, as 0.178.0 draws it before any composer when it has no usable login
+// (2026-12-17, Windows, an empty CODEX_HOME). `> ` marks the selected option, not a composer.
+// Both first options and the key hint must be rows of their own.
+pub(super) fn is_sign_in_menu(screen: &str) -> bool {
+    let has = |label: &str| {
+        screen
+            .lines()
+            .map(str::trim)
+            .any(|row| row.strip_prefix("> ").unwrap_or(row) == label)
+    };
+    has("1. Sign in with ChatGPT")
+        && has("2. Sign in with Device Code")
+        && has("Press enter to continue")
+}
+
 // Draft lexemes are used only by the Windows paste route and its portable tests.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) fn numbered_label(text: &str) -> Option<&str> {

@@ -798,16 +798,16 @@ pub(in crate::native) fn console_control(
                 .checked_add(timeout)
                 .context("Windows console dialog timeout is too large")?;
             let payload = crate::native::session::RecordReader::at(&path).raw_bytes()?;
-            dispatch_attached_input(
+            dispatch_attached_dialog(
                 records.directory,
                 &payload,
-                AttachedInput::Dialog { deadline },
-                attached_screen,
-                |chunk| {
-                    let handle = open_console_input(GENERIC_WRITE)?;
-                    write_console_chunk(handle.as_raw_handle(), chunk)
+                deadline,
+                || {
+                    open_console_input(GENERIC_WRITE)
+                        .context("failed to open managed Windows console input")
                 },
-                || unreachable!("dialog has no drain"),
+                attached_screen,
+                |handle, chunk| write_console_chunk(handle.as_raw_handle(), chunk),
                 &mut std::io::stdout().lock(),
                 &mut SystemClock,
             )
@@ -1420,6 +1420,33 @@ fn wait_for_console_process_exit(process: &OwnedHandle) -> Result<()> {
             .context("could not wait for managed Windows console exit"),
         other => bail!("unexpected Windows console exit wait result {other}"),
     }
+}
+
+// Opens the console input before the dispatch, as `dispatch_attached_send` does: an open that
+// outlasts the expiry is then seen by the claim and expiry check under the lock, right before
+// the key is written.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::native) fn dispatch_attached_dialog<H>(
+    directory: &Path,
+    payload: &[u8],
+    deadline: Instant,
+    open: impl FnOnce() -> Result<H>,
+    screen: impl FnOnce() -> Result<String>,
+    mut write: impl FnMut(&H, &[INPUT_RECORD]) -> Result<u32>,
+    output: &mut impl std::io::Write,
+    clock: &mut impl Clock,
+) -> Result<()> {
+    let handle = open()?;
+    dispatch_attached_input(
+        directory,
+        payload,
+        AttachedInput::Dialog { deadline },
+        screen,
+        |chunk| write(&handle, chunk),
+        || unreachable!("dialog has no drain"),
+        output,
+        clock,
+    )
 }
 
 pub(in crate::native) fn dispatch_attached_send<H>(
