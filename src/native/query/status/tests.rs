@@ -891,3 +891,29 @@ fn attention(
         .map(AttentionFlag::name)
         .collect()
 }
+
+#[test]
+fn the_default_view_drops_a_closed_session_without_a_snapshot() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("session-closed");
+    fs::create_dir_all(directory.join("events")).unwrap();
+    session::test_support::lifecycle::write_test_manifest(&directory);
+    let closed =
+        json!({"state":"closed","generation":2,"updated_unix_ms":5,"error":null,"exit_code":null});
+    write_json_atomic(&directory.join("closed.json"), &closed).unwrap();
+    write_json_atomic(&directory.join("status.json"), &closed).unwrap();
+    let with_closed = parse_options(&["--all-workspaces".to_owned(), "--all".to_owned()]).unwrap();
+    for (request, snapshots, listed) in [(all(), 0, 0), (with_closed, 1, 1)] {
+        let attempts = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&attempts);
+        let value = with_snapshot_hook(
+            move |_| counted.set(counted.get() + 1),
+            || value_in(root.path(), &request, SEARCH_TIME_BUDGET).unwrap(),
+        );
+        assert_eq!(value["scanned"], json!({"sessions":1,"listed":listed}));
+        assert_eq!(value["incomplete"], false);
+        assert_eq!(attempts.get(), snapshots);
+    }
+}

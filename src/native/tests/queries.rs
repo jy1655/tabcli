@@ -603,7 +603,13 @@ fn enumeration_faults_keep_search_and_listing_error_policies() {
             with_entries(kind(id), || sessions_in_read_only(root.path(), &listing)).unwrap_err();
         assert_eq!(error.to_string(), "kind fault");
         let error = with_entries(kind(id), || prune_closed_sessions(root.path(), 0)).unwrap_err();
-        assert_eq!(error.to_string(), "kind fault");
+        // A session's own fault is reported with its id; an invalid name stops the run.
+        let expected = if id == "invalid" {
+            "kind fault".to_owned()
+        } else {
+            format!("failed to read the file type of session entry {id}")
+        };
+        assert_eq!(error.to_string(), expected);
     }
     let error = with_entries(vec![Err(std::io::Error::other("entry fault"))], || {
         query::search::search_value_in(root.path(), &search)

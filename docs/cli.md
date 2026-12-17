@@ -554,8 +554,11 @@ sorts ascending by id; `updated` sorts newest first, breaking ties by id.
 
 **The public command is not read-only.** For sessions matching workspace and provider, it attempts
 publication of recorded completions, completion of interrupted closes, and repair of sessions whose
-owner died before reading their state. The state filter is applied afterward. The internal read-only
-listing is not a public flag. Use `status`, `inspect`, `result`, or `search` when records must not change.
+owner died before reading their state. A session whose close is settled and cleaned up needs none of
+this and is only read. A session whose lifecycle lock another process holds is listed from its
+records as they are, without waiting for the lock. The state filter is applied afterward. The
+internal read-only listing is not a public flag. Use `status`, `inspect`, `result`, or `search`
+when records must not change.
 Each row also carries `origin` and `origin_observation`, read the same way as in `status`. That
 reading only observes: it runs after the repair above and changes no record. A copied origin can
 show a recorded end, but its owner supplies no local liveness verdict.
@@ -1826,14 +1829,21 @@ Both the close tombstone and status must say `closed` and be at or before the re
 Active capabilities prevent pruning. A local owner can block pruning only while the records provide no evidence of a copy. Invalid, unsafe, or ineligible entries are
 skipped; pruning never closes a running session to make it eligible.
 
-Human output says `pruned SESSION` per removal and gives a count, or `no eligible closed TAB
-sessions`. JSON has `ok`, `closed_before_days`, and `pruned`.
+Human output says `pruned SESSION` per removal and `failed SESSION: REASON` per session it could not
+remove, then gives a count, or says `no eligible closed TAB sessions`. JSON has `ok`,
+`closed_before_days`, and `pruned`, and `failed` (objects with `session` and `error`) when a
+session could not be removed.
 
-No eligible sessions is success. Invalid retention, missing acknowledgement, and I/O or owner
-inspection errors can fail. Correct the retention value or include `--explicit` only when you intend
-to delete the records. For an I/O or owner error, inspect the named session before retrying. Removal
-is per directory; a later failure does not undo earlier removals. Preserve any results you need
-before pruning.
+No eligible sessions is success. Invalid retention, missing acknowledgement and I/O errors can fail
+the command. Correct the retention value or include `--explicit` only when you intend to delete the
+records. An unreadable or malformed native owner record or an unverified native owner blocks pruning
+of that session without adding it to `failed`. TAB skips a session if it cannot read the manifest
+contents, close tombstone or status. Removal is per directory: if TAB cannot determine the type of
+an entry named like a session, inspect the manifest's file type, resolve or recheck the session
+directory, or remove the directory, it reports the session under `failed`, continues with
+remaining entries and exits nonzero with `ok: false`. An error reading the state
+root itself ends the run, after reporting any removals made before it. Inspect the named session
+before retrying. Preserve any results you need before pruning.
 
 ## close-session
 

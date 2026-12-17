@@ -140,6 +140,36 @@ impl TurnClaimLock {
     }
 }
 
+thread_local! {
+    static WITHOUT_LIFECYCLE_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A lifecycle lock that [`without_lifecycle_wait`] found held by another holder.
+#[derive(Debug)]
+pub(in crate::native) struct LifecycleBusy;
+
+impl std::fmt::Display for LifecycleBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("another process holds the session's turn claim lifecycle lock")
+    }
+}
+
+impl std::error::Error for LifecycleBusy {}
+
+/// Runs `run` with each lifecycle lock this thread takes tried once: a lock another holder
+/// has fails at once, before the step it guards, instead of waiting for it. Only the
+/// `sessions` listing uses it; it leaves a busy session to its holder.
+pub(in crate::native) fn without_lifecycle_wait<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WITHOUT_LIFECYCLE_WAIT.with(|slot| slot.set(self.0));
+        }
+    }
+    let _reset = Reset(WITHOUT_LIFECYCLE_WAIT.with(|slot| slot.replace(true)));
+    run()
+}
+
 pub(in crate::native) fn lock_turn_claim(path: &Path) -> Result<TurnClaimLock> {
     let lock_path = path.with_file_name(TURN_CLAIM_LOCK_FILE);
     let file = OpenOptions::new()
@@ -150,6 +180,17 @@ pub(in crate::native) fn lock_turn_claim(path: &Path) -> Result<TurnClaimLock> {
         .open(&lock_path)
         .with_context(|| format!("failed to open {}", lock_path.display()))?;
     set_private_file_permissions(&file)?;
+    if WITHOUT_LIFECYCLE_WAIT.with(std::cell::Cell::get) {
+        #[cfg(test)]
+        close_io_test::at(close_io_test::Point::BeforeLock("turn claim lifecycle"));
+        match file.try_lock() {
+            Ok(()) => return Ok(TurnClaimLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(LifecycleBusy.into()),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("failed to lock native turn claim lifecycle");
+            }
+        }
+    }
     lock_for_close_or_block(&file, "turn claim lifecycle")?;
     Ok(TurnClaimLock { _file: file })
 }
