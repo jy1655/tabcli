@@ -43,8 +43,6 @@ pub(super) struct TurnRun<'a> {
     pub(super) output: Output,
     /// Fields added to the success rendering (reopen's `source_session`, `resumed_from`).
     pub(super) extra: &'a ResultExtra,
-    /// Events already present when the Claim was taken; the wait looks past them.
-    pub(super) baseline: usize,
 }
 
 /// Production initial-turn run: takes the initial Transport selected by surface admission
@@ -108,7 +106,6 @@ pub(super) fn run_with(
         timing,
         output,
         extra,
-        baseline,
     } = run;
     let claim_token = claim.token().to_owned();
     let receipt = claim.receipt().clone();
@@ -169,11 +166,14 @@ pub(super) fn run_with(
             name,
             timing.deadline,
         ),
-        None => turn::wait(
+        None => turn::wait_for_request(
         &Store::open_unchecked(facts.directory),
-        *baseline,
-        delivered.correlation_id.as_deref(),
-        Some(&claim_token),
+        facts.id,
+        &turn::HeldRequest {
+            event_file: &receipt.event_file,
+            turn_id: delivered.correlation_id.as_deref(),
+        },
+        &claim_token,
         timing.deadline,
         timing.requested,
         &mut || {

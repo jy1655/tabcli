@@ -29,7 +29,8 @@ fn run_fixture<'a>(
     timing: Timing,
     output: Output,
     extra: &'a ResultExtra,
-    baseline: usize,
+    // The Claim's event count, which the run does not read.
+    _baseline: usize,
 ) -> TurnRun<'a> {
     TurnRun {
         facts: SessionFacts {
@@ -42,7 +43,6 @@ fn run_fixture<'a>(
         timing,
         output,
         extra,
-        baseline,
     }
 }
 
@@ -1094,9 +1094,8 @@ fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
     let (f, follow_reads) = signed_out_fixture("tmux", Duration::from_secs(60), |_| {
         Ok(sign_in(SIGN_IN_TMUX))
     });
-    let (claim, baseline) = f.claim_ready();
-    let mut run = codex_run(&f, Instant::now() + LOOK * 2, false, &extra);
-    run.baseline = baseline;
+    let (claim, _) = f.claim_ready();
+    let run = codex_run(&f, Instant::now() + LOOK * 2, false, &extra);
     let follow = run_with(
         &mut report(),
         claim,
@@ -1541,4 +1540,830 @@ fn a_converted_send_converges_a_journal_left_behind_before_reading_its_result() 
     assert_eq!(hooked, [false; 0]);
     outcome.unwrap();
     assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
+}
+
+/// Another process's hold on the session's lifecycle lock, or with `status` its status lock,
+/// taken on request from a thread of its own. A wait that cannot return while the lock is held
+/// gets it back after a minute.
+struct Holder {
+    take: std::sync::mpsc::Sender<()>,
+    held: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+    thread: std::thread::JoinHandle<bool>,
+}
+
+impl Holder {
+    fn new(dir: &Path) -> std::rc::Rc<Self> {
+        Self::holding(dir, false)
+    }
+    fn holding(dir: &Path, status: bool) -> std::rc::Rc<Self> {
+        use std::sync::mpsc::channel;
+        let dir = dir.to_owned();
+        let (take, take_asked) = channel();
+        let (now_held, held) = channel();
+        let (release, release_asked) = channel();
+        let (now_released, released) = channel();
+        let thread = std::thread::spawn(move || {
+            if take_asked.recv().is_err() {
+                return false;
+            }
+            let store = Store::open_unchecked(&dir);
+            let lock: Box<dyn std::any::Any> = if status {
+                Box::new(store.lock_status().unwrap())
+            } else {
+                Box::new(store.lock().unwrap())
+            };
+            now_held.send(()).unwrap();
+            let asked = release_asked.recv_timeout(Duration::from_secs(60)).is_ok();
+            drop(lock);
+            let _ = now_released.send(());
+            asked
+        });
+        std::rc::Rc::new(Self {
+            take,
+            held,
+            release,
+            released,
+            thread,
+        })
+    }
+    fn take(&self) {
+        self.take.send(()).unwrap();
+        self.held.recv().unwrap();
+    }
+    fn release(&self) {
+        let _ = self.release.send(());
+        let _ = self.released.recv();
+    }
+    /// Whether the lock was released on request, not by the watchdog.
+    fn join(self: std::rc::Rc<Self>) -> bool {
+        let _ = self.release.send(());
+        let this = std::rc::Rc::into_inner(self).expect("the holder is shared no more");
+        this.thread.join().unwrap()
+    }
+}
+
+/// When the fake sends: journal the Claim's completion as "new" without publishing it, as a
+/// completer that stopped before recovery leaves it, and let `holder` take the lifecycle lock.
+fn journal_and_hold_on_send(
+    f: &Fixture,
+    receipt: &requests::Receipt,
+    holder: &std::rc::Rc<Holder>,
+) {
+    let dir = f.store.directory().to_owned();
+    let receipt = receipt.clone();
+    let holder = holder.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        let event = crate::native::session::schema::SessionEvent {
+            cancelled: false,
+            provider: "pi".into(),
+            message: "new".into(),
+            error: None,
+            provider_session_id: Some("pi-session".into()),
+            turn_id: Some("correlation".into()),
+            created_unix_ms: Some(1),
+            provenance: None,
+            usage: None,
+            usage_error: None,
+        };
+        let mut pending =
+            turn::PendingTurnCompletion::new(&receipt.claim_token, event, None).unwrap();
+        pending.event_file = receipt.event_file.clone();
+        Store::open_unchecked(&dir)
+            .write_completion(&pending)
+            .unwrap();
+        holder.take();
+    }));
+}
+
+fn follow_up_run(f: &Fixture, claim: turn::Claim, run: &TurnRun<'_>) -> Result<()> {
+    run_with(
+        &mut report(),
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        run,
+        |_| unreachable!("delivery succeeded"),
+        &f.fake,
+        &f.checks,
+    )
+}
+
+// The attached wait's convergence waits for a lifecycle lock only until the request's
+// deadline: a holder that keeps it longer ends the wait as a timeout, with the Claim, the
+// journal and the status as they were.
+#[test]
+fn an_attached_wait_ends_at_its_deadline_while_another_holder_keeps_the_lifecycle_lock() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let token = claim.token().to_owned();
+    let holder = Holder::new(f.store.directory());
+    journal_and_hold_on_send(&f, claim.receipt(), &holder);
+    let extra = ResultExtra::new();
+    let requested = Duration::from_secs(2);
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now() + requested,
+            requested,
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let outcome = follow_up_run(&f, claim, &run);
+    assert!(
+        holder.join(),
+        "the wait returned only once the watchdog released the lock"
+    );
+    let error = outcome.unwrap_err();
+    assert!(
+        format!("{error:#}").ends_with(": timed out after 2 seconds"),
+        "{error:#}"
+    );
+    assert_eq!(
+        crate::native::failure_kind::classify(&error),
+        Some(crate::native::failure_kind::FailureKind::TimedOut)
+    );
+    assert_eq!(
+        turn::current_claim_token(&f.store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert!(f.store.record(CoreRecord::Completion).present().unwrap());
+    assert_eq!(f.store.status().unwrap().state, SessionState::Working);
+    assert!(f.store.closed_if_present().unwrap().is_none());
+}
+
+// A holder that releases the lock before the deadline: the round that waited for it
+// converges the journal and returns its result, without a second round.
+#[test]
+fn an_attached_wait_converges_in_the_round_whose_lock_the_holder_released() {
+    use crate::native::session::primitives::close_io_test::{Point, during};
+    const CHILD: &str = "AGENT_BRIDGE_TURN_RUN_RELEASED_LOCK_FIXTURE";
+    if std::env::var_os(CHILD).is_some() {
+        let f = Fixture::new();
+        let (claim, baseline) = f.claim_ready();
+        let holder = Holder::new(f.store.directory());
+        journal_and_hold_on_send(&f, claim.receipt(), &holder);
+        let extra = ResultExtra::new();
+        let run = run_fixture(&f, timing(), waiting_json(), &extra, baseline);
+        let sent = std::rc::Rc::new(std::cell::Cell::new(false));
+        let lifecycle_locks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (hook_holder, hook_sent, hook_locks) =
+            (holder.clone(), sent.clone(), lifecycle_locks.clone());
+        let hook = move |point| match point {
+            Point::BeforeLock("turn claim lifecycle") if hook_sent.get() => {
+                hook_locks.set(hook_locks.get() + 1);
+            }
+            Point::WouldBlock("turn claim lifecycle") => hook_holder.release(),
+            Point::LockRetryIn(step) => assert!(
+                !step.is_zero() && step <= Duration::from_millis(5),
+                "{step:?}"
+            ),
+            _ => {}
+        };
+        let calls = f.fake.on_send.borrow_mut().take().unwrap();
+        let mark = sent.clone();
+        *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+            calls();
+            mark.set(true);
+        }));
+        println!("SECTION_BEGIN released");
+        during(hook, || follow_up_run(&f, claim, &run)).unwrap();
+        println!("SECTION_END");
+        assert!(
+            holder.join(),
+            "the wait returned only once the watchdog released the lock"
+        );
+        assert_eq!(lifecycle_locks.get(), 1, "the result took a second round");
+        assert!(turn::current_claim_token(&f.store).unwrap().is_none());
+        assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
+        return;
+    }
+    let sections = capture(
+        "an_attached_wait_converges_in_the_round_whose_lock_the_holder_released",
+        CHILD,
+    );
+    let value = section_json(&sections, "released");
+    assert_eq!(value["request_state"], "completed");
+    assert_eq!(value["result"], "new");
+}
+
+// A recovery lock that stayed busy until the deadline is no journal damage: Repair returns at
+// once instead of settling the dead owner's session on it, even when the lock is free again
+// by the time Repair would settle.
+#[test]
+fn a_busy_recovery_lock_grants_the_attached_wait_no_repair() {
+    use crate::native::session::primitives::close_io_test::{Point, during};
+    use crate::native::terminal::ownership::NativeSessionOwner;
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let token = claim.token().to_owned();
+    f.store
+        .write_owner(&NativeSessionOwner {
+            pid: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    let holder = Holder::new(f.store.directory());
+    journal_and_hold_on_send(&f, claim.receipt(), &holder);
+    let extra = ResultExtra::new();
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+            requested: Duration::from_secs(7),
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let hook_holder = holder.clone();
+    let hook = move |point| {
+        if point == Point::WouldBlock("turn claim lifecycle") {
+            hook_holder.release();
+        }
+    };
+    let outcome = during(hook, || follow_up_run(&f, claim, &run));
+    assert!(
+        holder.join(),
+        "the wait returned only once the watchdog released the lock"
+    );
+    assert!(outcome.is_err());
+    assert!(f.store.closed_if_present().unwrap().is_none());
+    assert_eq!(f.store.status().unwrap().state, SessionState::Working);
+    assert_eq!(
+        turn::current_claim_token(&f.store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert!(f.store.record(CoreRecord::Completion).present().unwrap());
+}
+
+// No holder: a deadline that passed before the wait still lets each lock be tried once, so
+// the journal of a completion is converged and its result returned.
+#[test]
+fn an_attached_wait_past_its_deadline_still_converges_a_free_lock() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let token = claim.token().to_owned();
+    let receipt = claim.receipt().clone();
+    let dir = f.store.directory().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        complete_for(&dir, &token, "new");
+        let store = Store::open_unchecked(&dir);
+        let event = store.event_strict(&receipt.event_file).unwrap();
+        // The completion's journal before its event, status and release.
+        fs::remove_file(event_path(&dir, &receipt)).unwrap();
+        let mut pending = turn::PendingTurnCompletion::new(&token, event, None).unwrap();
+        pending.event_file = receipt.event_file.clone();
+        store.write_completion(&pending).unwrap();
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(format!("{token}\n").as_bytes())
+            .unwrap();
+    }));
+    let extra = ResultExtra::new();
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+            requested: Duration::from_secs(7),
+        },
+        Output {
+            detach: false,
+            json: true,
+        },
+        &extra,
+        baseline,
+    );
+    follow_up_run(&f, claim, &run).unwrap();
+    assert!(turn::current_claim_token(&f.store).unwrap().is_none());
+    assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
+}
+
+/// The fake's delivery without a correlation, as Codex, Pi and Agy follow-ups are sent.
+struct Uncorrelated<'a>(&'a crate::native::delivery::test_support::Fake);
+
+impl Transport for Uncorrelated<'_> {
+    fn facts(&self) -> delivery::TransportFacts {
+        self.0.facts()
+    }
+    fn prepare(&self, turn: &delivery::TurnContext<'_>) -> Result<delivery::Prepared> {
+        let mut prepared = self.0.prepare(turn)?;
+        prepared.correlation_id = None;
+        Ok(prepared)
+    }
+    fn send(
+        &self,
+        turn: &delivery::TurnContext<'_>,
+        prepared: &delivery::Prepared,
+        file: Option<&Path>,
+    ) -> delivery::Outcome {
+        self.0.send(turn, prepared, file)
+    }
+    fn discard_prepared(
+        &self,
+        turn: &delivery::TurnContext<'_>,
+        prepared: Option<&delivery::Prepared>,
+    ) {
+        self.0.discard_prepared(turn, prepared)
+    }
+}
+
+// An earlier turn's result written while the wall clock stood later: its name sorts after any
+// name this run writes.
+const PRIOR: &str = "event-1999999999999999999-111.json";
+
+/// A follow-up run after the earlier result `PRIOR`, whose completion publishes "new"; with
+/// `damaged`, the receipt cannot be read by then and the completion names the event itself.
+fn follow_up_after_prior(f: &Fixture, correlated: bool, damaged: bool) -> Result<()> {
+    let event = crate::native::session::schema::SessionEvent {
+        cancelled: false,
+        provider: "pi".into(),
+        message: "prior".into(),
+        error: None,
+        provider_session_id: Some("pi-session".into()),
+        turn_id: Some("prior-turn".into()),
+        created_unix_ms: Some(1),
+        provenance: None,
+        usage: None,
+        usage_error: None,
+    };
+    fs::write(
+        f.store.record(CoreRecord::Events).path().join(PRIOR),
+        serde_json::to_vec_pretty(&event).unwrap(),
+    )
+    .unwrap();
+    let (claim, baseline) = f.claim_ready();
+    assert_eq!(baseline, 1);
+    let token = claim.token().to_owned();
+    let dir = f.store.directory().to_owned();
+    let receipt = f
+        .store
+        .record(CoreRecord::Requests)
+        .path()
+        .join(format!("{token}.json"));
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        if damaged {
+            fs::write(&receipt, "invalid").unwrap();
+        }
+        complete_for(&dir, &token, "new");
+    }));
+    let extra = ResultExtra::new();
+    let requested = Duration::from_secs(5);
+    let run = run_fixture(
+        f,
+        Timing {
+            deadline: Instant::now() + requested,
+            requested,
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let uncorrelated = Uncorrelated(&f.fake);
+    let transport: &dyn Transport = if correlated { &f.fake } else { &uncorrelated };
+    run_with(
+        &mut report(),
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        &run,
+        |_| unreachable!("delivery succeeded"),
+        transport,
+        &f.checks,
+    )
+}
+
+/// Runs `test` again as a child that waits for a follow-up after `PRIOR`, and returns the
+/// JSON it printed.
+fn own_result(test: &str, child: &str, correlated: bool) -> serde_json::Value {
+    if std::env::var_os(child).is_some() {
+        let f = Fixture::new();
+        println!("SECTION_BEGIN result");
+        follow_up_after_prior(&f, correlated, false).unwrap();
+        println!("SECTION_END");
+        return serde_json::Value::Null;
+    }
+    section_json(&capture(test, child), "result")
+}
+
+// The answer of a waiting follow-up is the event its receipt named, whatever the order of the
+// event names: with a correlation ...
+#[test]
+fn a_correlated_follow_up_returns_its_own_result_and_never_an_earlier_one() {
+    let value = own_result(
+        "a_correlated_follow_up_returns_its_own_result_and_never_an_earlier_one",
+        "AGENT_BRIDGE_TURN_RUN_HELD_CORRELATED_FIXTURE",
+        true,
+    );
+    if !value.is_null() {
+        assert_eq!(value["result"], "new");
+        assert_eq!(value["turn_id"], "correlation");
+    }
+}
+
+// ... and without one.
+#[test]
+fn an_uncorrelated_follow_up_returns_its_own_result_and_never_an_earlier_one() {
+    let value = own_result(
+        "an_uncorrelated_follow_up_returns_its_own_result_and_never_an_earlier_one",
+        "AGENT_BRIDGE_TURN_RUN_HELD_UNCORRELATED_FIXTURE",
+        false,
+    );
+    if !value.is_null() {
+        assert_eq!(value["result"], "new");
+        assert_eq!(value["turn_id"], "correlation");
+    }
+}
+
+// A completion that could not read the receipt published under a name of its own: the wait
+// cannot tell its result and says how to read the session's results.
+fn assert_unidentified(correlated: bool) {
+    let f = Fixture::new();
+    let error = format!(
+        "{:#}",
+        follow_up_after_prior(&f, correlated, true).unwrap_err()
+    );
+    assert!(
+        error.contains(UNIDENTIFIED)
+            && error.ends_with(&format!(
+                "use `{PUBLIC_COMMAND} result {SESSION} --latest` to read the session's results"
+            )),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_correlated_result_published_under_another_name_cannot_be_identified() {
+    assert_unidentified(true);
+}
+
+#[test]
+fn an_uncorrelated_result_published_under_another_name_cannot_be_identified() {
+    assert_unidentified(false);
+}
+
+const UNIDENTIFIED: &str = ": the request's result cannot be identified: its event ";
+
+// The status lock is bounded like the lifecycle lock: a holder that keeps it past the deadline
+// ends the wait as a timeout. The recovery already wrote the event, but the Claim and the
+// journal stay until a later convergence, once the lock is free, finishes it.
+#[test]
+fn an_attached_wait_ends_at_its_deadline_while_another_holder_keeps_the_status_lock() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let token = claim.token().to_owned();
+    let receipt = claim.receipt().clone();
+    let holder = Holder::holding(f.store.directory(), true);
+    journal_and_hold_on_send(&f, &receipt, &holder);
+    let extra = ResultExtra::new();
+    let requested = Duration::from_secs(2);
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now() + requested,
+            requested,
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let outcome = follow_up_run(&f, claim, &run);
+    assert!(
+        holder.join(),
+        "the wait returned only once the watchdog released the lock"
+    );
+    let error = outcome.unwrap_err();
+    assert_eq!(
+        crate::native::failure_kind::classify(&error),
+        Some(crate::native::failure_kind::FailureKind::TimedOut),
+        "{error:#}"
+    );
+    assert!(event_path(f.store.directory(), &receipt).exists());
+    assert_eq!(
+        turn::current_claim_token(&f.store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert!(f.store.record(CoreRecord::Completion).present().unwrap());
+    f.store.converge().unwrap();
+    assert!(turn::current_claim_token(&f.store).unwrap().is_none());
+    assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
+}
+
+// The receipt names the request's event: when that event is gone, the wait refuses, even when a
+// later request's result is the only event recorded since its Claim.
+#[test]
+fn a_wait_whose_named_event_is_missing_never_answers_with_the_next_request() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let dir = f.store.directory().to_owned();
+    let receipt = claim.receipt().clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        complete_for(&dir, &receipt.claim_token, "new");
+        let store = Store::open_unchecked(&dir);
+        let (next, _) = turn::claim_ready(&store, "session-test", &[]).unwrap();
+        // The next request's delivery began.
+        crate::native::session::update_status(&dir, SessionState::Working, None, None).unwrap();
+        turn::Report::for_claim(&store, FirstPartyCli::Pi, Some(next.token()))
+            .complete("next", Some("pi-session".into()), Some("next-turn".into()))
+            .unwrap();
+        assert!(turn::current_claim_token(&store).unwrap().is_none());
+        assert_eq!(Reader::open_unchecked(&dir).events().unwrap().len(), 2);
+        drop(next);
+        fs::remove_file(event_path(&dir, &receipt)).unwrap();
+    }));
+    let extra = ResultExtra::new();
+    let run = run_fixture(&f, timing(), waiting_json(), &extra, baseline);
+    let error = run_with(
+        &mut report(),
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        &run,
+        |_| unreachable!("delivery succeeded"),
+        &Uncorrelated(&f.fake),
+        &f.checks,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains(UNIDENTIFIED), "{error:#}");
+}
+
+// A correlated wait takes its named event only for its own turn.
+#[test]
+fn a_correlated_wait_refuses_its_named_event_of_another_turn() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let dir = f.store.directory().to_owned();
+    let receipt = claim.receipt().clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        complete_for(&dir, &receipt.claim_token, "new");
+        let path = event_path(&dir, &receipt);
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        fs::write(&path, text.replace("\"correlation\"", "\"other\"")).unwrap();
+    }));
+    let extra = ResultExtra::new();
+    let run = run_fixture(&f, timing(), waiting_json(), &extra, baseline);
+    let error = follow_up_run(&f, claim, &run).unwrap_err();
+    assert!(format!("{error:#}").contains(UNIDENTIFIED), "{error:#}");
+}
+
+// An argument-delivered initial prompt can complete before the run starts: its named event is
+// the answer.
+#[test]
+fn a_launch_argument_result_completed_before_the_run_is_its_answer() {
+    let f = Fixture::new();
+    let claim = launched_claim(&f);
+    complete_for(f.store.directory(), claim.token(), "new");
+    assert!(event_path(f.store.directory(), claim.receipt()).exists());
+    let extra = ResultExtra::new();
+    let run = codex_run(&f, Instant::now() + Duration::from_secs(5), false, &extra);
+    run_launch_argument(&f, claim, &run).unwrap();
+}
+
+// Inside the close budget of a Windows Repair the budget's own lock error stands: the wait
+// does not take it for its own deadline.
+#[cfg(windows)]
+#[test]
+fn a_status_lock_held_through_a_windows_repair_ends_the_wait_with_the_close_error() {
+    use crate::native::terminal::ownership::NativeSessionOwner;
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    f.store
+        .write_owner(&NativeSessionOwner {
+            pid: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    let holder = Holder::holding(f.store.directory(), true);
+    let hold = holder.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || hold.take()));
+    let extra = ResultExtra::new();
+    let requested = Duration::from_secs(2);
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now() + requested,
+            requested,
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let outcome = follow_up_run(&f, claim, &run);
+    assert!(
+        holder.join(),
+        "the wait returned only once the watchdog released the lock"
+    );
+    let error = format!("{:#}", outcome.unwrap_err());
+    assert!(
+        error.contains("another close or turn holds the session's status lock"),
+        "{error}"
+    );
+}
+
+// A session that ended without the request's event leaves the answer to its status.
+#[test]
+fn a_wait_whose_session_ended_without_its_event_reports_the_end() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let dir = f.store.directory().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        let store = Store::open_unchecked(&dir);
+        crate::native::session::update_status(
+            &dir,
+            SessionState::Exited,
+            None,
+            Some("provider exited".into()),
+        )
+        .unwrap();
+        fs::remove_file(store.record(CoreRecord::TurnClaim).path()).unwrap();
+    }));
+    let extra = ResultExtra::new();
+    let run = run_fixture(&f, timing(), waiting_json(), &extra, baseline);
+    let error = follow_up_run(&f, claim, &run).unwrap_err();
+    assert!(
+        format!("{error:#}").ends_with(": provider exited"),
+        "{error:#}"
+    );
+}
+
+/// When the fake sends: publish "new" for the Claim, journal `journal` for the same event when
+/// given, as a completer that stopped before removing its journal leaves it, and let `holder`
+/// take the lifecycle lock.
+fn publish_and_hold_on_send(
+    f: &Fixture,
+    receipt: &requests::Receipt,
+    journal: Option<&'static str>,
+    holder: &std::rc::Rc<Holder>,
+) {
+    let dir = f.store.directory().to_owned();
+    let receipt = receipt.clone();
+    let holder = holder.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        complete_for(&dir, &receipt.claim_token, "new");
+        if let Some(message) = journal {
+            let store = Store::open_unchecked(&dir);
+            let mut event = store.event_strict(&receipt.event_file).unwrap();
+            event.message = message.into();
+            let mut pending =
+                turn::PendingTurnCompletion::new(&receipt.claim_token, event, None).unwrap();
+            pending.event_file = receipt.event_file.clone();
+            store.write_completion(&pending).unwrap();
+        }
+        holder.take();
+    }));
+}
+
+// A round whose convergence a busy lock skipped answers nothing while a completion journal
+// is in place: its event may be one the journal contradicts. Without a journal, the released
+// result is the answer even while the lock stays busy.
+#[test]
+fn a_busy_round_answers_only_without_a_completion_journal() {
+    const CHILD: &str = "AGENT_BRIDGE_TURN_RUN_BUSY_JOURNAL_FIXTURE";
+    if std::env::var_os(CHILD).is_some() {
+        let f = Fixture::new();
+        let (claim, baseline) = f.claim_ready();
+        let holder = Holder::new(f.store.directory());
+        publish_and_hold_on_send(&f, claim.receipt(), None, &holder);
+        let extra = ResultExtra::new();
+        let run = run_fixture(
+            &f,
+            Timing {
+                deadline: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                requested: Duration::from_secs(7),
+            },
+            waiting_json(),
+            &extra,
+            baseline,
+        );
+        println!("SECTION_BEGIN released");
+        let outcome = follow_up_run(&f, claim, &run);
+        println!("SECTION_END");
+        assert!(
+            holder.join(),
+            "the wait returned only once the watchdog released the lock"
+        );
+        outcome.unwrap();
+        return;
+    }
+    let sections = capture(
+        "a_busy_round_answers_only_without_a_completion_journal",
+        CHILD,
+    );
+    assert_eq!(section_json(&sections, "released")["result"], "new");
+
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let holder = Holder::new(f.store.directory());
+    publish_and_hold_on_send(&f, claim.receipt(), Some("old"), &holder);
+    let extra = ResultExtra::new();
+    let requested = Duration::from_secs(2);
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now() + requested,
+            requested,
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let outcome = follow_up_run(&f, claim, &run);
+    assert!(
+        holder.join(),
+        "the wait returned only once the watchdog released the lock"
+    );
+    let error = outcome.unwrap_err();
+    assert_eq!(
+        crate::native::failure_kind::classify(&error),
+        Some(crate::native::failure_kind::FailureKind::TimedOut),
+        "{error:#}"
+    );
+}
+
+// A Claim released between the check of its file and the read of it is released: the wait
+// returns the answer instead of failing on the vanished file.
+#[test]
+fn a_claim_released_while_the_wait_reads_it_leaves_the_answer() {
+    use crate::native::session::primitives::record_check_test;
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let token = claim.token().to_owned();
+    let dir = f.store.directory().to_owned();
+    let claim_file = f.store.record(CoreRecord::TurnClaim).path().to_owned();
+    let sent = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mark = sent.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || mark.set(true)));
+    let completed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done = completed.clone();
+    let hook = move |path: &Path| {
+        // Once, at a read of the Claim outside the lifecycle lock after the send.
+        if sent.get()
+            && !done.get()
+            && path == claim_file
+            && Store::open_unchecked(&dir).try_lock().unwrap().is_some()
+        {
+            done.set(true);
+            complete_for(&dir, &token, "new");
+        }
+    };
+    let extra = ResultExtra::new();
+    let run = run_fixture(&f, timing(), waiting_json(), &extra, baseline);
+    record_check_test::during(hook, || follow_up_run(&f, claim, &run)).unwrap();
+    assert!(completed.get());
+}
+
+// An ended session whose events directory is missing reports its end.
+#[test]
+fn a_wait_whose_session_ended_without_an_events_directory_reports_the_end() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let dir = f.store.directory().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        let store = Store::open_unchecked(&dir);
+        crate::native::session::update_status(
+            &dir,
+            SessionState::Exited,
+            None,
+            Some("provider exited".into()),
+        )
+        .unwrap();
+        fs::remove_file(store.record(CoreRecord::TurnClaim).path()).unwrap();
+        fs::remove_dir(store.record(CoreRecord::Events).path()).unwrap();
+    }));
+    let extra = ResultExtra::new();
+    let run = run_fixture(&f, timing(), waiting_json(), &extra, baseline);
+    let error = follow_up_run(&f, claim, &run).unwrap_err();
+    assert!(
+        format!("{error:#}").ends_with(": provider exited"),
+        "{error:#}"
+    );
+}
+
+// An events path that is not a directory is refused while the Claim is still installed.
+#[test]
+fn a_wait_refuses_an_events_path_that_is_not_a_directory() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let events = f.store.record(CoreRecord::Events).path().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        fs::remove_dir(&events).unwrap();
+        fs::write(&events, "not a directory").unwrap();
+    }));
+    let extra = ResultExtra::new();
+    let requested = Duration::from_secs(2);
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now() + requested,
+            requested,
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let error = follow_up_run(&f, claim, &run).unwrap_err();
+    assert!(
+        format!("{error:#}").ends_with(": events is not a directory"),
+        "{error:#}"
+    );
 }

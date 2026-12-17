@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -11,10 +11,92 @@ use super::durable::set_private_file_permissions;
 use crate::native::session::close;
 use crate::native::session::names::{STATUS_LOCK_FILE, TURN_CLAIM_LOCK_FILE};
 
+/// A lifecycle or status lock that another holder kept past what the scope in force
+/// ([`waiting_until`], [`trying_lifecycle_once`]) allows.
+pub(in crate::native) struct Contended(&'static str);
+
+impl std::fmt::Display for Contended {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "another process holds the session's {} lock",
+            self.0
+        )
+    }
+}
+
+impl std::fmt::Debug for Contended {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.to_string(), formatter)
+    }
+}
+
+impl std::error::Error for Contended {}
+
+/// Whether `error` is a [`Contended`] lock.
+pub(in crate::native) fn contended(error: &anyhow::Error) -> bool {
+    // As `failure_kind` marks: a context at any depth, or a leaf below a foreign source.
+    error.downcast_ref::<Contended>().is_some()
+        || error.chain().any(|cause| cause.is::<Contended>())
+}
+
+const LIFECYCLE: &str = "turn claim lifecycle";
+
+/// How long a lock this thread takes may wait for another holder; blocking when none is set.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// Lifecycle and status locks, outside a close budget: until the deadline, after one try.
+    Until(Instant),
+    /// Lifecycle locks, a close budget included: one try. Status locks keep their default.
+    LifecycleOnce,
+}
+
+thread_local! {
+    static WAIT: std::cell::Cell<Option<Wait>> = const { std::cell::Cell::new(None) };
+}
+
+fn with_wait<T>(wait: Wait, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Wait>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAIT.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(WAIT.with(|slot| slot.replace(Some(wait))));
+    run()
+}
+
+/// Runs `run` with each lifecycle and status lock that this thread takes outside a close
+/// budget waited for only until `deadline`: a lock still held then is [`Contended`]. Each
+/// lock is tried once even after the deadline. Only an attached result wait uses it.
+pub(in crate::native) fn waiting_until<T>(deadline: Instant, run: impl FnOnce() -> T) -> T {
+    with_wait(Wait::Until(deadline), run)
+}
+
+/// Runs `run` with each lifecycle lock this thread takes tried once, inside a close budget
+/// too: a lock another holder has is [`Contended`] at once, before the step it guards. Only
+/// the `sessions` listing uses it; it leaves a busy session to its holder.
+pub(in crate::native) fn trying_lifecycle_once<T>(run: impl FnOnce() -> T) -> T {
+    with_wait(Wait::LifecycleOnce, run)
+}
+
 fn lock_for_close_or_block(file: &File, name: &'static str) -> Result<()> {
     #[cfg(test)]
     close_io_test::at(close_io_test::Point::BeforeLock(name));
+    let wait = WAIT.with(std::cell::Cell::get);
+    if matches!(wait, Some(Wait::LifecycleOnce)) && name == LIFECYCLE {
+        return match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Contended(name).into()),
+            Err(std::fs::TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("failed to lock native {name}"))
+            }
+        };
+    }
     let Some(deadline) = close::budget::deadline() else {
+        if let Some(Wait::Until(deadline)) = wait {
+            return lock_until(file, name, deadline);
+        }
         #[cfg(test)]
         close_io_test::at(close_io_test::Point::BlockingLock);
         return file
@@ -39,6 +121,29 @@ fn lock_for_close_or_block(file: &File, name: &'static str) -> Result<()> {
                 #[cfg(test)]
                 close_io_test::at(close_io_test::Point::WouldBlock(name));
                 thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("failed to lock native {name}"));
+            }
+        }
+    }
+}
+
+fn lock_until(file: &File, name: &'static str, deadline: Instant) -> Result<()> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                close_io_test::at(close_io_test::Point::WouldBlock(name));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Contended(name).into());
+                }
+                let step = remaining.min(Duration::from_millis(5));
+                #[cfg(test)]
+                close_io_test::at(close_io_test::Point::LockRetryIn(step));
+                thread::sleep(step);
             }
             Err(std::fs::TryLockError::Error(error)) => {
                 return Err(error).with_context(|| format!("failed to lock native {name}"));
@@ -140,36 +245,6 @@ impl TurnClaimLock {
     }
 }
 
-thread_local! {
-    static WITHOUT_LIFECYCLE_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A lifecycle lock that [`without_lifecycle_wait`] found held by another holder.
-#[derive(Debug)]
-pub(in crate::native) struct LifecycleBusy;
-
-impl std::fmt::Display for LifecycleBusy {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("another process holds the session's turn claim lifecycle lock")
-    }
-}
-
-impl std::error::Error for LifecycleBusy {}
-
-/// Runs `run` with each lifecycle lock this thread takes tried once: a lock another holder
-/// has fails at once, before the step it guards, instead of waiting for it. Only the
-/// `sessions` listing uses it; it leaves a busy session to its holder.
-pub(in crate::native) fn without_lifecycle_wait<T>(run: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            WITHOUT_LIFECYCLE_WAIT.with(|slot| slot.set(self.0));
-        }
-    }
-    let _reset = Reset(WITHOUT_LIFECYCLE_WAIT.with(|slot| slot.replace(true)));
-    run()
-}
-
 pub(in crate::native) fn lock_turn_claim(path: &Path) -> Result<TurnClaimLock> {
     let lock_path = path.with_file_name(TURN_CLAIM_LOCK_FILE);
     let file = OpenOptions::new()
@@ -180,18 +255,7 @@ pub(in crate::native) fn lock_turn_claim(path: &Path) -> Result<TurnClaimLock> {
         .open(&lock_path)
         .with_context(|| format!("failed to open {}", lock_path.display()))?;
     set_private_file_permissions(&file)?;
-    if WITHOUT_LIFECYCLE_WAIT.with(std::cell::Cell::get) {
-        #[cfg(test)]
-        close_io_test::at(close_io_test::Point::BeforeLock("turn claim lifecycle"));
-        match file.try_lock() {
-            Ok(()) => return Ok(TurnClaimLock { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => return Err(LifecycleBusy.into()),
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(error).context("failed to lock native turn claim lifecycle");
-            }
-        }
-    }
-    lock_for_close_or_block(&file, "turn claim lifecycle")?;
+    lock_for_close_or_block(&file, LIFECYCLE)?;
     Ok(TurnClaimLock { _file: file })
 }
 pub(in crate::native) fn try_lock(directory: &Path) -> Result<Option<TurnClaimLock>> {

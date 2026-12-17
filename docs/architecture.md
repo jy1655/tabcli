@@ -680,6 +680,25 @@ the read by name first converges a journal left behind, only when the lock can b
 (settlement tries once more after it). The claim is kept and the caller gets the uncertainty, or
 the published result, either way.
 
+Each round of an attached `ask`, `tell` or `reopen` result wait first converges the session.
+Outside the close budget that Windows Repair keeps for settling a dead owner, that convergence
+waits for each lifecycle and status lock only until the request's deadline, after trying it at
+least once; inside it, a busy lock fails with the budget's own error, which ends the wait. A lock
+that another holder keeps past the request's deadline ends that convergence without an error;
+Repair does not count it as damage of the completion journal and settles nothing on it, and
+while a completion journal is in place that round gives no answer. The round still checks for
+the request's released result, an ended session, owner failure and any applicable initial
+observation. If none ends the wait, the expired request deadline yields a timeout without
+cancelling the request.
+
+The answer of that wait is the event that the claim's receipt named when the claim was created,
+read once the claim is released, and with a correlation only when that event is of the expected
+turn; the wait reads no other event. Without that answer, an ended session reports its status
+error and another installed claim leaves the wait to its next round (it can time out);
+otherwise the wait fails at once, saying that the result cannot be identified and how to read
+the session's results. A completion that could not read the receipt and named its event itself
+ends there, and its result stays readable through `result`.
+
 Every release of a claim retires it first: under the lifecycle lock an adapter whose own launch
 decision record shows that it installed a component for the session removes the private records
 that would let that component treat the claim as current or act for it, and the claim file is

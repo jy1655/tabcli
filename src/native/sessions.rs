@@ -142,7 +142,7 @@ fn sessions_query(
             // session to that holder: the row is read from the records as they are.
             let store = Store::open_unchecked(&directory);
             if repair && !session::close::close_settled(&store) {
-                let _ = session::primitives::without_lifecycle_wait(|| {
+                let _ = session::primitives::trying_lifecycle_once(|| {
                     session::close::repair_dead_owner(&store)
                 });
             }
@@ -428,7 +428,7 @@ mod tests {
                 }
             },
             || {
-                session::primitives::without_lifecycle_wait(|| {
+                session::primitives::trying_lifecycle_once(|| {
                     session::close::repair_dead_owner_attested_with(&store, |_| {
                         judged.set(true);
                         OwnerAttestation {
@@ -440,11 +440,7 @@ mod tests {
                 })
             },
         );
-        assert!(
-            result
-                .unwrap_err()
-                .is::<session::primitives::LifecycleBusy>()
-        );
+        assert!(session::primitives::contended(&result.unwrap_err()));
         assert!(!judged.get());
         assert!(store.closed_if_present().unwrap().is_none());
         assert_eq!(attempts.get(), 1);

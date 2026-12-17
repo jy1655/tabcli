@@ -2262,7 +2262,6 @@ fn a_result_published_between_two_binding_reads_answers_the_request() {
             json: true,
         },
         extra: &extra,
-        baseline: 0,
     };
     let hooked = std::cell::RefCell::new(Vec::new());
     let outcome = crate::native::turn_run::run_with(

@@ -198,10 +198,10 @@ fn run_case(root: &Path, case: &Case) {
     f.fake.result = case.result;
     f.checks.fail = case.fail;
     let id = f.session_id();
-    let (claim, baseline) = if case.initial {
-        (f.claim(true), 0)
+    let claim = if case.initial {
+        f.claim(true)
     } else {
-        f.claim_ready()
+        f.claim_ready().0
     };
     let extra = Map::new();
     let run = TurnRun {
@@ -221,7 +221,6 @@ fn run_case(root: &Path, case: &Case) {
             json: true,
         },
         extra: &extra,
-        baseline,
     };
     let mut report = TurnReport::new(true, Map::from_iter([("session".into(), json!(id))]));
     let mut gate = |_| Ok(());

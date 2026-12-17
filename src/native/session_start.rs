@@ -765,7 +765,6 @@ impl Start {
                     json: self.options.json,
                 },
                 extra: &result_extra,
-                baseline: 0,
             },
             |undelivered| {
                 let delivery::Undelivered { error, uncertain } = undelivered;
