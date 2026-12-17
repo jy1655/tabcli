@@ -38,10 +38,11 @@
   connection. A missing or refusing socket or a different core id is unknown, never absence;
   only `not_found` from the recorded core proves a terminal gone (addresses are not reused on
   a core). Calls pass no `caller`, so TAB marks nothing seen for another terminal. On the
-  Unix socket a read waits with `poll`, never a receive timeout: macOS refuses one (EINVAL)
-  once the core has closed its end, which lost a reply already received (2026-11-26). It
-  then receives without blocking and, with nothing to receive, waits again until the
-  deadline: Linux reports a queue holding only an urgent byte as readable.
+  Unix socket a read or write waits with `poll`, never a socket timeout: macOS refuses one
+  (EINVAL) once the core has closed its end, which lost a reply already received (2026-11-26).
+  It then receives or sends without blocking and, with nothing done, waits again until the
+  deadline: Linux reports a queue holding only an urgent byte as readable. A send to a core
+  that has closed its end is a request the core stopped reading, unsent.
 - `terminal.run` gets argv `[tabcli, native-herdr-host, <session directory>,
   --launch-command, <script>]`, `no_notify`, `keep: false`, `rm: false`, the
   labels `tabcli-session` and a random `tabcli-launch`, and a random local name
@@ -87,8 +88,8 @@
   the socket peer's uid, which the connection already required to be TAB's; on Windows the
   token user and default owner read from the pipe server's process handle that the user check
   opened and the connection keeps. A connection that cannot name the account leaves the owner
-  and, on Windows, the access list to the host. A refusal names the host's reason and, when
-  TAB's own account would be admitted, how the accounts differ. Observed 2026-11-26 (Windows
+  and, on Windows, the access list to the host. A refusal names the host's reason and, on
+  Windows when TAB's own account would be admitted, how the accounts differ. Observed 2026-11-26 (Windows
   11, hc 0.1.21): an elevated TAB (an administrator's SSH session) gave the session directory
   the Administrators group as owner, which the host of a core that is not elevated refused
   only in the launch log, and the caller timed out after 31.7 s. The caller refuses only what

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{Read, Write},
+    io::Read,
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         io::AsRawFd,
@@ -465,6 +465,49 @@ fn receive_now(stream: &UnixStream, buffer: &mut [u8]) -> std::io::Result<usize>
     usize::try_from(received).map_err(|_| std::io::Error::last_os_error())
 }
 
+/// The write of `Stream::write_before`. Like the read, it waits with poll(2), not a send
+/// timeout: macOS refuses SO_SNDTIMEO with EINVAL once the core has closed its end. The send
+/// itself never blocks: the socket is made non-blocking, because macOS blocks a send larger
+/// than the space left despite MSG_DONTWAIT. A core that has closed its end gives `Ok(0)`, the
+/// peer that stopped reading.
+fn send_before(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> std::io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_NOSIGNAL;
+    // Darwin has no MSG_NOSIGNAL; the Rust runtime ignores SIGPIPE.
+    #[cfg(target_os = "macos")]
+    let flags = 0;
+    stream.set_nonblocking(true)?;
+    loop {
+        if !wait_fd(
+            stream.as_raw_fd(),
+            libc::POLLOUT,
+            super::remaining(deadline)?,
+        )? {
+            continue;
+        }
+        let sent = unsafe {
+            libc::send(
+                stream.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                flags,
+            )
+        };
+        if let Ok(count) = usize::try_from(sent) {
+            return Ok(count);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EPIPE | libc::ECONNRESET) => return Ok(0),
+            _ if matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) => {}
+            _ => return Err(error),
+        }
+    }
+}
+
 fn wait_readable(stream: &UnixStream, timeout: Duration) -> std::io::Result<bool> {
     wait_fd(stream.as_raw_fd(), libc::POLLIN, timeout)
 }
@@ -498,8 +541,7 @@ pub(super) fn wait_fd(
 
 impl Stream for UnixStream {
     fn write_before(&mut self, bytes: &[u8], deadline: Instant) -> std::io::Result<usize> {
-        self.set_write_timeout(Some(super::remaining(deadline)?))?;
-        Write::write(self, bytes)
+        send_before(self, bytes, deadline)
     }
 
     fn read_before(&mut self, buffer: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
