@@ -252,6 +252,10 @@
   off, a launcher the shell cannot run, a transcript TAB cannot observe, and Codex
   below 0.163.0 all still complete through notify), and removing notify needs that
   capability matrix, not an upstream deletion.
+- Notify, the lifecycle hooks, the project-trust override and the reasoning effort all reach
+  Codex through `-c`, which codex-cli 0.178.0's help labels deprecated in favour of a dedicated
+  flag or `config.toml` (read 2026-12-18); none of these keys has a dedicated flag. Replace
+  each `-c` use when Codex announces the option's removal or offers a flag for that key.
 - Injection is decided at launch and recorded in `codex-launch-mode.json`: the recorded
   preflight version must be 0.163.0 or newer and not a prerelease, the state root's
   `codex-lifecycle-hooks` setting on, and the executable path one that cmd.exe and

@@ -53,7 +53,11 @@ pub(super) fn prepare(directory: &Path, windows: bool) -> Result<Vec<OsString>> 
     if !parsed
         .is_some_and(|version| version.pre.is_empty() && version >= semver::Version::new(2, 1, 302))
     {
-        let platform = if windows { "native Windows" } else { "macOS" };
+        let platform = if windows {
+            "native Windows"
+        } else {
+            "macOS and Linux"
+        };
         bail!(
             "{platform} Claude completion requires stable Claude Code 2.1.302 or newer; recorded version: {version}"
         );

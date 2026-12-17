@@ -70,7 +70,9 @@
   silently fall back to terminal input when official messaging is unavailable.
 - New macOS, Linux, and native Windows launches, plus Windows reopens, select `native_v1` completion
   before spawn from the recorded stable Claude version, at least 2.1.302, and load TAB's session-local
-  completion module through Claude's official `--plugin-dir` flag.
+  completion module through Claude's official `--plugin-dir` flag. The mode record's `reason`
+  is `macos_stable_2_1_302_or_newer` for every launch that is not native Windows, Linux
+  included; the value stays so that a launch's existing record matches the one it would write.
   Actual `session.start` readiness is required before input; a version or plugin
   flag is no proof that the module ran. Missing readiness refuses delivery without a
   Stop fallback or a provider trust/policy override. Initial and follow-up prompts use
@@ -181,10 +183,10 @@
   `docs/verification/2026-11-05-macos-340-claude-question-deflection.md`; native Windows, a
   user's own `PreToolUse` hook, and subagent or plugin questions were not run.
 - An absent completion-mode record is a pre-upgrade legacy session, never upgraded from
-  version inference. Its pending Stop completion remains readable, but new tells on both
-  platforms are refused. Windows supports close/reopen recovery. On macOS, inspect the
+  version inference. Its pending Stop completion remains readable, but new tells on every
+  platform are refused. Windows supports close/reopen recovery. On macOS and Linux, inspect the
   result and terminal, close when appropriate, then start a fresh `ask` with needed context;
-  macOS reopen remains unsupported. Pending cleanup checks its request id under the
+  reopen there remains unsupported. Pending cleanup checks its request id under the
   lifecycle lock so an older sender cannot delete a successor's record. The module reports
   through existing native-hook stdin and core Report; at most one identical helper-wire
   repeat is allowed after the helper fails to start or exits nonzero, never another SendMessage.

@@ -94,6 +94,7 @@ impl LaunchMode {
             reason: if windows {
                 "windows_stable_2_1_302_or_newer"
             } else {
+                // Also Linux. `prepare` refuses a recorded mode that differs, so the value stays.
                 "macos_stable_2_1_302_or_newer"
             }
             .into(),

@@ -23,7 +23,8 @@ TAB supports macOS, native Windows, and Linux through a running local Herdr Core
 or tmux 3.2 or later on an absolute `PATH` entry. Linux opens no GUI. Use the returned
 `attach_command` to let the user watch or type in the created terminal; do not
 type into it on the user's behalf. A Linux process inside WSL is not verified.
-Windows needs `pwsh` (PowerShell 7) and a desktop session; `windows-console` is its default terminal.
+Windows needs `pwsh` (PowerShell 7) and a desktop session. SKILL.md says which terminal TAB
+chooses without `--terminal`.
 macOS needs a supported terminal and its automation permissions; see
 [terminals](https://github.com/jy1655/tabcli/blob/main/docs/terminals.md).
 The assistant must be able to launch the supported terminal surface on that machine. On Linux,

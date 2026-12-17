@@ -165,7 +165,6 @@ pub(super) struct ResumedSessionContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(windows, allow(dead_code))]
 pub(super) struct CrossSessionMessageContext<'a> {
     pub(super) bridge_executable: &'a Path,
     pub(super) directory: &'a Path,
