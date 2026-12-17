@@ -665,15 +665,18 @@ claim until completion, failure, or explicit lifecycle action; uncertainty is ne
 blindly repeating delivery. Queue acceptance and terminal-input success are not results.
 A send that an adapter reports uncertain counts as sent when its own request's published
 result already released the claim. Delivery decides this once, for every adapter, after `send`
-returns, from records read under the lifecycle lock taken before the request's deadline and
-released before settlement: the claim file no longer holds the token, no close tombstone
+returns, from records read under the lifecycle lock taken before the request's deadline (read
+before each attempt and once the lock is held) and released before settlement: the claim file no longer holds the token, no close tombstone
 exists, the receipt stored for the token has the request ID and event file of the receipt the
 claim holds, `events/` is a real directory, that event is recorded and readable, and a
 completion journal that names it matches it byte for byte. A failure that a result monitor
 records about itself (`provenance: "monitor_failure"`) says nothing about the prompt and does
 not count; a provider failure correlated to the turn does. The run then reads that event by
 name, not by the event baseline, including a failed one. A lock not taken in time, any other
-missing or replaced claim, or a record that cannot be read leaves the send uncertain.
+missing or replaced claim, or a record that cannot be read leaves the send uncertain. An
+uncertain send settled after the deadline writes `status.error` only when the lifecycle lock is
+free at once; the claim is kept and the caller gets the uncertainty either way. The read by name
+runs the wait's convergence first, bounded by the deadline.
 
 Every release of a claim retires it first: under the lifecycle lock an adapter whose own launch
 decision record shows that it installed a component for the session removes the private records

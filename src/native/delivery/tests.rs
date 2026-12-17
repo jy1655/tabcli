@@ -317,8 +317,7 @@ fn only_an_uncertain_settlement_marks_its_own_context_and_initial_text_is_left_t
                 &f.fake,
                 &f.checks,
             )
-            .err()
-            .unwrap();
+            .unwrap_err();
             assert_eq!(undelivered.uncertain, uncertain, "{surface} {result}");
             assert_eq!(
                 classify(&undelivered.error),
@@ -347,8 +346,7 @@ fn only_an_uncertain_settlement_marks_its_own_context_and_initial_text_is_left_t
                 &f.fake,
                 &f.checks,
             )
-            .err()
-            .unwrap();
+            .unwrap_err();
             assert_eq!(
                 undelivered.uncertain, uncertain,
                 "initial {surface} {result}"
@@ -367,8 +365,7 @@ fn only_an_uncertain_settlement_marks_its_own_context_and_initial_text_is_left_t
         &f.fake,
         &f.checks,
     )
-    .err()
-    .unwrap();
+    .unwrap_err();
     assert!(!undelivered.uncertain);
     assert_eq!(
         format!("{:#}", undelivered.error),
@@ -989,7 +986,7 @@ fn a_lifecycle_lock_held_past_the_deadline_leaves_the_send_uncertain() {
             &dir,
             &token,
             &event_file,
-            Duration::from_secs(2),
+            Duration::from_secs(3),
             false,
         ));
         // The published Result alone, with the claim released, while the lock stays held.
@@ -998,7 +995,8 @@ fn a_lifecycle_lock_held_past_the_deadline_leaves_the_send_uncertain() {
     }));
     let mut context = f.context();
     context.deadline = Instant::now() + Duration::from_millis(500);
-    let error = deliver_with(
+    let started = Instant::now();
+    let undelivered = deliver(
         claim,
         Turn::FollowUp { prompt: "prompt" },
         context,
@@ -1006,6 +1004,93 @@ fn a_lifecycle_lock_held_past_the_deadline_leaves_the_send_uncertain() {
         &f.checks,
     )
     .unwrap_err();
+    // Settlement does not wait for the holder either: the caller is answered near its deadline.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(undelivered.uncertain);
+    let error = undelivered.error;
     assert!(format!("{error:#}").ends_with("send cause"), "{error:#}");
     holder.borrow_mut().take().unwrap().join().unwrap();
+}
+
+/// Publishes the request's own Result when the fake sends, releasing its claim.
+fn complete_on_send(f: &Fixture, claim: &turn::Claim) {
+    let token = claim.token().to_owned();
+    let dir = f.store.directory().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        turn::Report::for_claim(
+            &Store::open_unchecked(&dir),
+            FirstPartyCli::Pi,
+            Some(&token),
+        )
+        .complete("done", None, Some("correlation".into()))
+        .unwrap();
+    }));
+}
+
+// A request whose deadline has passed takes no lock for the evidence, even a free one: the
+// send stays uncertain.
+#[test]
+fn an_expired_request_does_not_count_its_uncertain_send_as_sent() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    complete_on_send(&f, &claim);
+    let mut context = f.context();
+    context.deadline = Instant::now();
+    let undelivered = deliver(
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        context,
+        &f.fake,
+        &f.checks,
+    )
+    .expect_err("an expired request counted its send as sent");
+    assert!(undelivered.uncertain);
+}
+
+// The evidence is read while this process holds the lifecycle lock.
+#[test]
+fn the_evidence_is_read_while_the_lifecycle_lock_is_held() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    complete_on_send(&f, &claim);
+    let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = observed.clone();
+    turn::EVIDENCE_HOOK.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move |store: &Store| {
+            seen.set(Some(store.try_lock().unwrap().is_none()));
+        }))
+    });
+    f.follow(claim).unwrap();
+    assert_eq!(observed.get(), Some(true), "a second lock was taken");
+}
+
+// After the deadline, uncertain settlement writes `status.error` only when the lock is free
+// at once; a free lock still gets the write and the claim is kept.
+#[test]
+fn an_expired_uncertain_send_still_records_its_error_when_the_lock_is_free() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    let mut context = f.context();
+    context.deadline = Instant::now();
+    let undelivered = deliver(
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        context,
+        &f.fake,
+        &f.checks,
+    )
+    .unwrap_err();
+    assert!(undelivered.uncertain);
+    assert_eq!(
+        f.store.status().unwrap().error.as_deref(),
+        Some("send cause")
+    );
+    assert!(turn::current_claim_token(&f.store).unwrap().is_some());
 }

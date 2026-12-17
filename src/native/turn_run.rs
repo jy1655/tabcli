@@ -146,7 +146,11 @@ pub(super) fn run_with(
 
     // A Result that Delivery found answering an uncertain send is read by its event.
     let event = match &delivered.published_event {
-        Some(name) => turn::published_result(&Store::open_unchecked(facts.directory), name),
+        Some(name) => turn::published_result(
+            &Store::open_unchecked(facts.directory),
+            name,
+            timing.deadline,
+        ),
         None => turn::wait(
             &Store::open_unchecked(facts.directory),
             *baseline,

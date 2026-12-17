@@ -438,7 +438,13 @@ pub(in crate::native) fn deliver(
             }))
         }
         Outcome::Uncertain(error) => {
-            let _ = claim.settle_delivery(turn::Delivery::Uncertain(&error));
+            // After the deadline (the evidence lock may have been busy until then) the status
+            // write must not wait for the lock; the caller learns the uncertainty either way.
+            let _ = if Instant::now() >= context.deadline {
+                claim.settle_uncertain_after_deadline(&error).map(|_| ())
+            } else {
+                claim.settle_delivery(turn::Delivery::Uncertain(&error))
+            };
             Err(Undelivered {
                 // Initial Delivery adds no context; the Turn run's hook marks its own.
                 error: if initial {

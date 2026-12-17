@@ -589,26 +589,56 @@ impl Claim {
     /// is the one this Claim holds, `events/` is a real directory, the receipt's event is
     /// recorded, readable and not a monitor's failure about itself, and a completion journal
     /// naming that event matches it byte for byte. The lock is released before this returns.
-    /// A lock not taken by `deadline`, or a record that cannot be read, answers `None`.
+    /// A lock not taken before `deadline`, or a record that cannot be read, answers `None`.
     pub(in crate::native) fn own_published_event(&self, deadline: Instant) -> Option<String> {
         let store = Store::open_unchecked(self.path.parent()?);
         let _lock = lock_before(&store, deadline).ok()??;
+        #[cfg(test)]
+        EVIDENCE_HOOK.with_borrow_mut(|hook| hook.take().map(|hook| hook(&store)));
         own_published_event(&store, &self.token, &self.receipt).unwrap_or(None)
+    }
+
+    /// Uncertain settlement once the request's deadline has passed: the status write
+    /// (`status.error`, token-fenced as in `settle_delivery`) is made only when the lifecycle
+    /// lock is free at once, so a holder cannot keep the caller past its deadline. The Claim is
+    /// kept either way. Returns whether the status was written.
+    pub(in crate::native) fn settle_uncertain_after_deadline(
+        &mut self,
+        error: &anyhow::Error,
+    ) -> Result<bool> {
+        self.retained = true;
+        let directory = self
+            .path
+            .parent()
+            .context("turn claim has no session directory")?;
+        let Some(_lock) = Store::open_unchecked(directory).try_lock()? else {
+            return Ok(false);
+        };
+        let error = terminal_safe_text(&format!("{error:#}"), true);
+        update_status_for_turn_locked(directory, &self.token, SessionState::Working, Some(error))
     }
 }
 
-// The lifecycle lock, polled until `deadline`; `None` when it could not be taken by then.
+// Test builds only: runs once while `own_published_event` holds the lifecycle lock.
+#[cfg(test)]
+pub(in crate::native) type EvidenceHook = Option<Box<dyn FnOnce(&Store)>>;
+#[cfg(test)]
+thread_local! {
+    pub(in crate::native) static EVIDENCE_HOOK: std::cell::RefCell<EvidenceHook> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// The lifecycle lock, polled while the deadline has not passed; `None` when it was not taken
+// before `deadline`. The deadline is read before each attempt and once the lock is held.
 fn lock_before(store: &Store, deadline: Instant) -> Result<Option<session::TurnClaimLock>> {
-    loop {
+    while Instant::now() < deadline {
         if let Some(lock) = store.try_lock()? {
-            return Ok(Some(lock));
+            return Ok((Instant::now() < deadline).then_some(lock));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(None);
-        }
         thread::sleep(remaining.min(Duration::from_millis(5)));
     }
+    Ok(None)
 }
 
 fn own_published_event(
@@ -649,9 +679,16 @@ fn own_published_event(
     )
 }
 
-/// The published event `name`, read as the wait reads a Result: `events/` must be a real
-/// directory, and an event that carries an error is that error.
-pub(in crate::native) fn published_result(reader: &Reader, name: &str) -> Result<SessionEvent> {
+/// The published event `name`, read as the wait reads a Result: after the wait's convergence,
+/// bounded by `deadline`, `events/` must be a real directory, and an event that carries an
+/// error is that error.
+pub(in crate::native) fn published_result(
+    store: &Store,
+    name: &str,
+    deadline: Instant,
+) -> Result<SessionEvent> {
+    store.converge_until(deadline)?;
+    let reader: &Reader = store;
     reader.require_events_directory()?;
     let event = reader.event_strict(name).map_err(anyhow::Error::msg)?;
     if let Some(error) = event.error.as_deref() {

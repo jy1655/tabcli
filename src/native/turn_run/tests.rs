@@ -1030,18 +1030,48 @@ fn reading_a_published_result_by_name_refuses_a_linked_events_directory() {
     complete_for(&dir, &receipt.claim_token, "done");
     drop(claim);
     assert_eq!(
-        turn::published_result(&f.store, &receipt.event_file)
-            .unwrap()
-            .message,
+        turn::published_result(
+            &f.store,
+            &receipt.event_file,
+            Instant::now() + Duration::from_secs(5)
+        )
+        .unwrap()
+        .message,
         "done"
     );
     let events = f.store.record(CoreRecord::Events).path().to_owned();
     let real = dir.join("events-elsewhere");
     fs::rename(&events, &real).unwrap();
     assert!(crate::native::tests::link_directory(&real, &events));
-    let error = turn::published_result(&f.store, &receipt.event_file).unwrap_err();
+    let error = turn::published_result(
+        &f.store,
+        &receipt.event_file,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap_err();
     assert!(
         format!("{error:#}").contains("events directory"),
         "{error:#}"
     );
+}
+
+// The Result read by name goes through the wait's convergence first: a completion journal
+// left after the claim was released is recovered and removed, as the wait does.
+#[test]
+fn a_converted_send_converges_a_journal_left_behind_before_reading_its_result() {
+    let mut f = Fixture::new();
+    let (claim, baseline) = uncertain_claim(&f, false);
+    f.fake.result = "uncertain";
+    let (outcome, hooked) = run_uncertain(&f, false, claim, baseline, |dir, receipt| {
+        complete_for(dir, &receipt.claim_token, "done");
+        let store = Store::open_unchecked(dir);
+        let event = store.event_strict(&receipt.event_file).unwrap();
+        let mut pending =
+            turn::PendingTurnCompletion::new(&receipt.claim_token, event, None).unwrap();
+        pending.event_file = receipt.event_file.clone();
+        store.write_completion(&pending).unwrap();
+    });
+    assert_eq!(hooked, [false; 0]);
+    outcome.unwrap();
+    assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
 }
