@@ -12,7 +12,7 @@ use crate::native::{
     CreatedSession, DEFAULT_TIMEOUT_SECS, NativeCommand, SessionSpec, consent, context,
     create_session, delegation_prompt, delivery, sanitize_title, session_start, terminal, turn_run,
 };
-use agent_bridge::{FirstPartyCli, PUBLIC_COMMAND, checked_deadline_from};
+use agent_bridge::{FirstPartyCli, checked_deadline_from};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -802,14 +802,8 @@ pub(super) fn settle_consent_failure(
     if !undelivered {
         return error;
     }
-    match claim.settle_delivery(turn::Delivery::NotSent(&error)) {
-        Ok(()) => error,
-        // An interrupted settlement can stop at any of its steps, before or after the
-        // event, the status or the Claim release: the records, not this error, say which.
-        Err(refusal) => error.context(format!(
-            "the not-sent settlement did not complete and may or may not have recorded the refusal; read this request's recorded outcome with `{PUBLIC_COMMAND} result` or `{PUBLIC_COMMAND} inspect`: {refusal:#}"
-        )),
-    }
+    let settled = claim.settle_delivery(turn::Delivery::NotSent(&error));
+    delivery::with_refusal_settlement(error, settled)
 }
 
 // What the records say about the provider's version when a start's prompt was not delivered;
