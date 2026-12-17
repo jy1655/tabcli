@@ -13,7 +13,7 @@ The update mode is refused when CI is set and requires Cargo registry sources
 tests read only repository files. Unknown licence expressions or missing licence
 files require review and an explicit generator update.
 
-## anyhow 1.0.104
+## anyhow 1.0.105
 
 Declared licence: MIT OR Apache-2.0
 
@@ -49,7 +49,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## bitflags 2.13.1
+## bitflags 2.13.2
 
 Declared licence: MIT OR Apache-2.0
 
@@ -125,7 +125,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## cfg-if 1.0.4
+## cfg-if 1.0.5
 
 Declared licence: MIT OR Apache-2.0
 
@@ -277,7 +277,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## equivalent 1.0.2
+## equivalent 1.0.3
 
 Declared licence: Apache-2.0 OR MIT
 
@@ -315,7 +315,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## errno 0.3.14
+## errno 0.3.15
 
 Declared licence: MIT OR Apache-2.0
 
@@ -423,7 +423,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## getrandom 0.4.3
+## getrandom 0.4.4
 
 Declared licence: MIT OR Apache-2.0
 
@@ -462,7 +462,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## hashbrown 0.17.1
+## hashbrown 0.17.2
 
 Declared licence: MIT OR Apache-2.0
 
@@ -500,7 +500,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## indexmap 2.14.2
+## indexmap 2.15.0
 
 Declared licence: Apache-2.0 OR MIT
 
@@ -538,7 +538,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## itoa 1.0.18
+## itoa 1.0.19
 
 Declared licence: MIT OR Apache-2.0
 
@@ -574,7 +574,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## libc 0.2.189
+## libc 0.2.191
 
 Declared licence: MIT OR Apache-2.0
 
@@ -682,7 +682,7 @@ is licensed under:
 at your option.
 ```
 
-## memchr 2.8.3
+## memchr 2.8.4
 
 Declared licence: Unlicense OR MIT
 
@@ -824,7 +824,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## r-efi 6.0.0
+## r-efi 7.2.0
 
 Declared licence: MIT OR Apache-2.0 OR LGPL-2.1-or-later
 
@@ -898,12 +898,15 @@ AUTHORS: (ordered alphabetically)
         Ayush Singh <ayushsingh1325@gmail.com>
         Boris-Chengbiao Zhou <bobo1239@web.de>
         Bret Barkelew <bret@corthon.com>
+        Chris Fernald <chfernal@microsoft.com>
         Christopher Zurcher <christopher.zurcher@microsoft.com>
         David Rheinsberg <david@readahead.eu>
         Dmitry Mostovenko <trueberserker@gmail.com>
+        Enric Balletbo i Serra <eballetb@redhat.com>
         Hiroki Tokunaga <tokusan441@gmail.com>
         Joe Richey <joerichey@google.com>
         John Schock <joschock@microsoft.com>
+        Kat Perez <katperez@microsoft.com>
         Michael Kubacki <michael.kubacki@microsoft.com>
         Oliver Smith-Denny <osde@microsoft.com>
         Richard Wiedenhöft <richard@wiedenhoeft.xyz>
@@ -912,7 +915,7 @@ AUTHORS: (ordered alphabetically)
         Trevor Gross <tmgross@umich.edu>
 ```
 
-## rustix 1.1.4
+## rustix 1.1.6
 
 Declared licence: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 
@@ -1018,7 +1021,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## serde 1.0.229
+## serde 1.0.230
 
 Declared licence: MIT OR Apache-2.0
 
@@ -1054,7 +1057,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## serde_core 1.0.229
+## serde_core 1.0.230
 
 Declared licence: MIT OR Apache-2.0
 
@@ -1090,7 +1093,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## serde_derive 1.0.229
+## serde_derive 1.0.230
 
 Declared licence: MIT OR Apache-2.0
 
@@ -1126,7 +1129,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## serde_json 1.0.151
+## serde_json 1.0.157
 
 Declared licence: MIT OR Apache-2.0
 
@@ -1234,7 +1237,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## syn 3.0.3
+## syn 3.0.10
 
 Declared licence: MIT OR Apache-2.0
 
@@ -1438,7 +1441,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## unicode-ident 1.0.24
+## unicode-ident 1.0.27
 
 Declared licence: (MIT OR Apache-2.0) AND Unicode-3.0
 
