@@ -567,6 +567,64 @@ fn release_job_needs(job: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+fn workflow_identifier_part(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Each identifier in `text` (a run of letters, digits, `_` and `-`) with the text after it.
+fn workflow_identifiers(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let start = rest.find(workflow_identifier_part)?;
+        let length = rest[start..]
+            .find(|c| !workflow_identifier_part(c))
+            .unwrap_or(rest.len() - start);
+        let (name, after) = (&rest[start..start + length], &rest[start + length..]);
+        rest = after;
+        Some((name, after))
+    })
+}
+
+/// Whether `text` may reach a credential or bring in YAML from elsewhere. The scan reads plain
+/// text, without YAML, comment, quote or expression syntax, so none of them can hide a
+/// reference, and it may refuse harmless text. Refused: any identifier `secrets` (GitHub
+/// ignores case and accepts `secrets['NAME']`, `secrets . NAME` and `toJSON(secrets)`); any
+/// identifier `github` not followed by `.` and a property other than `token`; a YAML alias
+/// (`*name`).
+fn workflow_text_may_read_credentials(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    // A merge key (`<<`) takes an alias or a mapping written in place, which the scan reads.
+    let alias = text
+        .match_indices('*')
+        .any(|(index, _)| text[index + 1..].starts_with(workflow_identifier_part));
+    alias
+        || workflow_identifiers(&text).any(|(name, after)| match name {
+            "secrets" => true,
+            "github" => after
+                .trim_start()
+                .strip_prefix('.')
+                .map(str::trim_start)
+                .is_none_or(|property| {
+                    let length = property
+                        .find(|c| !workflow_identifier_part(c))
+                        .unwrap_or(property.len());
+                    matches!(&property[..length], "" | "token")
+                }),
+            _ => false,
+        })
+}
+
+/// Whether `text` has an `if` key, however it is quoted or spaced.
+fn workflow_text_has_if_key(text: &str) -> bool {
+    workflow_identifiers(&text.to_ascii_lowercase()).any(|(name, after)| {
+        name == "if"
+            && after
+                .trim_start_matches(['\'', '"'])
+                .trim_start()
+                .starts_with(':')
+    })
+}
+
 /// The candidate verifier runs in its own read-only job, which publication waits for.
 fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
     if !workflow.contains(&format!("\n  {WINDOWS_TEXT_JOB}:\n")) {
@@ -602,17 +660,14 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
             .contains(&format!(
                 "python3 -I workflow-source/{verifier} \"$RELEASE_COMMIT\" \"$windows\""
             ));
-    // The job inherits the workflow-level `env`, so a secret bound there reaches it as well.
-    let inherited_env = workflow
-        .split_once("\nenv:\n")
-        .map(|(_, rest)| {
-            // Indented bindings, blank lines and comments, which may start in column zero.
-            // A comment-only line binds nothing. One indented deeper than the bindings stays in
-            // the scan: it can be the content of a multi-line value, where `#` is literal.
-            rest.lines()
-                .take_while(|line| {
-                    line.is_empty() || line.starts_with(' ') || line.starts_with('#')
-                })
+    // The job inherits the workflow-level `env`, so everything above `jobs` is read as well. A
+    // comment-only line binds nothing. One indented deeper than a binding stays in the scan:
+    // it can be the content of a multi-line value, where `#` is literal.
+    let header = workflow
+        .split_once("\njobs:\n")
+        .map(|(header, _)| {
+            header
+                .lines()
                 .filter(|line| {
                     !["#", " #", "  #"]
                         .iter()
@@ -623,11 +678,9 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
         })
         .unwrap_or_default();
     let read_only = job.contains("\n    permissions:\n      contents: read\n    steps:\n")
-        && [job, inherited_env.as_str()]
-            .iter()
-            .all(|text| !text.contains("secrets.") && !text.contains("github.token"));
-    let unconditional = !job.contains("continue-on-error")
-        && !job.lines().any(|line| line.trim_start().starts_with("if:"));
+        && !workflow_text_may_read_credentials(job)
+        && !workflow_text_may_read_credentials(&header);
+    let unconditional = !job.contains("continue-on-error") && !workflow_text_has_if_key(job);
     // Publication runs only after the check succeeded, and never runs the candidate itself.
     let publication_waits = release_job_needs(publish).contains(&WINDOWS_TEXT_JOB)
         && !publish
@@ -734,6 +787,97 @@ fn release_checks_the_windows_text_members_before_publication() {
     let runs_on = "    runs-on: ubuntu-latest\n";
     let step_with = |line: &str| format!("{WINDOWS_TEXT_STEP}{line}");
     let commit = "          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}\n";
+    let in_step = |text: &str| {
+        mutate_release_job(
+            &workflow,
+            WINDOWS_TEXT_JOB,
+            commit,
+            &format!("{commit}{text}"),
+        )
+    };
+    let in_job = |text: &str| {
+        mutate_release_job(
+            &workflow,
+            WINDOWS_TEXT_JOB,
+            runs_on,
+            &format!("{runs_on}{text}"),
+        )
+    };
+    let in_step_env = |value: &str| in_step(&format!("          INHERITED_VALUE: {value}\n"));
+    let inherited =
+        |value: &str| after_release_tag(&workflow, &format!("  INHERITED_VALUE: {value}\n"));
+    // GitHub reads context names in any case, through an index, with spaces around `.`, and as
+    // a whole object.
+    for credential in [
+        "${{ secrets['IMMUTABLE_RELEASES_READ_TOKEN'] }}",
+        "${{ secrets . IMMUTABLE_RELEASES_READ_TOKEN }}",
+        "${{ SECRETS.IMMUTABLE_RELEASES_READ_TOKEN }}",
+        "${{ toJSON(secrets) }}",
+        "${{ format('}}{0}', secrets.IMMUTABLE_RELEASES_READ_TOKEN) }}",
+        "${{ github['token'] }}",
+        "${{ github . token }}",
+        "${{ GitHub.Token }}",
+        "${{ toJSON(github) }}",
+        "${{ github.* }}",
+    ] {
+        for (place, mutated) in [
+            ("step env", in_step_env(credential)),
+            ("workflow env", inherited(credential)),
+        ] {
+            assert!(
+                !release_checks_windows_text_before_publication(&mutated),
+                "{place}: {credential}"
+            );
+        }
+    }
+    // A comment that opens a quote or an expression hides nothing from the plain-text scan.
+    let secret = "${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}";
+    let shared = workflow.replacen(
+        "\nenv:\n  RELEASE_TAG: ",
+        "\nenv: *shared\n  RELEASE_TAG: ",
+        1,
+    );
+    for (case, mutated) in [
+        (
+            "comment in the workflow env",
+            after_release_tag(
+                &workflow,
+                &format!("  NOTE: note # ${{{{ '\n  CHECK: {secret}\n"),
+            ),
+        ),
+        (
+            "comment in the step env",
+            in_step(&format!(
+                "          NOTE: note # ${{{{ '\n          CHECK: {secret}\n"
+            )),
+        ),
+        (
+            "comment in a flow mapping",
+            in_job(&format!(
+                "    env: {{ NOTE: note, # ${{{{ '\n      CHECK: {secret} }}\n"
+            )),
+        ),
+        ("quoted if key", in_step("        'if': false\n")),
+        ("spaced if key", in_step("        \"if\" : false\n")),
+        ("alias in the job", in_job("    env: *shared\n")),
+        ("alias in the workflow env", shared),
+    ] {
+        assert!(
+            !release_checks_windows_text_before_publication(&mutated),
+            "{case}"
+        );
+    }
+    for harmless in ["${{ GITHUB.SHA }}", "${{ github . sha }}"] {
+        for (place, mutated) in [
+            ("step env", in_step_env(harmless)),
+            ("workflow env", inherited(harmless)),
+        ] {
+            assert!(
+                release_checks_windows_text_before_publication(&mutated),
+                "{place}: {harmless}"
+            );
+        }
+    }
     for (target, old, new) in [
         (WINDOWS_TEXT_JOB, "    needs: [validate, build]\n", "    needs: validate\n".to_owned()),
         (WINDOWS_TEXT_JOB, "      contents: read\n", "      contents: write\n".to_owned()),
