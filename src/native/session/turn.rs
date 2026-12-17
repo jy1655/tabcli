@@ -146,6 +146,10 @@ impl<'a> ClaimCurrency<'a> {
 /// sent to the provider, and the event's error is the refusal text.
 pub(in crate::native) const DELIVERY_NOT_SENT_PROVENANCE: &str = "delivery_not_sent";
 
+/// Provenance of a TAB-owned failure event that a provider adapter's result monitor records
+/// when the monitor itself fails: it says nothing about whether the provider got the prompt.
+pub(in crate::native) const MONITOR_FAILURE_PROVENANCE: &str = "monitor_failure";
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(in crate::native) struct PendingTurnCompletion {
     pub(in crate::native) schema: u32,
@@ -253,7 +257,7 @@ fn record_monitor_failure(directory: &Path, provider: FirstPartyCli, error: &str
     };
     let error = terminal_safe_text(error, true);
     let event = EventOutcome::Failure(error).into_event(
-        None,
+        Some(MONITOR_FAILURE_PROVENANCE.to_owned()),
         provider.as_str().to_owned(),
         None,
         None,
@@ -450,7 +454,8 @@ fn bound_pending_completion(
 pub(in crate::native) enum Delivery<'a> {
     Sent,
     NotSent(&'a anyhow::Error),
-    Uncertain(&'a anyhow::Error),
+    /// The request's deadline bounds the status write's wait for the lifecycle lock.
+    Uncertain(&'a anyhow::Error, Instant),
 }
 
 pub(in crate::native) struct Claim {
@@ -499,11 +504,7 @@ impl Claim {
             .context("turn claim has no session directory")?;
         match delivery {
             Delivery::Sent => Ok(()),
-            Delivery::Uncertain(error) => {
-                let error = terminal_safe_text(&format!("{error:#}"), true);
-                update_status_for_turn(directory, &self.token, SessionState::Working, Some(error))?;
-                Ok(())
-            }
+            Delivery::Uncertain(error, deadline) => self.settle_uncertain(error, deadline),
             Delivery::NotSent(error) => {
                 let error = terminal_safe_text(&format!("{error:#}"), true);
                 let _lock = Store::open_unchecked(directory).lock()?;
@@ -578,6 +579,131 @@ impl Claim {
     pub(in crate::native) fn retain(mut self) {
         self.retained = true;
     }
+
+    /// The event of this Claim's own request when that request's published Result released
+    /// the Claim, read under the lifecycle lock taken before `deadline`: the claim file no
+    /// longer holds this token, no close tombstone exists, the receipt stored for this token
+    /// is the one this Claim holds, `events/` is a real directory, the receipt's event is
+    /// recorded, readable and not a monitor's failure about itself, and a completion journal
+    /// naming that event matches it byte for byte. The lock is released before this returns.
+    /// A lock not taken before `deadline`, or a record that cannot be read, answers `None`.
+    pub(in crate::native) fn own_published_event(&self, deadline: Instant) -> Option<String> {
+        let store = Store::open_unchecked(self.path.parent()?);
+        let _lock = lock_before(&store, deadline).ok()??;
+        #[cfg(test)]
+        EVIDENCE_HOOK.with_borrow_mut(|hook| hook.take().map(|hook| hook(&store)));
+        own_published_event(&store, &self.token, &self.receipt).unwrap_or(None)
+    }
+
+    /// Uncertain settlement within the request's deadline: the status write (`status.error`,
+    /// token-fenced as in `settle_delivery`) waits for the lifecycle lock until `deadline`, and
+    /// after it tries the lock once, so a holder cannot keep the caller past its deadline. The
+    /// Claim is kept either way.
+    fn settle_uncertain(&self, error: &anyhow::Error, deadline: Instant) -> Result<()> {
+        let directory = self
+            .path
+            .parent()
+            .context("turn claim has no session directory")?;
+        let store = Store::open_unchecked(directory);
+        let lock = match lock_before(&store, deadline)? {
+            Some(lock) => Some(lock),
+            None => store.try_lock()?,
+        };
+        let Some(_lock) = lock else {
+            return Ok(());
+        };
+        let error = terminal_safe_text(&format!("{error:#}"), true);
+        update_status_for_turn_locked(directory, &self.token, SessionState::Working, Some(error))?;
+        Ok(())
+    }
+}
+
+// A deadline no test reaches.
+#[cfg(test)]
+pub(in crate::native) fn far_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(600)
+}
+
+// Test builds only: runs once while `own_published_event` holds the lifecycle lock.
+#[cfg(test)]
+pub(in crate::native) type EvidenceHook = Option<Box<dyn FnOnce(&Store)>>;
+#[cfg(test)]
+thread_local! {
+    pub(in crate::native) static EVIDENCE_HOOK: std::cell::RefCell<EvidenceHook> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// The lifecycle lock, polled while the deadline has not passed; `None` when it was not taken
+// before `deadline`. The deadline is read before each attempt and once the lock is held.
+fn lock_before(store: &Store, deadline: Instant) -> Result<Option<session::TurnClaimLock>> {
+    while Instant::now() < deadline {
+        if let Some(lock) = store.try_lock()? {
+            return Ok((Instant::now() < deadline).then_some(lock));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    Ok(None)
+}
+
+fn own_published_event(
+    reader: &Reader,
+    token: &str,
+    held: &requests::Receipt,
+) -> Result<Option<String>> {
+    let claim_matches_receipt = current_claim_token(reader)?.as_deref() == Some(token);
+    if claim_matches_receipt || reader.closed_if_present()?.is_some() {
+        return Ok(None);
+    }
+    let Some(receipt) = requests::for_claim(reader, token)?.filter(|stored| {
+        stored.request_id == held.request_id && stored.event_file == held.event_file
+    }) else {
+        return Ok(None);
+    };
+    reader.require_events_directory()?;
+    let pending = reader
+        .record(CoreRecord::Completion)
+        .bytes()?
+        .map(|bytes| {
+            super::record::journal(&bytes)
+                .map_err(|error| error.context("invalid pending native turn completion"))
+        })
+        .transpose()?;
+    let journaled = pending.filter(|pending| pending.event_file == receipt.event_file);
+    let read = journaled
+        .as_ref()
+        .map(|pending| reader.journaled_event_state_within(pending, EVENT_READ_LIMIT))
+        .transpose()?;
+    let Ok(event) = reader.event_strict(&receipt.event_file) else {
+        return Ok(None);
+    };
+    Ok(
+        (event.provenance.as_deref() != Some(MONITOR_FAILURE_PROVENANCE)
+            && event_published(journaled.is_some(), read.as_ref(), claim_matches_receipt))
+        .then_some(receipt.event_file),
+    )
+}
+
+/// The published event `name`, read as the wait reads a Result: `events/` must be a real
+/// directory, and an event that carries an error is that error. A completion journal left
+/// behind is converged first when the lifecycle lock can be taken before `deadline`; the event
+/// is already published, so a lock that stays busy or a failed recovery does not withhold it.
+pub(in crate::native) fn published_result(
+    store: &Store,
+    name: &str,
+    deadline: Instant,
+) -> Result<SessionEvent> {
+    if let Ok(Some(_lock)) = lock_before(store, deadline) {
+        let claim = store.record(CoreRecord::TurnClaim).path().to_owned();
+        let _ = recover_pending_completion_locked(store.directory(), &claim);
+    }
+    let reader: &Reader = store;
+    reader.require_events_directory()?;
+    let event = reader.event_strict(name).map_err(anyhow::Error::msg)?;
+    if let Some(error) = event.error.as_deref() {
+        bail!("{error}");
+    }
+    Ok(event)
 }
 
 /// Settles a delivery refusal under the lifecycle lock the caller already holds: the

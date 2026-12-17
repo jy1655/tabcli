@@ -663,6 +663,21 @@ belongs to it; shared request identity does not replace that correlation.
 A proven not-sent delivery can roll back its own claim. A sent or uncertain delivery keeps the
 claim until completion, failure, or explicit lifecycle action; uncertainty is never resolved by
 blindly repeating delivery. Queue acceptance and terminal-input success are not results.
+A send that an adapter reports uncertain counts as sent when its own request's published
+result already released the claim. Delivery decides this once, for every adapter, after `send`
+returns, from records read under the lifecycle lock taken before the request's deadline and
+released before settlement: the claim file no longer holds the token, no close tombstone
+exists, the receipt stored for the token has the request ID and event file of the receipt the
+claim holds, `events/` is a real directory, that event is recorded and readable, and a
+completion journal that names it matches it byte for byte. A failure that a result monitor
+records about itself (`provenance: "monitor_failure"`) says nothing about the prompt and does
+not count; a provider failure correlated to the turn does. The run then reads that event by
+name, not by the event baseline, including a failed one. A lock not taken in time, any other
+missing or replaced claim, or a record that cannot be read leaves the send uncertain. Neither of
+these waits for the lock past the deadline: settling an uncertain send writes `status.error`, and
+the read by name first converges a journal left behind, only when the lock can be taken by then
+(settlement tries once more after it). The claim is kept and the caller gets the uncertainty, or
+the published result, either way.
 
 Every release of a claim retires it first: under the lifecycle lock an adapter whose own launch
 decision record shows that it installed a component for the session removes the private records

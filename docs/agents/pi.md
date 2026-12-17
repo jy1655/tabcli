@@ -80,6 +80,8 @@
   installs, rollback and close; they grant no input, result or abort authority. Sent
   requires a matching receipt within the original deadline. Read it before interpreting
   retirement or close, then re-read once; later publication can still leave Uncertain.
+  Delivery counts it sent when the request's own published result released the claim
+  ([turn lifecycle](../architecture.md#turn-lifecycle-and-publication)).
   Never resend text or Return. This fallback assumes no concurrent input and cannot
   distinguish a manual exact copy of the framed prompt. Keep open sessions on the same
   or a newer TAB binary, including `AGENT_BRIDGE_EXECUTABLE`: older follow-ups can
