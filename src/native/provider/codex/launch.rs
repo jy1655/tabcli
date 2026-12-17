@@ -60,14 +60,8 @@ pub(super) fn send_initial_prompt(
             },
         );
     }
-    let claim = turn.input_claim();
-    check_input_claim(claim).map_err(terminal::TerminalSendFailure::not_sent)?;
-    if Instant::now() >= deadline {
-        return Err(terminal::TerminalSendFailure::not_sent(anyhow::anyhow!(
-            "delivery refused: the input deadline expired"
-        )));
-    }
-    terminal::send_file(session, prompt_path, deadline, claim)
+    // Only `SurfaceRoute::ConsolePaste` reaches this transport, and only Windows selects it.
+    unreachable!("the Codex console paste transport is Windows-only")
 }
 
 fn wait_for_legacy_trust(
@@ -225,6 +219,7 @@ fn check_readiness_claim(claim: InputClaim<'_>, injected: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn check_input_claim(claim: InputClaim<'_>) -> Result<()> {
     require_codex_claim(claim.check()?)
 }

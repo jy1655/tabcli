@@ -49,11 +49,14 @@ through TAB whatever its provider.
   or use a separate Git worktree when concurrent edits would collide. Do not switch another
   session's branch or overwrite its work.
 - Only the selected target CLI needs to be installed and authenticated. TAB supports
-  macOS, native Windows, and Linux. Windows needs PowerShell 7 and defaults to
-  `windows-console`. Linux detects a running local Herdr Core inside an hc terminal
-  and otherwise defaults to tmux 3.2 or later. Linux opens no GUI and prints an attach
-  command for the user. A Linux process inside WSL is not verified.
-  On macOS, allow terminal detection or use the user's supported `--terminal` choice.
+  macOS, native Windows, and Linux; Windows needs PowerShell 7. With tabcli 0.4.50 or newer
+  and no `--terminal`, a caller inside an hc terminal gets Herdr when TAB admits the provider
+  and its version there, and otherwise the platform default: `windows-console` on Windows,
+  tmux 3.2 or later on Linux, terminal detection on macOS. For an older tabcli, read its
+  terminal guide. Pass `--terminal` only for a terminal the user chose: it overrides that
+  choice, so `--terminal windows-console` opens the managed console even inside an hc
+  terminal. Linux opens no GUI and prints an attach command for the user. A Linux process
+  inside WSL is not verified.
 - Keep the provider's permission and trust controls. Do not add `--yolo`, answer a trust
   dialog, edit consent stores, or relax the host's shell restrictions as setup defaults.
   Forward bypass/model/effort options only when the user actually requests them.
@@ -73,7 +76,7 @@ Prompt files avoid shell interpolation; they do not remove a provider's transpor
 tabcli ask claude --workspace "/absolute/project" --prompt-file "/absolute/task.txt" --detach --json
 ```
 
-Replace `claude` with the requested provider; `--terminal windows-console` is optional on Windows.
+Replace `claude` with the requested provider.
 `--detach` returns after launch/delivery processing; it does not mean the task finished.
 If the shell tool itself returns a running process handle, poll that same handle for the
 command's JSON. Do not launch another copy because the observation tool yielded.

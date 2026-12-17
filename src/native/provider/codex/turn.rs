@@ -466,21 +466,20 @@ pub(super) fn observer(reader: &Reader, token: &str) -> Result<Option<Sidecar>> 
     Ok(record)
 }
 
-// The operation and read-only observation have distinct namespaces: neither reader
-// acquires a lifecycle lock or reads another Record.
+// Tests read the retained notify and binding-conflict evidence; production has no reader.
+// Neither reader acquires a lifecycle lock or reads another Record.
+#[cfg(test)]
 pub(super) mod observations {
     use super::{BindingConflict, DIAGNOSTIC_PREFIX, NOTIFY_PREFIX, Notify, record_name};
     use crate::native::session::Reader;
     use anyhow::Result;
 
-    #[allow(dead_code)] // Retained evidence has no current production consumer.
     pub(super) fn notify(reader: &Reader, token: &str) -> Result<Option<Notify>> {
         reader
             .private(&record_name(NOTIFY_PREFIX, token)?)
             .optional_json()
     }
 
-    #[allow(dead_code)] // Conflicts are diagnostic only.
     pub(super) fn binding_conflict(
         reader: &Reader,
         token: &str,
