@@ -607,12 +607,13 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
         .split_once("\nenv:\n")
         .map(|(_, rest)| {
             // Indented bindings, blank lines and comments, which may start in column zero.
-            // Only the bindings can bind a secret, so comment-only lines are left out.
+            // A comment-only line binds nothing. One indented deeper than the bindings stays in
+            // the scan: it can be the content of a multi-line value, where `#` is literal.
             rest.lines()
                 .take_while(|line| {
                     line.is_empty() || line.starts_with(' ') || line.starts_with('#')
                 })
-                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter(|line| !line.starts_with('#') && !line.starts_with("  #"))
                 .collect::<Vec<_>>()
                 .join("\n")
         })
@@ -675,6 +676,19 @@ fn release_checks_the_windows_text_members_before_publication() {
         assert!(
             release_checks_windows_text_before_publication(workflow),
             "{harmless}"
+        );
+    }
+    // A `#` inside a multi-line value is content, so a secret after it is bound.
+    for value in [
+        "|-\n    # SECRET",
+        ">-\n    # SECRET",
+        "\"first\n    # SECRET\"",
+    ] {
+        let value = value.replace("SECRET", "${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}");
+        let mutated = after_release_tag(&workflow, &format!("  INHERITED_TOKEN: {value}\n"));
+        assert!(
+            !release_checks_windows_text_before_publication(&mutated),
+            "{value}"
         );
     }
     for base in [&workflow, &comment_below_env] {
