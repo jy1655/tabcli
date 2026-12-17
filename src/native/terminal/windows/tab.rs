@@ -457,7 +457,7 @@ pub(in crate::native::terminal) fn run_host(directory: &Path) -> Result<()> {
 trait HostConsole {
     // The terminal window that hosts the tab, or 0 when the console reports none.
     fn window(&self) -> u64;
-    fn discard_pending_input(&self);
+    fn discard_pending_input(&self) -> Result<()>;
     fn leave_once_attached(&self, root: &CreatedProcess);
 }
 
@@ -480,14 +480,17 @@ impl HostConsole for TabConsole {
         }
     }
 
-    fn discard_pending_input(&self) {
-        if let Ok(input) = std::fs::OpenOptions::new()
+    fn discard_pending_input(&self) -> Result<()> {
+        let input = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("CONIN$")
-        {
-            unsafe { FlushConsoleInputBuffer(input.as_raw_handle()) };
+            .context("failed to open the tab's console input")?;
+        if unsafe { FlushConsoleInputBuffer(input.as_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to discard the input typed into the tab");
         }
+        Ok(())
     }
 
     // The session's console processes are ended with a failure code when it is closed,
@@ -495,7 +498,8 @@ impl HostConsole for TabConsole {
     // console once the root has attached to it: it is then not one of the session's
     // console processes, ends on its own when the root does, and the tab closes. It stays
     // attached when the root never attaches, because leaving an empty console would close
-    // the tab under the root.
+    // the tab under the root, and when the root exits or the detach fails: the attempt is
+    // bounded and reports nothing, and a close ends a host it finds still attached.
     fn leave_once_attached(&self, root: &CreatedProcess) {
         let deadline = Instant::now() + ATTACH_TIMEOUT;
         loop {
@@ -529,8 +533,8 @@ fn host(directory: &Path, inherited_attempt: Option<&str>, console: &dyn HostCon
         // would end the root as soon as it is dropped.
         Ok(Some((root, _hold))) => {
             // The root runs, and nothing from here on may end it. The confirmation
-            // follows the host's leaving the console, so that a close that comes after
-            // it does not find the host among the console's processes.
+            // follows the host's attempt to leave the console, so that a close that comes
+            // after it usually does not find the host among the console's processes.
             console.leave_once_attached(&root);
             offer.started = true;
             let _ = write_record(
@@ -725,7 +729,7 @@ fn host_root(
         // A new tab has the keyboard until the launcher has given it back, and a key
         // typed in that time was meant for another window. It must not reach the session:
         // an Enter would answer the first dialog the provider shows.
-        console.discard_pending_input();
+        console.discard_pending_input()?;
         root.resume()
             .context("failed to start the managed PowerShell root")?;
         Ok(true)
@@ -1019,6 +1023,7 @@ mod tests {
         attempt: String,
         marker: PathBuf,
         calls: std::sync::Mutex<Vec<String>>,
+        discard_fails: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingConsole {
@@ -1028,6 +1033,7 @@ mod tests {
                 attempt: attempt.to_owned(),
                 marker: marker.to_owned(),
                 calls: std::sync::Mutex::new(Vec::new()),
+                discard_fails: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -1048,12 +1054,16 @@ mod tests {
             0x1234
         }
 
-        fn discard_pending_input(&self) {
+        fn discard_pending_input(&self) -> Result<()> {
             self.calls.lock().unwrap().push(format!(
                 "discard input; root ran: {}, start decided: {}",
                 self.marker.exists(),
                 self.directory.join(DECISION_FILE).exists()
             ));
+            if self.discard_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("failed to discard the input typed into the tab");
+            }
+            Ok(())
         }
 
         fn leave_once_attached(&self, _root: &CreatedProcess) {
@@ -1117,6 +1127,47 @@ mod tests {
         let (host_pid, host_identity) = recorded_host(directory.path()).unwrap().unwrap();
         assert_eq!(host_pid, std::process::id());
         assert_eq!(host_identity, query_process_identity(host_pid).unwrap());
+    }
+
+    // What was typed into the new tab must not reach the session. A host that cannot discard
+    // it does not start the root, ends it, and says so, as when the root cannot be started.
+    #[test]
+    fn a_host_that_cannot_discard_typed_input_does_not_start_the_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("started.txt");
+        let mut accepted = request(directory.path(), "attempt-13", &marker);
+        accepted.accepted = true;
+        write_record(&directory.path().join(REQUEST_FILE), &accepted).unwrap();
+        let console = RecordingConsole::new(directory.path(), "attempt-13", &marker);
+        console
+            .discard_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        host(directory.path(), Some("attempt-13"), console.as_ref());
+
+        let offer = console.offer();
+        assert!(!offer.started, "the start was confirmed");
+        assert!(
+            offer
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("failed to discard the input")),
+            "{:?}",
+            offer.error
+        );
+        assert!(!marker.exists(), "the root ran");
+        assert_eq!(
+            console.calls(),
+            [
+                "window",
+                "discard input; root ran: false, start decided: true"
+            ]
+        );
+        assert!(
+            super::super::verify_process_identity(offer.pid, offer.identity.as_ref().unwrap())
+                .is_err(),
+            "the root survived"
+        );
     }
 
     // A close knows the host only by its record. A host that cannot write it offers no
@@ -1243,7 +1294,30 @@ mod tests {
         }
     }
 
-    fn suspended_root() -> (CreatedProcess, WindowsProcessIdentity) {
+    // A root the test holds by the handles its creation returned. It is ended through them
+    // when it is dropped, also when a test fails before its own cleanup.
+    struct HeldRoot(CreatedProcess);
+
+    impl HeldRoot {
+        fn end(&self) {
+            terminate_process_until(self.0.process.as_raw_handle(), deadline()).unwrap();
+        }
+    }
+
+    impl std::ops::Deref for HeldRoot {
+        type Target = CreatedProcess;
+        fn deref(&self) -> &CreatedProcess {
+            &self.0
+        }
+    }
+
+    impl Drop for HeldRoot {
+        fn drop(&mut self) {
+            let _ = terminate_process_until(self.0.process.as_raw_handle(), deadline());
+        }
+    }
+
+    fn suspended_root() -> (HeldRoot, WindowsProcessIdentity) {
         let root = CreatedProcess::create(
             Path::new(&std::env::var_os("ComSpec").unwrap()),
             "cmd.exe /d /c exit 0",
@@ -1253,7 +1327,7 @@ mod tests {
         )
         .unwrap();
         let identity = query_process_identity_from_handle(root.process.as_raw_handle()).unwrap();
-        (root, identity)
+        (HeldRoot(root), identity)
     }
 
     // A suspended root as the host creates it: inside the job that holds it.
@@ -1298,17 +1372,18 @@ mod tests {
 
         // Released, the root no longer ends with the host.
         let (hold, root) = held_root();
+        let root = HeldRoot(root);
         hold.release().unwrap();
         drop(hold);
         assert!(
             unsafe { WaitForSingleObject(root.process.as_raw_handle(), 300) } != WAIT_OBJECT_0,
             "a released root outlives the hold"
         );
-        let identity = query_process_identity_from_handle(root.process.as_raw_handle()).unwrap();
-        terminate_by_identity(root.pid, &identity, deadline()).unwrap();
+        root.end();
     }
 
-    fn surface(directory: &Path, attempt: &str) -> TabSurface {
+    // The surface of an offered root, and the root as the test holds it.
+    fn surface(directory: &Path, attempt: &str) -> (TabSurface, HeldRoot) {
         let (root, identity) = suspended_root();
         write_record(
             &directory.join(REQUEST_FILE),
@@ -1332,7 +1407,7 @@ mod tests {
             },
         )
         .unwrap();
-        TabSurface {
+        let tab = TabSurface {
             directory: directory.to_owned(),
             request: read_request(directory).unwrap().unwrap(),
             pid: root.pid,
@@ -1340,7 +1415,33 @@ mod tests {
             window: None,
             accepted: Cell::new(false),
             gave_up: Cell::new(None),
-        }
+        };
+        (tab, root)
+    }
+
+    // A test that fails before its own cleanup leaves no suspended root behind.
+    #[test]
+    fn a_failed_surface_test_ends_its_root() {
+        use windows_sys::Win32::{
+            Storage::FileSystem::SYNCHRONIZE, System::Threading::OpenProcess,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut watched = None;
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (tab, _root) = surface(directory.path(), "attempt-14");
+            // The root's own handle keeps its PID from being reused while this one is opened.
+            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, tab.pid) };
+            assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+            watched = Some(unsafe { OwnedHandle::from_raw_handle(handle) });
+            panic!("a failing assertion");
+        }));
+        assert!(failed.is_err());
+        let watched = watched.unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(watched.as_raw_handle(), 2_000) },
+            WAIT_OBJECT_0,
+            "the suspended root survived the failed test"
+        );
     }
 
     fn deadline() -> Instant {
@@ -1366,7 +1467,7 @@ mod tests {
     #[test]
     fn giving_up_an_offer_that_was_not_accepted_ends_the_suspended_root_only() {
         let directory = tempfile::tempdir().unwrap();
-        let tab = surface(directory.path(), "attempt-6");
+        let (tab, _root) = surface(directory.path(), "attempt-6");
 
         tab.cleanup(deadline()).unwrap();
 
@@ -1380,7 +1481,7 @@ mod tests {
     #[test]
     fn a_host_that_does_not_start_the_root_in_time_never_starts_it() {
         let directory = tempfile::tempdir().unwrap();
-        let tab = surface(directory.path(), "attempt-7");
+        let (tab, _root) = surface(directory.path(), "attempt-7");
 
         let error = tab.start(short_deadline()).unwrap_err();
         assert!(
@@ -1405,13 +1506,13 @@ mod tests {
     #[test]
     fn a_host_that_decided_but_has_not_confirmed_leaves_the_surface_started() {
         let directory = tempfile::tempdir().unwrap();
-        let tab = surface(directory.path(), "attempt-8");
+        let (tab, root) = surface(directory.path(), "attempt-8");
         assert!(decide(directory.path()).unwrap());
 
         tab.start(short_deadline()).unwrap();
 
         assert!(agent_bridge::process_is_alive(tab.pid));
-        terminate_by_identity(tab.pid, &tab.identity, deadline()).unwrap();
+        root.end();
     }
 
     // The root is the process by which a later close finds the console. Ended alone, it
@@ -1419,7 +1520,7 @@ mod tests {
     #[test]
     fn giving_up_after_the_host_decided_ends_nothing_and_keeps_the_binding() {
         let directory = tempfile::tempdir().unwrap();
-        let tab = surface(directory.path(), "attempt-9");
+        let (tab, root) = surface(directory.path(), "attempt-9");
         tab.accepted.set(true);
         assert!(decide(directory.path()).unwrap());
 
@@ -1431,14 +1532,14 @@ mod tests {
         assert!(agent_bridge::process_is_alive(tab.pid));
         // The request is withdrawn all the same.
         assert!(!directory.path().join(REQUEST_FILE).exists());
-        terminate_by_identity(tab.pid, &tab.identity, deadline()).unwrap();
+        root.end();
     }
 
     // A host that decided and then could not start the root has ended it and says so.
     #[test]
     fn a_host_that_reports_a_failed_start_leaves_nothing_to_keep() {
         let directory = tempfile::tempdir().unwrap();
-        let tab = surface(directory.path(), "attempt-10");
+        let (tab, _root) = surface(directory.path(), "attempt-10");
         assert!(decide(directory.path()).unwrap());
         let mut offer = read_offer(directory.path(), "attempt-10").unwrap().unwrap();
         offer.error = Some("failed to start the managed PowerShell root".to_owned());

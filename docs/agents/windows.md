@@ -113,20 +113,27 @@
   console input typed before it starts the root: an Enter would answer the first dialog
   the provider shows. A console window has no host, so a key typed while its window is
   in front reaches the console.
-- Windows Terminal keeps a tab whose own process ended with a failure code. The tab host
-  leaves the tab's console once the root has attached to it, and confirms the start only
-  then, so that closing a session, which ends its console processes with a failure code,
-  still closes the tab. A close that finds the host still in the console ends it last
-  and without a failure code. Close recognizes the recorded tab host by its PID and the
+- Windows Terminal keeps a tab whose own process ended with a failure code. Once it has
+  started the root, the tab host tries for a bounded time to leave the tab's console after
+  the root has attached to it, and then confirms the start, so that closing a session, which
+  ends its console processes with a failure code, still closes the tab. The confirmation does
+  not prove that the host left the console or that the root still runs: a root that exits or
+  never attaches in that time, or a failed detach, leaves the host attached. A close that
+  finds the host still in the console ends it last and without a failure code. Close
+  recognizes the recorded tab host by its PID and the
   [Windows process identity comparison](attestation.md), using the host record in
   `console-host-process.json`. The host offers no root before it has written that record.
-  A close that finds an unreadable host record ends nothing. A host still running a second
-  after its root exits is stalled.
+  A close that finds an unreadable host record, or a running process with the host's PID that
+  it cannot inspect, ends nothing, settles nothing and keeps the handle. A host still running
+  a second after its root exits is stalled.
   An authorized close ends the recorded host with a successful exit code, including when
   explicit close settles a retained console on proven root absence.
 - A separate console window can stay open while clients remain attached after the root exits.
   In Windows Terminal, successful host exit closes the tab and ends attached clients,
   including any wrapper or provider still attached.
+- The console helper reads the session's provider only for the actions other than close: a
+  provider name this binary does not support refuses those actions, never a close of a
+  verified surface.
 - An owned close ends the console processes it found when it attached. A process that the
   session starts while it is being closed can survive the close if it is outside the session's
   job; this holds for both surfaces.
@@ -159,6 +166,11 @@
   tab host included, and settles nothing. An explicit close's decision reads the record first:
   it refuses a bound owner it cannot verify, and treats a record it cannot read or decode as no
   verified owner.
+- For a bound console that is not a copy, an owner record with another platform's fields
+  grants no live-owner authority, and attestation reports it Unknown, which keeps prune from
+  removing the session. An explicit close still proves the owner's exit or PID reuse from
+  Windows itself, refuses while the owner may run, and settles only once the bound root is
+  proved absent, ending the recorded tab host as above.
 - The close posts the window close message as a best effort, when the console has a window; a
   delivered close event can make clients exit before the termination requests, and the
   wrapper handles no console control event, so a wrapper can end before its provider. The
