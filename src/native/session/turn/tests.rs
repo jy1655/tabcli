@@ -158,7 +158,7 @@ fn delivery_settlement_regression_not_sent_keeps_failure_reason() {
     {
         let delivery_error = failure.error();
         let _ = claim.settle_delivery(if failure.delivery_may_have_occurred() {
-            turn::Delivery::Uncertain(delivery_error)
+            turn::Delivery::Uncertain(delivery_error, crate::native::session::turn::far_deadline())
         } else {
             turn::Delivery::NotSent(delivery_error)
         });
@@ -415,7 +415,7 @@ fn delivery_outcomes_keep_claims_and_receipts_distinct_from_results() {
                 .settle_delivery(match outcome {
                     "sent" => Delivery::Sent,
                     "not_sent" => Delivery::NotSent(&error),
-                    _ => Delivery::Uncertain(&error),
+                    _ => Delivery::Uncertain(&error, crate::native::session::turn::far_deadline()),
                 })
                 .unwrap();
             drop(claimed);
@@ -476,7 +476,7 @@ fn delivery_reports_after_completion_never_resurrect_or_mutate_a_turn() {
             old.settle_delivery(match outcome {
                 "sent" => Delivery::Sent,
                 "not_sent" => Delivery::NotSent(&error),
-                _ => Delivery::Uncertain(&error),
+                _ => Delivery::Uncertain(&error, crate::native::session::turn::far_deadline()),
             })
             .unwrap();
             drop(old);
@@ -535,7 +535,7 @@ fn delivery_settlement_after_close_preserves_the_tombstone() {
                 .settle_delivery(match outcome {
                     "sent" => Delivery::Sent,
                     "not_sent" => Delivery::NotSent(&error),
-                    _ => Delivery::Uncertain(&error),
+                    _ => Delivery::Uncertain(&error, crate::native::session::turn::far_deadline()),
                 })
                 .unwrap();
             drop(claimed);
@@ -626,7 +626,10 @@ fn delivery_uncertainty_and_post_send_cleanup_failures_keep_the_claim() {
             fs::create_dir(path).unwrap();
             assert!(
                 claimed
-                    .settle_delivery(Delivery::Uncertain(&anyhow::anyhow!("uncertain")))
+                    .settle_delivery(Delivery::Uncertain(
+                        &anyhow::anyhow!("uncertain"),
+                        crate::native::session::turn::far_deadline()
+                    ))
                     .is_err()
             );
         }
@@ -885,7 +888,7 @@ fn hold_after_delivery_began_does_not_refuse_delivery() {
         let error = anyhow::anyhow!("delivery uncertain");
         claimed
             .settle_delivery(if uncertain {
-                Delivery::Uncertain(&error)
+                Delivery::Uncertain(&error, crate::native::session::turn::far_deadline())
             } else {
                 Delivery::Sent
             })

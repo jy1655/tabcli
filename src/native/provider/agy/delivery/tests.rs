@@ -276,7 +276,7 @@ fn lost_initial_paste_ends_delivery_uncertain_with_the_reason_in_status_json() {
     {
         let delivery_error = failure.error();
         let _ = claim.settle_delivery(if failure.delivery_may_have_occurred() {
-            turn::Delivery::Uncertain(delivery_error)
+            turn::Delivery::Uncertain(delivery_error, crate::native::session::turn::far_deadline())
         } else {
             turn::Delivery::NotSent(delivery_error)
         });
@@ -357,7 +357,7 @@ fn lost_macos_follow_up_paste_ends_delivery_uncertain_with_the_reason_in_status_
     {
         let delivery_error = failure.error();
         let _ = claim.settle_delivery(if failure.delivery_may_have_occurred() {
-            turn::Delivery::Uncertain(delivery_error)
+            turn::Delivery::Uncertain(delivery_error, crate::native::session::turn::far_deadline())
         } else {
             turn::Delivery::NotSent(delivery_error)
         });

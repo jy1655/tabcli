@@ -207,6 +207,9 @@ struct Fake {
     // was read.
     last_read_at: Option<Instant>,
     guarded_reads: Vec<Instant>,
+    // A binding read that finds none is followed at once by the Claim's own Result,
+    // published by a correlated notify (no injected hook ran), which releases the Claim.
+    completes_unbound: bool,
 }
 impl Fake {
     fn new() -> (Self, turn::Claim, String) {
@@ -256,6 +259,7 @@ impl Fake {
                 settled: false,
                 last_read_at: None,
                 guarded_reads: vec![],
+                completes_unbound: false,
             },
             claim,
             prompt,
@@ -412,14 +416,27 @@ impl Input for Fake {
                     "turn_id":"bound", "transcript_path":"rollout.jsonl", "bound_unix_ms":1
                 }))?;
         }
-        Ok(super::super::super::turn::read_binding(self.root.path(), &self.token)?.is_some())
+        let bound =
+            super::super::super::turn::read_binding(self.root.path(), &self.token)?.is_some();
+        if !bound && std::mem::take(&mut self.completes_unbound) {
+            turn::Report::for_claim(
+                &Store::open_unchecked(self.root.path()),
+                agent_bridge::FirstPartyCli::Codex,
+                Some(&self.token),
+            )
+            .complete("done", None, None)?;
+        }
+        Ok(bound)
     }
 }
 fn settle(mut claim: turn::Claim, result: TerminalSendResult) {
     match result {
         Ok(()) => claim.settle_delivery(turn::Delivery::Sent).unwrap(),
         Err(e) if e.delivery_may_have_occurred() => claim
-            .settle_delivery(turn::Delivery::Uncertain(e.error()))
+            .settle_delivery(turn::Delivery::Uncertain(
+                e.error(),
+                crate::native::session::turn::far_deadline(),
+            ))
             .unwrap(),
         Err(e) => claim
             .settle_delivery(turn::Delivery::NotSent(e.error()))
@@ -2161,4 +2178,118 @@ fn a_draft_that_completes_late_within_the_limit_is_submitted_once() {
     assert!(result.is_ok(), "{}", result.as_ref().unwrap_err().error());
     assert_eq!(io.returns.len(), 1);
     settle(claim, result);
+}
+
+// The Codex paste as Delivery's Transport, so a test runs it as `ask` and `tell` do.
+struct PasteTransport<'a> {
+    io: std::cell::RefCell<&'a mut Fake>,
+    prompt: String,
+}
+impl crate::native::delivery::Transport for PasteTransport<'_> {
+    fn facts(&self) -> crate::native::delivery::TransportFacts {
+        crate::native::delivery::TransportFacts {
+            name: "codex-paste",
+            readiness: crate::native::delivery::Readiness::AfterLaunch {
+                ready_delay: Duration::ZERO,
+            },
+            surface: None,
+        }
+    }
+    fn prepare(
+        &self,
+        _: &crate::native::delivery::TurnContext<'_>,
+    ) -> Result<crate::native::delivery::Prepared> {
+        Ok(crate::native::delivery::Prepared {
+            prompt: self.prompt.clone(),
+            correlation_id: None,
+        })
+    }
+    fn send(
+        &self,
+        _: &crate::native::delivery::TurnContext<'_>,
+        _: &crate::native::delivery::Prepared,
+        _: Option<&Path>,
+    ) -> crate::native::delivery::Outcome {
+        self.io.borrow_mut().execute(&self.prompt).into()
+    }
+    fn discard_prepared(
+        &self,
+        _: &crate::native::delivery::TurnContext<'_>,
+        _: Option<&crate::native::delivery::Prepared>,
+    ) {
+    }
+}
+
+// #534 review: after the Return the binding read finds none, and before the next read the
+// turn completes and a correlated notify publishes its Result, which releases the Claim. The
+// paste then ends uncertain on the changed Claim, and `ask` used to answer with a delivery
+// failure although the request had its Result. The run now waits for and prints that Result.
+#[test]
+fn a_result_published_between_two_binding_reads_answers_the_request() {
+    let (mut io, claim, prompt) = Fake::new();
+    io.bound = false;
+    io.completes_unbound = true;
+    let directory = io.root.path().to_owned();
+    let surface: terminal::TerminalSession = serde_json::from_value(
+        serde_json::json!({"terminal":"windows-console", "session_id":"surface"}),
+    )
+    .unwrap();
+    let transport = PasteTransport {
+        io: std::cell::RefCell::new(&mut io),
+        prompt: prompt.clone(),
+    };
+    let checks = crate::native::delivery::test_support::Check {
+        initial_wait: Default::default(),
+        calls: Default::default(),
+        fail: "",
+        before_begin: std::cell::RefCell::new(None),
+    };
+    let extra = crate::native::session_start::ResultExtra::new();
+    let run = crate::native::turn_run::TurnRun {
+        facts: crate::native::turn_run::SessionFacts {
+            id: "session-test",
+            directory: &directory,
+            provider: agent_bridge::FirstPartyCli::Codex,
+            provider_path: Path::new("codex"),
+            surface: &surface,
+        },
+        timing: crate::native::turn_run::Timing {
+            deadline: Instant::now() + Duration::from_secs(30),
+            requested: Duration::from_secs(30),
+        },
+        output: crate::native::turn_run::Output {
+            detach: false,
+            json: true,
+        },
+        extra: &extra,
+        baseline: 0,
+    };
+    let hooked = std::cell::RefCell::new(Vec::new());
+    let outcome = crate::native::turn_run::run_with(
+        &mut crate::native::turn_report::TurnReport::new(true, serde_json::Map::new()),
+        claim,
+        crate::native::delivery::Turn::FollowUp { prompt: &prompt },
+        &run,
+        |undelivered| {
+            hooked.borrow_mut().push(format!("{:#}", undelivered.error));
+            undelivered.error
+        },
+        &transport,
+        &checks,
+    );
+    assert_eq!(hooked.into_inner(), Vec::<String>::new());
+    outcome.unwrap();
+    // The paste itself is unchanged: it read no binding, then found the Claim gone.
+    let io = transport.io.into_inner();
+    assert_eq!(
+        io.calls,
+        [
+            "text", "text", "screen", "screen", "submit", "binding", "screen"
+        ]
+    );
+    assert!(
+        turn::current_claim_token(&Reader::open_unchecked(&directory))
+            .unwrap()
+            .is_none()
+    );
 }

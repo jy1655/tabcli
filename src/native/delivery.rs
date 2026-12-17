@@ -38,6 +38,8 @@ pub(super) struct DeliveryContext<'a> {
 #[derive(Debug)]
 pub(super) struct Delivered {
     pub correlation_id: Option<String>,
+    /// The event of the request's own published Result that answered an uncertain send.
+    pub published_event: Option<String>,
 }
 pub(super) trait Transport {
     fn facts(&self) -> TransportFacts;
@@ -331,6 +333,7 @@ pub(in crate::native) fn deliver(
             .map_err(Undelivered::not_uncertain)?;
         return Ok(Delivered {
             correlation_id: None,
+            published_event: None,
         });
     }
     let token = claim.token().to_owned();
@@ -400,6 +403,19 @@ pub(in crate::native) fn deliver(
         ))
     })()
     .unwrap_or_else(Outcome::NotSent);
+    // Only `send` returns Uncertain. When its own request's published Result already answered
+    // the request, the send reached the provider and the run reads that Result by its event.
+    let mut published_event = None;
+    let outcome = match outcome {
+        Outcome::Uncertain(error) => match claim.own_published_event(context.deadline) {
+            Some(event) => {
+                published_event = Some(event);
+                Outcome::Sent
+            }
+            None => Outcome::Uncertain(error),
+        },
+        outcome => outcome,
+    };
     // Initial failure files historically disappear before rollback/uncertainty writes;
     // follow-up files live through settlement. Do not put a long-lived lock around send.
     if (initial || matches!(stage, Stage::Prepare)) && !matches!(outcome, Outcome::Sent) {
@@ -421,6 +437,7 @@ pub(in crate::native) fn deliver(
             }
             Ok(Delivered {
                 correlation_id: prepared.and_then(|p| p.correlation_id),
+                published_event,
             })
         }
         Outcome::NotSent(error) => {
@@ -442,7 +459,8 @@ pub(in crate::native) fn deliver(
             }))
         }
         Outcome::Uncertain(error) => {
-            let _ = claim.settle_delivery(turn::Delivery::Uncertain(&error));
+            // The caller learns the uncertainty whether or not the status could be written.
+            let _ = claim.settle_delivery(turn::Delivery::Uncertain(&error, context.deadline));
             Err(Undelivered {
                 // Initial Delivery adds no context; the Turn run's hook marks its own.
                 error: if initial {

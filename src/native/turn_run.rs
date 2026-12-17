@@ -129,8 +129,8 @@ pub(super) fn run_with(
         transport,
         checks,
     );
-    let expected_turn_id = match delivered {
-        Ok(delivered) => delivered.correlation_id,
+    let delivered = match delivered {
+        Ok(delivered) => delivered,
         Err(undelivered) => return Err(on_delivery_error(undelivered)),
     };
 
@@ -162,10 +162,17 @@ pub(super) fn run_with(
         deadline: timing.deadline,
         requested: timing.requested,
     };
-    let event = turn::wait(
+    // A Result that Delivery found answering an uncertain send is read by its event.
+    let event = match &delivered.published_event {
+        Some(name) => turn::published_result(
+            &Store::open_unchecked(facts.directory),
+            name,
+            timing.deadline,
+        ),
+        None => turn::wait(
         &Store::open_unchecked(facts.directory),
         *baseline,
-        expected_turn_id.as_deref(),
+        delivered.correlation_id.as_deref(),
         Some(&claim_token),
         timing.deadline,
         timing.requested,
@@ -189,7 +196,8 @@ pub(super) fn run_with(
             seen = screen.ok().as_deref().and_then(observation.stalled);
             None
         },
-    )
+        ),
+    }
     .with_context(|| {
         format!(
             "session {} in {} did not return a successful result; use `{PUBLIC_COMMAND} inspect {}` to inspect its recorded state",

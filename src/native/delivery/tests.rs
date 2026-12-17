@@ -317,8 +317,7 @@ fn only_an_uncertain_settlement_marks_its_own_context_and_initial_text_is_left_t
                 &f.fake,
                 &f.checks,
             )
-            .err()
-            .unwrap();
+            .unwrap_err();
             assert_eq!(undelivered.uncertain, uncertain, "{surface} {result}");
             assert_eq!(
                 classify(&undelivered.error),
@@ -347,8 +346,7 @@ fn only_an_uncertain_settlement_marks_its_own_context_and_initial_text_is_left_t
                 &f.fake,
                 &f.checks,
             )
-            .err()
-            .unwrap();
+            .unwrap_err();
             assert_eq!(
                 undelivered.uncertain, uncertain,
                 "initial {surface} {result}"
@@ -367,8 +365,7 @@ fn only_an_uncertain_settlement_marks_its_own_context_and_initial_text_is_left_t
         &f.fake,
         &f.checks,
     )
-    .err()
-    .unwrap();
+    .unwrap_err();
     assert!(!undelivered.uncertain);
     assert_eq!(
         format!("{:#}", undelivered.error),
@@ -856,4 +853,308 @@ fn round_two_delivery_forwards_the_original_claim_to_every_transport_step() {
             (directory, token, deadline)
         ]
     );
+}
+// A completion stopped between its claim release and its journal removal: the event the
+// receipt names matches the journal, so the request's own Result released the Claim and
+// the uncertain send counts as sent. A journal that the event does not match is no such
+// evidence, and the send stays uncertain.
+#[test]
+fn an_uncertain_send_reads_a_journal_left_after_its_own_result_released_the_claim() {
+    for (label, matching) in [("committed", true), ("mismatched", false)] {
+        let mut f = Fixture::new();
+        f.fake.result = "uncertain";
+        let claim = f.claim(false);
+        let token = claim.token().to_owned();
+        let event_file = claim.receipt().event_file.clone();
+        let dir = f.store.directory().to_owned();
+        *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+            let store = Store::open_unchecked(&dir);
+            turn::Report::for_claim(&store, FirstPartyCli::Pi, Some(&token))
+                .complete("done", None, Some("correlation".into()))
+                .unwrap();
+            let mut pending = turn::PendingTurnCompletion::new(
+                &token,
+                store.event_strict(&event_file).unwrap(),
+                None,
+            )
+            .unwrap();
+            pending.event_file = event_file;
+            if !matching {
+                pending.event.message = "other".into();
+            }
+            store.write_completion(&pending).unwrap();
+        }));
+        let outcome = f.follow(claim);
+        assert_eq!(outcome.is_ok(), matching, "{label}");
+        assert!(turn::current_claim_token(&f.store).unwrap().is_none());
+    }
+}
+// A send its adapter proved not sent stays not sent, even when a Result for its request was
+// published meanwhile (for example a monitor failure): nothing was written for it.
+#[test]
+fn a_not_sent_send_stays_not_sent_after_its_own_result_was_published() {
+    let mut f = Fixture::new();
+    f.fake.result = "not sent";
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let dir = f.store.directory().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        turn::Report::for_claim(
+            &Store::open_unchecked(&dir),
+            FirstPartyCli::Pi,
+            Some(&token),
+        )
+        .fail("provider exited", None, Some("correlation".into()))
+        .unwrap();
+    }));
+    let error = f.follow(claim).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "provider follow-up transport fake failed: failed to type into visible Windows Console session session-test: send cause"
+    );
+}
+
+/// Puts back the state of a completion that wrote its journal, event and status but has not
+/// yet released the claim, and holds the lifecycle lock in another thread for `hold`; with
+/// `finish`, that thread then releases the claim and removes the journal as the completion
+/// does. Returns once the lock is held.
+fn hold_mid_completion(
+    dir: &std::path::Path,
+    token: &str,
+    event_file: &str,
+    hold: Duration,
+    finish: bool,
+) -> std::thread::JoinHandle<()> {
+    let store = Store::open_unchecked(dir);
+    turn::Report::for_claim(&store, FirstPartyCli::Pi, Some(token))
+        .complete("done", None, Some("correlation".into()))
+        .unwrap();
+    let mut pending =
+        turn::PendingTurnCompletion::new(token, store.event_strict(event_file).unwrap(), None)
+            .unwrap();
+    pending.event_file = event_file.to_owned();
+    store.write_completion(&pending).unwrap();
+    let claim = store.record(CoreRecord::TurnClaim).path().to_owned();
+    fs::write(&claim, token).unwrap();
+    let (locked, held) = std::sync::mpsc::channel();
+    let dir = dir.to_owned();
+    let handle = std::thread::spawn(move || {
+        let store = Store::open_unchecked(&dir);
+        let lock = store.lock().unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(hold);
+        if finish {
+            fs::remove_file(&claim).unwrap();
+            store.record(CoreRecord::Completion).remove().unwrap();
+        }
+        drop(lock);
+    });
+    held.recv().unwrap();
+    handle
+}
+
+// The evidence is read under the lifecycle lock: a completion that holds the lock while its
+// claim is still installed is waited for, and the released claim it leaves is then read.
+#[test]
+fn the_evidence_is_read_after_a_completion_that_holds_the_lifecycle_lock() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let event_file = claim.receipt().event_file.clone();
+    let dir = f.store.directory().to_owned();
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        *slot.borrow_mut() = Some(hold_mid_completion(
+            &dir,
+            &token,
+            &event_file,
+            Duration::from_millis(300),
+            true,
+        ));
+    }));
+    f.follow(claim).unwrap();
+    holder.borrow_mut().take().unwrap().join().unwrap();
+}
+
+// A lifecycle lock that is not free before the request's deadline leaves the send uncertain.
+#[test]
+fn a_lifecycle_lock_held_past_the_deadline_leaves_the_send_uncertain() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let event_file = claim.receipt().event_file.clone();
+    let dir = f.store.directory().to_owned();
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        let store = Store::open_unchecked(&dir);
+        *slot.borrow_mut() = Some(hold_mid_completion(
+            &dir,
+            &token,
+            &event_file,
+            Duration::from_secs(3),
+            false,
+        ));
+        // The published Result alone, with the claim released, while the lock stays held.
+        fs::remove_file(store.record(CoreRecord::TurnClaim).path()).unwrap();
+        store.record(CoreRecord::Completion).remove().unwrap();
+    }));
+    let mut context = f.context();
+    context.deadline = Instant::now() + Duration::from_millis(500);
+    let started = Instant::now();
+    let undelivered = deliver(
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        context,
+        &f.fake,
+        &f.checks,
+    )
+    .unwrap_err();
+    // Settlement does not wait for the holder either: the caller is answered near its deadline.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(undelivered.uncertain);
+    let error = undelivered.error;
+    assert!(format!("{error:#}").ends_with("send cause"), "{error:#}");
+    holder.borrow_mut().take().unwrap().join().unwrap();
+}
+
+/// Publishes the request's own Result when the fake sends, releasing its claim.
+fn complete_on_send(f: &Fixture, claim: &turn::Claim) {
+    let token = claim.token().to_owned();
+    let dir = f.store.directory().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        turn::Report::for_claim(
+            &Store::open_unchecked(&dir),
+            FirstPartyCli::Pi,
+            Some(&token),
+        )
+        .complete("done", None, Some("correlation".into()))
+        .unwrap();
+    }));
+}
+
+/// Takes the lifecycle lock on another thread and keeps it for two seconds.
+fn busy_lock(dir: &Path) -> std::thread::JoinHandle<()> {
+    let (held, ready) = std::sync::mpsc::channel();
+    let store = Store::open_unchecked(dir);
+    let holder = std::thread::spawn(move || {
+        let _lock = store.lock().unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    ready.recv().unwrap();
+    holder
+}
+fn assert_answered_at_a_300_ms_deadline(started: Instant) {
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(1500),
+        "{elapsed:?}"
+    );
+}
+
+#[test]
+fn a_busy_lock_does_not_delay_an_uncertain_settlement_past_the_deadline() {
+    let f = Fixture::new();
+    let mut claim = f.claim(false);
+    let holder = busy_lock(f.store.directory());
+    let started = Instant::now();
+    claim
+        .settle_delivery(turn::Delivery::Uncertain(
+            &anyhow::anyhow!("send cause"),
+            started + Duration::from_millis(300),
+        ))
+        .unwrap();
+    assert_answered_at_a_300_ms_deadline(started);
+    holder.join().unwrap();
+    assert!(turn::current_claim_token(&f.store).unwrap().is_some());
+}
+
+#[test]
+fn a_busy_lock_does_not_withhold_a_published_result_past_the_deadline() {
+    let f = Fixture::new();
+    let claim = f.claim(false);
+    let event_file = claim.receipt().event_file.clone();
+    update_status(f.store.directory(), SessionState::Working, None, None).unwrap();
+    turn::Report::for_claim(&f.store, FirstPartyCli::Pi, Some(claim.token()))
+        .complete("done", None, Some("correlation".into()))
+        .unwrap();
+    let holder = busy_lock(f.store.directory());
+    let started = Instant::now();
+    let event = turn::published_result(&f.store, &event_file, started + Duration::from_millis(300))
+        .unwrap();
+    assert_answered_at_a_300_ms_deadline(started);
+    assert_eq!(event.message, "done");
+    holder.join().unwrap();
+}
+
+// A request whose deadline has passed takes no lock for the evidence, even a free one: the
+// send stays uncertain.
+#[test]
+fn an_expired_request_does_not_count_its_uncertain_send_as_sent() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    complete_on_send(&f, &claim);
+    let mut context = f.context();
+    context.deadline = Instant::now();
+    let undelivered = deliver(
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        context,
+        &f.fake,
+        &f.checks,
+    )
+    .expect_err("an expired request counted its send as sent");
+    assert!(undelivered.uncertain);
+}
+
+// The evidence is read while this process holds the lifecycle lock.
+#[test]
+fn the_evidence_is_read_while_the_lifecycle_lock_is_held() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    complete_on_send(&f, &claim);
+    let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = observed.clone();
+    turn::EVIDENCE_HOOK.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move |store: &Store| {
+            seen.set(Some(store.try_lock().unwrap().is_none()));
+        }))
+    });
+    f.follow(claim).unwrap();
+    assert_eq!(observed.get(), Some(true), "a second lock was taken");
+}
+
+// After the deadline, uncertain settlement writes `status.error` only when the lock is free
+// at once; a free lock still gets the write and the claim is kept.
+#[test]
+fn an_expired_uncertain_send_still_records_its_error_when_the_lock_is_free() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    let mut context = f.context();
+    context.deadline = Instant::now();
+    let undelivered = deliver(
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        context,
+        &f.fake,
+        &f.checks,
+    )
+    .unwrap_err();
+    assert!(undelivered.uncertain);
+    assert_eq!(
+        f.store.status().unwrap().error.as_deref(),
+        Some("send cause")
+    );
+    assert!(turn::current_claim_token(&f.store).unwrap().is_some());
 }
