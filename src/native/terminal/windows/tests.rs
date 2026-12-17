@@ -387,10 +387,10 @@ pub(super) fn before_console_exit_wait() {
 // While it is held, every image-path query of this thread is refused with access denied, as
 // Windows refuses one of a process that is ending, and counted, and `then` runs once, from
 // inside the exit wait (see `trigger_ending`).
-struct IdentityReadsRefused;
+pub(super) struct IdentityReadsRefused;
 
 impl IdentityReadsRefused {
-    fn new(then: impl FnOnce() + 'static) -> Self {
+    pub(super) fn new(then: impl FnOnce() + 'static) -> Self {
         REFUSE_IDENTITY_READS.with(|refused| refused.set(true));
         REFUSED_READS.with(|count| count.set(0));
         ENDING.with(|slot| *slot.borrow_mut() = Some(Box::new(then)));

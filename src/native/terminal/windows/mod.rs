@@ -895,7 +895,8 @@ fn end_console_processes(
 // the root has ended. One that does not is stalled, and its tab would stay open after
 // the session is closed: it is ended here, without a failure code, so that Windows
 // Terminal closes the tab. A host that has ended, or another process behind its pid, is
-// left alone; a host that cannot be inspected is an error, and nothing is ended.
+// left alone; a host that cannot be inspected is an error. An inspection error prevents this
+// function from ending the host.
 fn end_tab_host(recorded: Option<&(u32, WindowsProcessIdentity)>) -> Result<()> {
     let Some((pid, identity)) = recorded else {
         return Ok(());

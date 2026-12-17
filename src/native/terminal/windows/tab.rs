@@ -20,8 +20,8 @@
 //!   belongs to. Rewritten with `accepted` once the surface is bound. Removing it cancels
 //!   the attempt.
 //! - `console-host-offer.json`, written by the host: the suspended root and the terminal
-//!   window that hosts the tab; `started` once the root runs and the host has left the
-//!   console; or the reason it refused.
+//!   window that hosts the tab; `started` once the host has resumed the root and returned
+//!   from its bounded attempt to leave the console; or the reason it refused.
 //! - `console-host-decision`, created exactly once, by the host to start the root or by
 //!   the launcher to give the tab up after it accepted the offer. Whoever creates it has
 //!   decided; the other side finds it there.
@@ -103,8 +103,7 @@ const ATTEMPT_ENV: &str = "AGENT_BRIDGE_CONSOLE_HOST_ATTEMPT";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 // How long a tab may take to offer its root before a console window is created instead.
 const OFFER_TIMEOUT: Duration = Duration::from_secs(8);
-// How long the host may take to start the root and leave the console once the surface
-// is bound.
+// How long the launcher waits for start confirmation after binding.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 // How long the host waits for the started root to attach to the tab's console. Shorter
 // than `START_TIMEOUT`, because the host confirms the start only afterwards.
@@ -135,7 +134,8 @@ struct HostOffer {
     // The terminal window that hosts the tab, or 0 when the console reports none.
     #[serde(default)]
     window: u64,
-    // Written once the root runs and the host has left the console.
+    // Set after the host has resumed the root and returned from its bounded attempt to
+    // leave the console.
     #[serde(default)]
     started: bool,
     #[serde(default)]
@@ -481,16 +481,15 @@ impl HostConsole for TabConsole {
     }
 
     fn discard_pending_input(&self) -> Result<()> {
-        let input = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("CONIN$")
-            .context("failed to open the tab's console input")?;
-        if unsafe { FlushConsoleInputBuffer(input.as_raw_handle()) } == 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("failed to discard the input typed into the tab");
-        }
-        Ok(())
+        discard_console_input(
+            || {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("CONIN$")
+            },
+            |input| unsafe { FlushConsoleInputBuffer(input.as_raw_handle()) },
+        )
     }
 
     // The session's console processes are ended with a failure code when it is closed,
@@ -516,6 +515,20 @@ impl HostConsole for TabConsole {
             std::thread::sleep(POLL_INTERVAL);
         }
     }
+}
+
+// Opens the console input and discards what it holds; either failure is an error. Tests pass
+// their own open and flush.
+fn discard_console_input(
+    open: impl FnOnce() -> std::io::Result<std::fs::File>,
+    flush: impl FnOnce(&std::fs::File) -> i32,
+) -> Result<()> {
+    let input = open().context("failed to open the tab's console input")?;
+    if flush(&input) == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to discard the input typed into the tab");
+    }
+    Ok(())
 }
 
 fn host(directory: &Path, inherited_attempt: Option<&str>, console: &dyn HostConsole) {
@@ -1023,7 +1036,8 @@ mod tests {
         attempt: String,
         marker: PathBuf,
         calls: std::sync::Mutex<Vec<String>>,
-        discard_fails: std::sync::atomic::AtomicBool,
+        // 0: the discard succeeds; 1: opening the input fails; 2: the flush fails.
+        discard_failure: std::sync::atomic::AtomicU8,
     }
 
     impl RecordingConsole {
@@ -1033,7 +1047,7 @@ mod tests {
                 attempt: attempt.to_owned(),
                 marker: marker.to_owned(),
                 calls: std::sync::Mutex::new(Vec::new()),
-                discard_fails: std::sync::atomic::AtomicBool::new(false),
+                discard_failure: std::sync::atomic::AtomicU8::new(0),
             })
         }
 
@@ -1060,10 +1074,18 @@ mod tests {
                 self.marker.exists(),
                 self.directory.join(DECISION_FILE).exists()
             ));
-            if self.discard_fails.load(std::sync::atomic::Ordering::SeqCst) {
-                bail!("failed to discard the input typed into the tab");
-            }
-            Ok(())
+            let failure = self
+                .discard_failure
+                .load(std::sync::atomic::Ordering::SeqCst);
+            discard_console_input(
+                || match failure {
+                    1 => Err(std::io::Error::from_raw_os_error(
+                        windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32,
+                    )),
+                    _ => fs::File::open(std::env::current_exe().unwrap()),
+                },
+                |_| i32::from(failure != 2),
+            )
         }
 
         fn leave_once_attached(&self, _root: &CreatedProcess) {
@@ -1111,7 +1133,7 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "started");
         // The host decides before the root runs and discards what was typed into the new
-        // tab; it confirms the start only after it has left the console.
+        // tab; it attempts to leave the console before it confirms the start.
         assert_eq!(
             console.calls(),
             [
@@ -1129,45 +1151,51 @@ mod tests {
         assert_eq!(host_identity, query_process_identity(host_pid).unwrap());
     }
 
-    // What was typed into the new tab must not reach the session. A host that cannot discard
-    // it does not start the root, ends it, and says so, as when the root cannot be started.
+    // What was typed into the new tab must not reach the session. A host that cannot open the
+    // console input or discard what it holds does not start the root, ends it, and says so,
+    // as when the root cannot be started.
     #[test]
     fn a_host_that_cannot_discard_typed_input_does_not_start_the_root() {
-        let directory = tempfile::tempdir().unwrap();
-        let marker = directory.path().join("started.txt");
-        let mut accepted = request(directory.path(), "attempt-13", &marker);
-        accepted.accepted = true;
-        write_record(&directory.path().join(REQUEST_FILE), &accepted).unwrap();
-        let console = RecordingConsole::new(directory.path(), "attempt-13", &marker);
-        console
-            .discard_fails
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for (failure, error) in [
+            (1, "failed to open the tab's console input"),
+            (2, "failed to discard the input typed into the tab"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let marker = directory.path().join("started.txt");
+            let mut accepted = request(directory.path(), "attempt-13", &marker);
+            accepted.accepted = true;
+            write_record(&directory.path().join(REQUEST_FILE), &accepted).unwrap();
+            let console = RecordingConsole::new(directory.path(), "attempt-13", &marker);
+            console
+                .discard_failure
+                .store(failure, std::sync::atomic::Ordering::SeqCst);
 
-        host(directory.path(), Some("attempt-13"), console.as_ref());
+            host(directory.path(), Some("attempt-13"), console.as_ref());
 
-        let offer = console.offer();
-        assert!(!offer.started, "the start was confirmed");
-        assert!(
-            offer
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("failed to discard the input")),
-            "{:?}",
-            offer.error
-        );
-        assert!(!marker.exists(), "the root ran");
-        assert_eq!(
-            console.calls(),
-            [
-                "window",
-                "discard input; root ran: false, start decided: true"
-            ]
-        );
-        assert!(
-            super::super::verify_process_identity(offer.pid, offer.identity.as_ref().unwrap())
-                .is_err(),
-            "the root survived"
-        );
+            let offer = console.offer();
+            assert!(!offer.started, "{error}: the start was confirmed");
+            assert!(
+                offer
+                    .error
+                    .as_deref()
+                    .is_some_and(|offered| offered.contains(error)),
+                "{error}: {:?}",
+                offer.error
+            );
+            assert!(!marker.exists(), "{error}: the root ran");
+            assert_eq!(
+                console.calls(),
+                [
+                    "window",
+                    "discard input; root ran: false, start decided: true"
+                ]
+            );
+            assert!(
+                super::super::verify_process_identity(offer.pid, offer.identity.as_ref().unwrap())
+                    .is_err(),
+                "{error}: the root survived"
+            );
+        }
     }
 
     // A close knows the host only by its record. A host that cannot write it offers no
@@ -1317,17 +1345,28 @@ mod tests {
         }
     }
 
-    fn suspended_root() -> (HeldRoot, WindowsProcessIdentity) {
-        let root = CreatedProcess::create(
-            Path::new(&std::env::var_os("ComSpec").unwrap()),
-            "cmd.exe /d /c exit 0",
-            CREATE_SUSPENDED,
-            &startup(),
-            None,
+    // Held from its creation, so that nothing that fails afterwards leaves it behind.
+    fn created_root() -> HeldRoot {
+        HeldRoot(
+            CreatedProcess::create(
+                Path::new(&std::env::var_os("ComSpec").unwrap()),
+                "cmd.exe /d /c exit 0",
+                CREATE_SUSPENDED,
+                &startup(),
+                None,
+            )
+            .unwrap(),
         )
-        .unwrap();
-        let identity = query_process_identity_from_handle(root.process.as_raw_handle()).unwrap();
-        (HeldRoot(root), identity)
+    }
+
+    fn root_identity(root: &HeldRoot) -> WindowsProcessIdentity {
+        query_process_identity_from_handle(root.process.as_raw_handle()).unwrap()
+    }
+
+    fn suspended_root() -> (HeldRoot, WindowsProcessIdentity) {
+        let root = created_root();
+        let identity = root_identity(&root);
+        (root, identity)
     }
 
     // A suspended root as the host creates it: inside the job that holds it.
@@ -1419,29 +1458,73 @@ mod tests {
         (tab, root)
     }
 
-    // A test that fails before its own cleanup leaves no suspended root behind.
+    // A duplicate of a root's creation handle, which ends the root when it is dropped, whatever
+    // the guard under test did.
+    struct Duplicate(OwnedHandle);
+
+    impl Duplicate {
+        fn of(root: &HeldRoot) -> Self {
+            use windows_sys::Win32::{
+                Foundation::DuplicateHandle,
+                Storage::FileSystem::SYNCHRONIZE,
+                System::Threading::{GetCurrentProcess, PROCESS_TERMINATE},
+            };
+            let mut handle = std::ptr::null_mut();
+            assert_ne!(
+                unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        root.process.as_raw_handle(),
+                        GetCurrentProcess(),
+                        &mut handle,
+                        PROCESS_TERMINATE | SYNCHRONIZE,
+                        0,
+                        0,
+                    )
+                },
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            Self(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+
+        fn exited(&self) -> bool {
+            unsafe { WaitForSingleObject(self.0.as_raw_handle(), 2_000) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for Duplicate {
+        fn drop(&mut self) {
+            let _ = terminate_process_until(self.0.as_raw_handle(), deadline());
+        }
+    }
+
+    // A test that fails after the root was created, at its identity read or at a later
+    // assertion, leaves no suspended root behind.
     #[test]
     fn a_failed_surface_test_ends_its_root() {
-        use windows_sys::Win32::{
-            Storage::FileSystem::SYNCHRONIZE, System::Threading::OpenProcess,
-        };
         let directory = tempfile::tempdir().unwrap();
-        let mut watched = None;
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (tab, _root) = surface(directory.path(), "attempt-14");
-            // The root's own handle keeps its PID from being reused while this one is opened.
-            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, tab.pid) };
-            assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
-            watched = Some(unsafe { OwnedHandle::from_raw_handle(handle) });
-            panic!("a failing assertion");
-        }));
-        assert!(failed.is_err());
-        let watched = watched.unwrap();
-        assert_eq!(
-            unsafe { WaitForSingleObject(watched.as_raw_handle(), 2_000) },
-            WAIT_OBJECT_0,
-            "the suspended root survived the failed test"
-        );
+        for read_refused in [true, false] {
+            let mut duplicate = None;
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if read_refused {
+                    let root = created_root();
+                    duplicate = Some(Duplicate::of(&root));
+                    let _refused = super::super::tests::IdentityReadsRefused::new(|| {});
+                    root_identity(&root);
+                } else {
+                    let (_tab, root) = surface(directory.path(), "attempt-14");
+                    duplicate = Some(Duplicate::of(&root));
+                    panic!("a failing assertion");
+                }
+            }));
+            assert!(failed.is_err());
+            assert!(
+                duplicate.unwrap().exited(),
+                "read refused {read_refused}: the suspended root survived the failed test"
+            );
+        }
     }
 
     fn deadline() -> Instant {

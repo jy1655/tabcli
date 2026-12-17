@@ -123,17 +123,18 @@
   recognizes the recorded tab host by its PID and the
   [Windows process identity comparison](attestation.md), using the host record in
   `console-host-process.json`. The host offers no root before it has written that record.
-  A close that finds an unreadable host record, or a running process with the host's PID that
-  it cannot inspect, ends nothing, settles nothing and keeps the handle. A host still running
+  An unreadable host record or a failed identity read of a still-running host candidate in
+  the console list stops close before it ends any process. If inspection fails during
+  subsequent host cleanup, the root or other console processes may already have ended. In
+  either case close reports the error and retains the handle for retry. A host still running
   a second after its root exits is stalled.
   An authorized close ends the recorded host with a successful exit code, including when
   explicit close settles a retained console on proven root absence.
 - A separate console window can stay open while clients remain attached after the root exits.
   In Windows Terminal, successful host exit closes the tab and ends attached clients,
   including any wrapper or provider still attached.
-- The console helper reads the session's provider only for the actions other than close: a
-  provider name this binary does not support refuses those actions, never a close of a
-  verified surface.
+- The console helper requires a valid manifest for every action. Only close accepts a
+  provider name this binary does not recognize.
 - An owned close ends the console processes it found when it attached. A process that the
   session starts while it is being closed can survive the close if it is outside the session's
   job; this holds for both surfaces.
@@ -166,11 +167,10 @@
   tab host included, and settles nothing. An explicit close's decision reads the record first:
   it refuses a bound owner it cannot verify, and treats a record it cannot read or decode as no
   verified owner.
-- For a bound console that is not a copy, an owner record with another platform's fields
-  grants no live-owner authority, and attestation reports it Unknown, which keeps prune from
-  removing the session. An explicit close still proves the owner's exit or PID reuse from
-  Windows itself, refuses while the owner may run, and settles only once the bound root is
-  proved absent, ending the recorded tab host as above.
+- For a native Windows console, a session-bound owner record with another platform's fields
+  gives explicit close no live-owner authority. Attestation returns Unknown and blocks prune.
+  Explicit close can still establish exit or PID reuse independently through Windows and
+  proceed to tab-host cleanup and settlement only after proving the bound root absent.
 - The close posts the window close message as a best effort, when the console has a window; a
   delivered close event can make clients exit before the termination requests, and the
   wrapper handles no console control event, so a wrapper can end before its provider. The

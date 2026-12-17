@@ -261,8 +261,7 @@ fn run_with(
     } else {
         verify_owner(&directory, id, &session)?;
     }
-    // A verified close does not depend on the provider: a provider name this binary does not
-    // support stops every other action, never a close.
+    // A provider name this binary does not support stops every action but a verified close.
     let action = if request.is_close() {
         ResolvedAction::Close
     } else {
