@@ -112,6 +112,7 @@ fn workspace_trust_requires_exact_positive_but_respects_parent_decline() {
 
 // Pi's trust under another spelling of the folder ends the walk: Pi stops there, so a parent's
 // decline does not apply, and the folder has no exact trust. Without it the parent declines.
+// A parent's trust under another spelling ends the walk the same way.
 #[test]
 fn a_trust_under_another_spelling_ends_the_parent_walk() {
     use super::super::super::consent::{self, Trust};
@@ -142,6 +143,22 @@ fn a_trust_under_another_spelling_ends_the_parent_walk() {
             expected
         );
     }
+    let mut other_parent = format!("{parent}{}", std::path::MAIN_SEPARATOR);
+    if cfg!(windows) {
+        other_parent = other_parent.to_uppercase();
+    }
+    let grandparent =
+        consent::native_key(tmp.path().canonicalize().unwrap().parent().unwrap()).unwrap();
+    std::fs::remove_file(&store).unwrap();
+    write_json_atomic(
+        &store,
+        &serde_json::json!({ other_parent: true, grandparent: false }),
+    )
+    .unwrap();
+    assert_eq!(
+        ADAPTER.workspace_trust(&workspace, &env, None).unwrap(),
+        Trust::Absent
+    );
 }
 
 // Pi rejects a whole store that holds a value other than a boolean or null, so it supplies no
