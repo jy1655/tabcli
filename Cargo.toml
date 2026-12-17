@@ -37,6 +37,13 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 proc-macro2 = "1"
 syn = { version = "3", features = ["full", "visit"] }
 
+# Line tables keep file and line numbers in panics and backtraces without full debug info.
+# On Windows a cold build, test compilation and Clippy cycle used about a fifth less CPU time and
+# wrote a third less data with line tables. The test profile inherits this setting. The release
+# profile is unaffected.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = true
 codegen-units = 1
