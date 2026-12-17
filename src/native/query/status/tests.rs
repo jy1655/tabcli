@@ -192,6 +192,7 @@ fn status_maps_each_judgment_to_its_documented_output() {
     assert_eq!(flags(&observed, None), ["records_partially_unreadable"]);
     observed.active = Some(Ok(ActiveRequestStatus {
         state: RequestState::Pending,
+        published: false,
         elapsed_ms: None,
         elapsed_reason: Some("no_published_result"),
     }));
@@ -472,18 +473,40 @@ fn status_decodes_only_latest_and_reuses_it_for_active_elapsed() {
     );
 }
 
-// A cancel record adds no decode to the listing: a cancel of the current Claim reuses the
-// active request's decode, and status leaves a cancel of another Claim unresolved. The
-// fixture's active event is the latest; without it the earlier one is.
+// A cancel record adds no decode to the listing: a cancel of the current Claim is judged
+// from the active request's outcome, and status leaves a cancel of another Claim
+// unresolved. The fixture's active event is the latest; without it the earlier one is.
 #[test]
 fn a_cancel_record_adds_no_event_decode_to_the_listing() {
-    for (journaled, earlier, decodes, flagged) in [
-        (JournaledEventState::Committed, false, 1, false),
-        (JournaledEventState::Committed, true, 1, false),
-        (JournaledEventState::Absent, false, 1, true),
+    for (journaled, journal, earlier, flagged, active_state) in [
+        (
+            JournaledEventState::Committed,
+            true,
+            false,
+            false,
+            "completed",
+        ),
+        (
+            JournaledEventState::Committed,
+            true,
+            true,
+            false,
+            "completed",
+        ),
+        (
+            JournaledEventState::Absent,
+            true,
+            false,
+            true,
+            "recovery_required",
+        ),
+        (JournaledEventState::Absent, false, false, true, "pending"),
     ] {
         let fixture = seed_close_fixture(journaled);
         let directory = &fixture.directory;
+        if !journal {
+            fs::remove_file(directory.join("turn.completion.json")).unwrap();
+        }
         // An older published request beside the fixture's active one.
         write_json_atomic(
             &directory.join("events/event-000.json"),
@@ -515,7 +538,11 @@ fn a_cancel_record_adds_no_event_decode_to_the_listing() {
         .unwrap();
         let (value, reads) = with_event_read_count(|| test_value_in(directory.parent().unwrap()));
         let attention = &value["sessions"][0]["attention"];
-        assert_eq!(reads, decodes, "earlier={earlier} {value}");
+        assert_eq!(reads, 1, "earlier={earlier} {value}");
+        assert_eq!(
+            value["sessions"][0]["active_request"]["request_state"], active_state,
+            "{value}"
+        );
         assert_eq!(
             attention
                 .as_array()

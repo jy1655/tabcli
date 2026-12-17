@@ -6,7 +6,7 @@ use crate::native::session;
 use crate::native::session::origin::OriginEnvironment;
 use observation::judgment::Surface;
 use observation::judgment::{BoundOwner, OwnerJudgment};
-use observation::{DecodedEvents, Observation, ResultReference};
+use observation::{DecodedEvents, EventReads, Observation, ResultReference};
 
 pub(super) fn inspect_inner(id: &str, json: bool) -> Result<()> {
     let directory = Reader::session_directory(id)?;
@@ -50,12 +50,12 @@ pub(super) fn inspect_inner(id: &str, json: bool) -> Result<()> {
 }
 
 /// Reads the Observation with its lifecycle lock and keeps the lock through the latest
-/// Result and every historical elapsed read (D18). Each distinct event is decoded once.
+/// Result and every historical elapsed read (D18). Its decodes follow [`DecodedEvents`].
 pub(in crate::native) fn inspect_value(reader: &Reader, id: &str) -> Result<Value> {
     let mut clock = SystemClock;
     let events = DecodedEvents::default();
     value_with(
-        Observation::read_locked_in(reader, &events)?,
+        Observation::read_locked_in(reader, EventReads::Kept(&events))?,
         &events,
         reader,
         id,

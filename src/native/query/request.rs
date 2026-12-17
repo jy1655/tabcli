@@ -319,8 +319,7 @@ pub(super) fn usage_text(value: &Value) -> Option<String> {
         Some(first) => first.to_uppercase().collect::<String>() + provider_name.as_str(),
         None => String::new(),
     };
-    let provider_name = agent_bridge::terminal_safe_text(&provider_name, false);
-    Some(format!(
+    let line = format!(
         "usage: {provider_name} reported {} input, {} output, {} cache read, {} cache write, {} total tokens over {runs} run{} (coverage {})",
         count("input_tokens"),
         count("output_tokens"),
@@ -332,7 +331,9 @@ pub(super) fn usage_text(value: &Value) -> Option<String> {
             .get("coverage")
             .and_then(Value::as_str)
             .unwrap_or("unknown"),
-    ))
+    );
+    // The provider and the coverage come from records; neither may move the terminal.
+    Some(agent_bridge::terminal_safe_text(&line, false))
 }
 
 pub(super) fn elapsed_text(value: &Value) -> String {

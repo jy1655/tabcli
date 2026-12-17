@@ -57,7 +57,8 @@ pub(super) fn codex_owned_string(payload: &serde_json::Value, key: &str) -> Opti
     codex_string(payload, key).map(str::to_owned)
 }
 
-// Exact IDE wrapper from Codex's prompt renderer; source evidence is in docs/agents/codex.md.
+// Exact IDE wrapper from Codex's prompt renderer. See docs/releases/0.0.10.md for the
+// headings and source version and docs/agents/codex.md for the binding rule.
 const IDE_CONTEXT_HEADING: &str = "# Context from my IDE setup:";
 const IDE_REQUEST_HEADING: &str = "## My request for Codex:";
 

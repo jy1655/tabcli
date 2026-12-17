@@ -288,9 +288,10 @@ fn a_parse_failure_prints_json_only_for_the_commands_describe_names() {
     ];
     if let Some(marker) = std::env::var_os(PARSE_FAILURE_CHILD) {
         // The child's prune runs only over the missing root inside the temporary root its
-        // parent made: the role names that root, the override is its missing state root,
-        // and the parent's sentinel is in it.
+        // parent made: the role names that absolute root, the override is its state root,
+        // which does not exist, and the parent's sentinel is in it.
         let marker = std::path::PathBuf::from(marker);
+        assert!(marker.is_absolute(), "the child role names no root");
         assert_eq!(
             std::env::var_os(STATE_DIR_ENV).as_deref(),
             Some(marker.join(PARSE_FAILURE_STATE).as_os_str()),
@@ -299,6 +300,13 @@ fn a_parse_failure_prints_json_only_for_the_commands_describe_names() {
         assert!(
             marker.join(PARSE_FAILURE_SENTINEL).is_file(),
             "the child's root has no sentinel"
+        );
+        assert_eq!(
+            fs::symlink_metadata(marker.join(PARSE_FAILURE_STATE))
+                .map_err(|error| error.kind())
+                .err(),
+            Some(std::io::ErrorKind::NotFound),
+            "the child's state root exists"
         );
         for (name, rest) in CASES {
             println!("{name}_BEGIN");
@@ -385,6 +393,26 @@ fn a_parse_failure_child_refuses_a_root_its_parent_did_not_mark() {
         assert!(!text.contains("_BEGIN"), "{text:?}");
         assert!(!state.exists());
     }
+    // A marked root whose state root exists, with a session prune would remove.
+    let existing = marked.path().join(PARSE_FAILURE_STATE);
+    let eligible = existing.join("session-free");
+    fs::create_dir_all(eligible.join("events")).unwrap();
+    crate::native::session::test_support::lifecycle::write_test_manifest(&eligible);
+    let status = crate::native::session::SessionStatus {
+        state: crate::native::session::SessionState::Closed,
+        generation: 2,
+        updated_unix_ms: 5,
+        exit_code: None,
+        error: None,
+        residual_surface: None,
+    };
+    let store = Store::open_unchecked(&eligible);
+    store.write_closed(&status).unwrap();
+    store.write_status(&status).unwrap();
+    let output = parse_failure_child(marked.path(), &existing);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!String::from_utf8(output.stdout).unwrap().contains("_BEGIN"));
+    assert!(eligible.exists());
 }
 
 #[test]

@@ -1540,8 +1540,9 @@ fn status_human_strings_cannot_inject_terminal_controls() {
     assert!(!text.contains('\u{1b}'));
 }
 
-// inspect's provider line and result's usage line escape the manifest's provider, so a
-// control sequence in it reaches the terminal as text, on the same lines as a plain name.
+// inspect's provider line and result's usage line escape the manifest's provider and the
+// event's usage coverage, so a control sequence in them reaches the terminal as text, on
+// the same lines as plain values; the JSON keeps the recorded text.
 #[test]
 fn inspect_and_result_usage_human_lines_cannot_inject_terminal_controls() {
     let fixture = Fixture::new();
@@ -1575,6 +1576,20 @@ fn inspect_and_result_usage_human_lines_cannot_inject_terminal_controls() {
         assert!(text.contains("odex\\n\\u{1b}[31m"), "{args:?}: {text:?}");
         assert_eq!(text.lines().count(), lines, "{args:?}: {text:?}");
     }
+    manifest["provider"] = json!("claude");
+    write(&fixture.directory.join("manifest.json"), &manifest);
+    event["usage"]["coverage"] = json!("complete\n\u{1b}[31m");
+    write(&fixture.directory.join("events/event-1.json"), &event);
+    let text = human(commands[1]);
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert!(
+        text.contains("(coverage complete\\n\\u{1b}[31m)"),
+        "{text:?}"
+    );
+    assert_eq!(text.lines().count(), plain[1], "{text:?}");
+    let json: Value =
+        serde_json::from_str(&human(&["result", "session-observe", "--latest", "--json"])).unwrap();
+    assert_eq!(json["usage"]["coverage"], "complete\n\u{1b}[31m");
 }
 
 fn wait_second_session(fixture: &Fixture) -> PathBuf {
