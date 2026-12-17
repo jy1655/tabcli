@@ -1154,10 +1154,12 @@ fn status_matches_tombstone(status: &SessionStatus, tombstone: &SessionStatus) -
 
 /// Whether a close is settled and its cleanup done, read without the lifecycle lock: a
 /// tombstone that says closed, a status that matches it, and none of the records that
-/// `converge_interrupted` settles. After its tombstone and status a close only removes those
-/// records, the claim before the journal, so reading them in this order cannot find a close
-/// settled early. Repair changes nothing in such a session, a copy included. A record that
-/// cannot be read counts as not settled.
+/// `converge_interrupted` settles. Once the tombstone and a matching status are written,
+/// nothing writes the completion journal, the turn claim or the legacy resume records again;
+/// a close or Repair only removes them. So a reading that finds all of them absent after the
+/// tombstone and status cannot find a close settled early, whatever the order of the reads.
+/// Repair changes nothing in such a session, a copy included. A record that cannot be read
+/// counts as not settled.
 pub(in crate::native) fn close_settled(store: &Store) -> bool {
     (|| -> Result<bool> {
         let Some(tombstone) = store.closed_if_present()? else {

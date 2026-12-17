@@ -1815,13 +1815,14 @@ remove, then gives a count, or says `no eligible closed TAB sessions`. JSON has 
 `closed_before_days`, and `pruned`, and `failed` (objects with `session` and `error`) when a
 session could not be removed.
 
-No eligible sessions is success. Invalid retention, missing acknowledgement, and I/O or owner
-inspection errors can fail. Correct the retention value or include `--explicit` only when you intend
-to delete the records. Removal is per directory: a session whose owner inspection or removal fails
-is reported under `failed` and the others are still pruned; the command then exits nonzero with
-`ok: false`. An error reading the state root itself ends the run, after reporting any removals made
-before it. For an I/O or owner error, inspect the named session before retrying. Preserve any results
-you need before pruning.
+No eligible sessions is success. Invalid retention, missing acknowledgement and I/O errors can fail
+the command. Correct the retention value or include `--explicit` only when you intend to delete the
+records. An unreadable or malformed native owner record or an unverified native owner blocks pruning
+of that session without adding it to `failed`. Removal is per directory: if a per-session
+filesystem check returns an error or removal fails, TAB reports the session under `failed`,
+continues with the remaining entries and exits nonzero with `ok: false`. An error reading the state
+root itself ends the run, after reporting any removals made before it. Inspect the named session
+before retrying. Preserve any results you need before pruning.
 
 ## close-session
 

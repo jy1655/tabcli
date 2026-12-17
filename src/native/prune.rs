@@ -1,6 +1,6 @@
 //! Removal of closed session records past their retention window.
 use super::args::{option_value, set_flag_once, set_once};
-use crate::native::session::primitives::unix_ms;
+use crate::native::session::primitives::{unix_ms, valid_session_id};
 use crate::native::session::{CoreRecord, Reader, SessionState};
 use crate::native::{NativeCommand, session};
 use anyhow::{Context, Result, bail};
@@ -135,19 +135,35 @@ pub(super) fn prune_closed_sessions(root: &Path, cutoff_unix_ms: u128) -> Result
     Ok(pruned.removed)
 }
 
-/// Removes the eligible closed sessions under `root` into `pruned`. A session whose owner
-/// inspection, recheck or removal fails is recorded in `pruned.failed` and the run goes on;
-/// an error of the state root itself ends the run and leaves what was done in `pruned`.
+/// Removes the eligible closed sessions under `root` into `pruned`. A per-session error is
+/// recorded in `pruned.failed` and the run continues. A state-root error ends the run and
+/// leaves prior results in `pruned`.
 pub(super) fn prune_into(root: &Path, cutoff_unix_ms: u128, pruned: &mut Pruned) -> Result<()> {
-    if !root.is_dir() {
-        return Ok(());
+    match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => (),
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect state directory {}", root.display()));
+        }
     }
     let canonical_root = root
         .canonicalize()
         .with_context(|| format!("failed to resolve state directory {}", root.display()))?;
     for entry in session::enumerate::enumerate(root, session::enumerate::CheckOrder::FileTypeFirst)?
     {
-        let entry = entry.map_err(session::enumerate::Fault::into_io)?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(session::enumerate::Fault::FileType { id, error }) if valid_session_id(&id) => {
+                let error = anyhow::Error::new(error).context(format!(
+                    "failed to read the file type of session entry {id}"
+                ));
+                pruned.failed.push((id, error));
+                continue;
+            }
+            Err(fault) => return Err(fault.into_io().into()),
+        };
         let id = entry.id;
         match prune_one(&canonical_root, &entry.directory, &id, cutoff_unix_ms) {
             Ok(true) => pruned.removed.push(id),
@@ -156,6 +172,23 @@ pub(super) fn prune_into(root: &Path, cutoff_unix_ms: u128, pruned: &mut Pruned)
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The id of a session whose removal fails with an injected error.
+    static FAILING_REMOVAL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn remove_session_directory(directory: &Path, id: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAILING_REMOVAL.with(|slot| slot.borrow().as_deref() == Some(id)) {
+        return Err(std::io::Error::other("injected removal failure"));
+    }
+    #[cfg(not(test))]
+    let _ = id;
+    session::RecordStore::at(directory).remove_directory_all()
 }
 
 fn prune_one(
@@ -204,8 +237,7 @@ fn prune_one(
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Ok(false);
     }
-    session::RecordStore::at(directory)
-        .remove_directory_all()
+    remove_session_directory(directory, id)
         .with_context(|| format!("failed to prune closed session {id}"))?;
     Ok(true)
 }
@@ -236,45 +268,17 @@ mod tests {
         directory
     }
 
-    /// Keeps a file inside `directory` from being removed while it lives.
-    struct Held {
-        #[cfg(windows)]
-        _file: fs::File,
-        #[cfg(unix)]
-        events: PathBuf,
-    }
-
-    impl Held {
-        fn in_session(directory: &Path) -> Self {
-            let held = directory.join("events").join("held.json");
-            fs::write(&held, b"{}").unwrap();
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                // Shared for reading only, so the file cannot be deleted while it is open.
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
-                    .open(held)
-                    .unwrap();
-                Self { _file: file }
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let events = directory.join("events");
-                fs::set_permissions(&events, fs::Permissions::from_mode(0o555)).unwrap();
-                Self { events }
+    /// Runs `run` with the removal of session `id` failing.
+    fn failing_removal<T>(id: &str, run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAILING_REMOVAL.with(|slot| slot.borrow_mut().take());
             }
         }
-    }
-
-    #[cfg(unix)]
-    impl Drop for Held {
-        fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.events, fs::Permissions::from_mode(0o755));
-        }
+        FAILING_REMOVAL.with(|slot| *slot.borrow_mut() = Some(id.to_owned()));
+        let _reset = Reset;
+        run()
     }
 
     fn entries(directories: &[&Path]) -> Vec<std::io::Result<TestEntry>> {
@@ -290,19 +294,138 @@ mod tests {
             .collect()
     }
 
+    // The command boundary: what `prune-sessions --json` prints and returns when one
+    // session cannot be removed and another can, in either enumeration order.
+    #[test]
+    fn the_command_reports_a_partial_prune_before_it_fails() {
+        const CHILD: &str = "AGENT_BRIDGE_PARTIAL_PRUNE_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            println!("PRUNE_BEGIN");
+            let outcome = failing_removal("session-held", || {
+                crate::native::run(
+                    crate::native::parse_args([
+                        "prune-sessions",
+                        "--closed-before-days",
+                        "1",
+                        "--explicit",
+                        "--json",
+                    ])
+                    .unwrap(),
+                )
+            });
+            println!("PRUNE_END");
+            match outcome {
+                Ok(()) => println!("OUTCOME ok"),
+                Err(error) => println!("OUTCOME error: {error:#}"),
+            }
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let held = closed_session(root.path(), "session-held");
+        let free = closed_session(root.path(), "session-free");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::prune::tests::the_command_reports_a_partial_prune_before_it_fails",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env(
+                crate::native::session::primitives::STATE_DIR_ENV,
+                root.path(),
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let printed = text
+            .split("PRUNE_BEGIN\n")
+            .nth(1)
+            .unwrap()
+            .split("PRUNE_END\n")
+            .collect::<Vec<_>>();
+        let value: serde_json::Value =
+            serde_json::from_str(printed[0]).unwrap_or_else(|error| panic!("{error}: {text:?}"));
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "ok": false,
+                "closed_before_days": 1,
+                "pruned": ["session-free"],
+                "failed": [{
+                    "session": "session-held",
+                    "error": "failed to prune closed session session-held: injected removal failure",
+                }],
+            })
+        );
+        assert!(
+            printed[1].starts_with("OUTCOME error: failed to prune 1 closed session(s)\n"),
+            "{text:?}"
+        );
+        assert!(!free.exists());
+        assert!(held.exists());
+    }
+
     #[test]
     fn a_session_that_cannot_be_removed_leaves_the_later_ones_pruned() {
         let root = tempfile::tempdir().unwrap();
         let held = closed_session(root.path(), "session-held");
         let free = closed_session(root.path(), "session-free");
-        let _held = Held::in_session(&held);
-        let result = with_entries(entries(&[&held, &free]), || {
-            prune_closed_sessions(root.path(), 500)
+        let result = failing_removal("session-held", || {
+            with_entries(entries(&[&held, &free]), || {
+                prune_closed_sessions(root.path(), 500)
+            })
         });
         assert!(!free.exists());
         let error = format!("{:#}", result.unwrap_err());
+        assert_eq!(
+            error,
+            "failed to prune closed session session-held: injected removal failure"
+        );
+    }
+
+    #[test]
+    fn a_session_whose_entry_type_cannot_be_read_is_reported_and_the_run_goes_on() {
+        let root = tempfile::tempdir().unwrap();
+        let unread = root.path().join("session-unread");
+        let free = closed_session(root.path(), "session-free");
+        let mut faults = vec![Ok(TestEntry {
+            id: "session-unread".into(),
+            directory: unread,
+            directory_kind: Err(std::io::Error::other("kind fault")),
+        })];
+        faults.extend(entries(&[&free]));
+        let mut pruned = Pruned::default();
+        with_entries(faults, || prune_into(root.path(), 500, &mut pruned)).unwrap();
+        assert_eq!(pruned.removed, ["session-free"]);
+        assert_eq!(pruned.failed.len(), 1);
+        assert_eq!(pruned.failed[0].0, "session-unread");
+        assert_eq!(
+            format!("{:#}", pruned.failed[0].1),
+            "failed to read the file type of session entry session-unread: kind fault"
+        );
+        assert!(!free.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_state_root_that_cannot_be_inspected_is_an_error_and_an_absent_one_is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let absent = parent.path().join("absent");
+        assert!(prune_closed_sessions(&absent, 500).unwrap().is_empty());
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let locked = parent.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = prune_closed_sessions(&locked.join("state"), 500);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = format!("{:#}", result.unwrap_err());
         assert!(
-            error.starts_with("failed to prune closed session session-held"),
+            error.starts_with("failed to inspect state directory "),
             "{error}"
         );
     }
@@ -312,10 +435,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let held = closed_session(root.path(), "session-held");
         let free = closed_session(root.path(), "session-free");
-        let _held = Held::in_session(&held);
         let mut pruned = Pruned::default();
-        with_entries(entries(&[&held, &free]), || {
-            prune_into(root.path(), 500, &mut pruned)
+        failing_removal("session-held", || {
+            with_entries(entries(&[&held, &free]), || {
+                prune_into(root.path(), 500, &mut pruned)
+            })
         })
         .unwrap();
         let request = |json: bool| {
@@ -329,26 +453,11 @@ mod tests {
             };
             request
         };
-        let value: serde_json::Value =
-            serde_json::from_str(&report(&request(true), &pruned, true).unwrap()).unwrap();
-        assert_eq!(value["ok"], false);
-        assert_eq!(value["closed_before_days"], 1);
-        assert_eq!(value["pruned"], serde_json::json!(["session-free"]));
-        assert_eq!(value["failed"].as_array().unwrap().len(), 1);
-        assert_eq!(value["failed"][0]["session"], "session-held");
-        let error = value["failed"][0]["error"].as_str().unwrap();
-        assert!(
-            error.starts_with("failed to prune closed session session-held: "),
-            "{error}"
-        );
         let human = report(&request(false), &pruned, true).unwrap();
-        let lines: Vec<_> = human.lines().collect();
-        assert_eq!(lines[0], "pruned session-free");
-        assert!(
-            lines[1]
-                .starts_with("failed session-held: failed to prune closed session session-held: ")
+        assert_eq!(
+            human,
+            "pruned session-free\nfailed session-held: failed to prune closed session session-held: injected removal failure\npruned 1 closed session(s)"
         );
-        assert_eq!(lines[2], "pruned 1 closed session(s)");
         let clean = Pruned::default();
         let value: serde_json::Value =
             serde_json::from_str(&report(&request(true), &clean, true).unwrap()).unwrap();
