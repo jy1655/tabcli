@@ -320,7 +320,7 @@ does not stop delivery. `screen` uses `capture-pane -p` to read the application'
 50 rows, including while a viewer scrolls in copy mode.
 
 TAB never answers dialogs in tmux: `tmux cannot compare the screen and send a key in one
-call; answer the dialog in its pane`. A Claude workspace-trust dialog stops launch with
+call; answer the dialog in its pane`. A Claude workspace-trust dialog can stop launch with
 `the workspace trust dialog cannot be answered with a guarded key in tmux; no key was sent;
 use the provider's own workspace trust prompt, then launch again`. The pane is kept so you can
 attach and answer. Trust the workspace through the provider beforehand to avoid this stop;

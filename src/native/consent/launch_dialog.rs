@@ -1,7 +1,6 @@
 use super::authority::{Authority, Consented, authority};
 use super::record::{
-    Applied, LAUNCH_OPTION_UNAVAILABLE, Restore, begin_dialog_response, confirm_dialog_response,
-    restore_dialog_response,
+    Applied, Restore, begin_dialog_response, confirm_dialog_response, restore_dialog_response,
 };
 use super::store::{Environment, Trust, user_home};
 use crate::native::clock::{Clock, SystemClock};
@@ -553,8 +552,7 @@ enum DialogConsent {
 // option in the record is another adapter's and refuses. Eligibility comes from what the launch
 // recorded, never from the dialog step's own pending value: a pending response that this step
 // reads here is not its own (it reads the record only before its own write), so it refuses, as
-// does a value the step does not know, including the older-provider value that no adapter
-// records any more.
+// does a value the step does not know.
 fn dialog_consent(authority: &Authority) -> Result<DialogConsent> {
     let Ok(consented) = authority.verdict else {
         return Ok(DialogConsent::NoKey);
@@ -568,9 +566,6 @@ fn dialog_consent(authority: &Authority) -> Result<DialogConsent> {
             "a trust dialog response is already pending for this session (another attempt owns it, or its key may have been sent)"
         ),
         Applied::Absent => {}
-        Applied::OptionUnavailable => bail!(
-            "the session's consent record holds an unknown launch value ({LAUNCH_OPTION_UNAVAILABLE})"
-        ),
         Applied::Unknown(marker) => {
             bail!("the session's consent record holds an unknown launch value ({marker})")
         }

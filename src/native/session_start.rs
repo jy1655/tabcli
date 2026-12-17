@@ -786,9 +786,9 @@ impl Start {
 // (the wrapper recorded that this provider's prompt is delivered after launch, and only
 // this start's delivery could have sent it), the Claim is still current in an unclosed
 // session, and the publication succeeds. Every other outcome is left as recorded for
-// inspection: a session no longer `awaiting-initial-input` keeps its fenced Claim; an ended
-// or closed session, an unreadable status or a Claim that is no longer current records nothing; an interrupted publication leaves the steps it reached,
-// and a journal it left is completed by the next lifecycle recovery.
+// inspection. If the session is no longer `awaiting-initial-input` or its status is
+// unreadable, this step records nothing. An interrupted publication leaves the steps it
+// reached, and the next lifecycle recovery completes any journal it left.
 pub(super) fn settle_consent_failure(
     directory: &Path,
     claim: &mut turn::Claim,

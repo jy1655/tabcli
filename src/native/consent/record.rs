@@ -46,7 +46,6 @@ const INHERITED_DETAIL: &str = "The workspace is a verified linked git worktree,
 
 pub(super) const SESSION_FILE: &str = "workspace-consent.json";
 
-pub(super) const LAUNCH_OPTION_UNAVAILABLE: &str = "launch-option-unavailable";
 pub(super) const RESPONSE_PENDING: &str = "workspace-dialog-response-pending";
 pub(super) const RESPONSE_CONFIRMED: &str = "provider-workspace-dialog";
 
@@ -57,7 +56,6 @@ pub(super) enum Applied<'a> {
         provider: FirstPartyCli,
         marker: &'a str,
     },
-    OptionUnavailable,
     DialogPending,
     DialogConfirmed,
     Unknown(&'a str),
@@ -67,7 +65,6 @@ impl<'a> Applied<'a> {
     pub(super) fn from_marker(marker: Option<&'a str>) -> Self {
         match marker {
             None => Self::Absent,
-            Some(LAUNCH_OPTION_UNAVAILABLE) => Self::OptionUnavailable,
             Some(RESPONSE_PENDING) => Self::DialogPending,
             Some(RESPONSE_CONFIRMED) => Self::DialogConfirmed,
             Some(marker) => match provider::launch_option_provider(marker) {
@@ -991,7 +988,10 @@ mod tests {
             );
         }
         for (marker, applied) in [
-            ("launch-option-unavailable", Applied::OptionUnavailable),
+            (
+                "launch-option-unavailable",
+                Applied::Unknown("launch-option-unavailable"),
+            ),
             ("workspace-dialog-response-pending", Applied::DialogPending),
             ("provider-workspace-dialog", Applied::DialogConfirmed),
             (
