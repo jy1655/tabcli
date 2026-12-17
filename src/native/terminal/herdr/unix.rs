@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{Read, Write},
+    io::Read,
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         io::AsRawFd,
@@ -465,6 +465,73 @@ fn receive_now(stream: &UnixStream, buffer: &mut [u8]) -> std::io::Result<usize>
     usize::try_from(received).map_err(|_| std::io::Error::last_os_error())
 }
 
+/// The write of `Stream::write_before`. Like the read, it waits with poll(2), not a send
+/// timeout: macOS refuses SO_SNDTIMEO with EINVAL once the core has closed its end. The socket
+/// is made non-blocking so that a large send cannot block after poll reports room for only
+/// part of it.
+fn send_before(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> std::io::Result<usize> {
+    stream.set_nonblocking(true)?;
+    wait_and_send(
+        &mut SystemClock,
+        deadline,
+        |timeout| wait_fd(stream.as_raw_fd(), libc::POLLOUT, timeout),
+        || send_now(stream, bytes),
+    )
+}
+
+/// Waits for room using the time left before `deadline`, then sends without blocking. Room
+/// reported once the deadline has passed (poll rounds its wait up to whole milliseconds, and a
+/// wakeup can be late) sends nothing: the write returns `TimedOut`. Tests can script the
+/// clock, wait and send.
+pub(super) fn wait_and_send(
+    clock: &mut dyn Clock,
+    deadline: Instant,
+    mut wait: impl FnMut(Duration) -> std::io::Result<bool>,
+    mut send: impl FnMut() -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    loop {
+        if !wait(time_left(clock, deadline)?)? {
+            continue;
+        }
+        time_left(clock, deadline)?;
+        match send() {
+            Ok(count) => return Ok(count),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// One send of `bytes` without blocking on a non-blocking `stream`: the number of bytes sent,
+/// or `Ok(0)` once the core has closed its end, the peer that stopped reading.
+fn send_now(stream: &UnixStream, bytes: &[u8]) -> std::io::Result<usize> {
+    // On macOS this send passes zero flags and relies on the Rust runtime ignoring SIGPIPE.
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_NOSIGNAL;
+    #[cfg(target_os = "macos")]
+    let flags = 0;
+    let sent = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            flags,
+        )
+    };
+    if let Ok(count) = usize::try_from(sent) {
+        return Ok(count);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EPIPE | libc::ECONNRESET) => Ok(0),
+        _ => Err(error),
+    }
+}
+
 fn wait_readable(stream: &UnixStream, timeout: Duration) -> std::io::Result<bool> {
     wait_fd(stream.as_raw_fd(), libc::POLLIN, timeout)
 }
@@ -498,8 +565,7 @@ pub(super) fn wait_fd(
 
 impl Stream for UnixStream {
     fn write_before(&mut self, bytes: &[u8], deadline: Instant) -> std::io::Result<usize> {
-        self.set_write_timeout(Some(super::remaining(deadline)?))?;
-        Write::write(self, bytes)
+        send_before(self, bytes, deadline)
     }
 
     fn read_before(&mut self, buffer: &mut [u8], deadline: Instant) -> std::io::Result<usize> {

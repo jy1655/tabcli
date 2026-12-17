@@ -19,7 +19,7 @@ fn launch_context_does_not_depend_on_terminal_environment() {
             &wrapper
         ]
     );
-    let command = gui_command(std::iter::empty(), &program);
+    let command = gui_command(&Applications::installed(), std::iter::empty(), &program);
     crate::native::process_env::tests::assert_helper_environment(&command, &[]);
     assert_eq!(
         command.get_args().skip(4).collect::<Vec<_>>(),
@@ -1064,6 +1064,88 @@ fn a_session_gets_a_process_of_its_own_and_the_pane_that_process_opened() {
     assert_eq!(commands(&host), ["list", "list", "list"]);
 }
 
+// WezTerm.app installed in the user's Applications folder, with no `wezterm` on PATH: the GUI
+// there is verified, so the CLI and the private GUI run that bundle's CLI, not a bare `wezterm`
+// that fails to start. A bundled file that cannot run, or a home that is not an absolute path,
+// leaves `wezterm` to PATH.
+#[test]
+fn the_cli_comes_from_the_bundle_whose_gui_is_verified() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let system = temp.path().join("system");
+    let home = temp.path().join("home");
+    let bundle = home.join("Applications/WezTerm.app/Contents/MacOS");
+    fs::create_dir_all(&system).unwrap();
+    fs::create_dir_all(&bundle).unwrap();
+    for name in ["wezterm", "wezterm-gui"] {
+        fs::write(bundle.join(name), "").unwrap();
+        fs::set_permissions(bundle.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let programs = |home: Option<PathBuf>| {
+        let applications = Applications {
+            system: system.clone(),
+            home,
+        };
+        [
+            wezterm_command(&applications, std::iter::empty()),
+            gui_command(&applications, std::iter::empty(), &program()),
+        ]
+        .map(|command| PathBuf::from(command.get_program()))
+    };
+    let cli = bundle.join("wezterm");
+    assert_eq!(programs(Some(home.clone())), [cli.clone(), cli.clone()]);
+    let accepted = Applications {
+        system: system.clone(),
+        home: Some(home.clone()),
+    }
+    .bundled("wezterm-gui");
+    assert!(
+        accepted.contains(&bundle.join("wezterm-gui")),
+        "{accepted:?}"
+    );
+    let path = PathBuf::from("wezterm");
+    // The same home as a relative path, which reaches the bundle from the current directory.
+    let cwd = env::current_dir().unwrap();
+    let relative = std::iter::repeat_n("..", cwd.components().count() - 1)
+        .collect::<PathBuf>()
+        .join(home.strip_prefix("/").unwrap());
+    assert!(
+        relative
+            .join("Applications/WezTerm.app/Contents/MacOS/wezterm")
+            .is_file()
+    );
+    assert_eq!(
+        programs(Some(relative.clone())),
+        [path.clone(), path.clone()]
+    );
+    let relative_home = Applications {
+        system: system.clone(),
+        home: Some(relative),
+    };
+    assert_eq!(
+        relative_home.bundled("wezterm-gui"),
+        [system.join("WezTerm.app/Contents/MacOS/wezterm-gui")]
+    );
+    assert_eq!(programs(None), [path.clone(), path.clone()]);
+    // Not executable at all, or not by its owner (this unprivileged test user).
+    for mode in [0o644, 0o655] {
+        fs::set_permissions(&cli, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            programs(Some(home.clone())),
+            [path.clone(), path.clone()],
+            "{mode:o}"
+        );
+    }
+}
+
+// Production looks in the system's Applications folder and in the user's, from HOME.
+#[test]
+fn installed_applications_are_the_systems_and_the_users() {
+    let installed = Applications::installed();
+    assert_eq!(installed.system, Path::new("/Applications"));
+    assert_eq!(installed.home, env::var_os("HOME").map(PathBuf::from));
+}
+
 #[test]
 fn the_started_process_and_every_call_take_nothing_from_the_caller() {
     // What a pane of WezTerm, or a shell that kept the variables of one, passes on.
@@ -1076,8 +1158,15 @@ fn the_started_process_and_every_call_take_nothing_from_the_caller() {
         "TERM_PROGRAM",
     ];
     for command in [
-        gui_command(inherited.iter().map(OsString::from), &program()),
-        wezterm_command(inherited.iter().map(OsString::from)),
+        gui_command(
+            &Applications::installed(),
+            inherited.iter().map(OsString::from),
+            &program(),
+        ),
+        wezterm_command(
+            &Applications::installed(),
+            inherited.iter().map(OsString::from),
+        ),
     ] {
         crate::native::process_env::tests::assert_helper_environment(
             &command,
@@ -1091,7 +1180,7 @@ fn the_started_process_and_every_call_take_nothing_from_the_caller() {
     }
     // Never the request to an existing process, never a mux domain of the user, and
     // the program of the pane as arguments of its own.
-    let command = gui_command(std::iter::empty(), &program());
+    let command = gui_command(&Applications::installed(), std::iter::empty(), &program());
     let arguments: Vec<_> = command.get_args().collect();
     assert_eq!(
         arguments,
@@ -1168,11 +1257,18 @@ fn explicit_target_dispatch_and_startup_ignore_the_invoking_host() {
         }
         other => panic!("explicit target dispatched to {other:?}"),
     };
-    let command = gui_command(env::vars_os().map(|(key, _)| key), &program());
-    assert!(matches!(
-        command.get_program().to_str().unwrap(),
-        "/Applications/WezTerm.app/Contents/MacOS/wezterm" | "wezterm"
-    ));
+    // No WezTerm.app where this fixture looks, whatever this machine has installed.
+    let empty = tempfile::tempdir().unwrap();
+    let applications = Applications {
+        system: empty.path().to_path_buf(),
+        home: None,
+    };
+    let command = gui_command(
+        &applications,
+        env::vars_os().map(|(key, _)| key),
+        &program(),
+    );
+    assert_eq!(command.get_program(), "wezterm");
     assert_eq!(
         command.get_args().take(4).collect::<Vec<_>>(),
         ["start", "--always-new-process", "--no-auto-connect", "--"]

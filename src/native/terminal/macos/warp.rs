@@ -55,7 +55,6 @@ const TITLE_PROOF_ATTEMPTS: u32 = 3;
 const REQUIRED_ACTIONS: &[&str] = &[
     "instance.inspect",
     "window.list",
-    "window.inspect",
     "tab.list",
     "tab.inspect",
     "tab.rename",
@@ -251,13 +250,6 @@ struct OkResponse {
 struct TabInspectResponse {
     action: String,
     tab: TabDescription,
-}
-
-#[cfg(test)]
-#[derive(Debug, Deserialize)]
-struct WindowInspectResponse {
-    action: String,
-    window: WindowDescription,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1047,41 +1039,6 @@ fn tab_present_with<R: WarpRunner>(
         || response.tab.window_id != session.window_id.as_deref().expect("checked")
     {
         bail!("Warp tab.inspect returned the wrong exact target identity");
-    }
-    Ok(true)
-}
-
-#[cfg(test)]
-fn window_present_with<R: WarpRunner>(
-    runner: &mut R,
-    client: &ControlClient,
-    session: &TerminalSession,
-    deadline: Instant,
-) -> Result<bool> {
-    let response = optional_control_json::<WindowInspectResponse, _>(
-        runner,
-        client,
-        &[
-            "window".into(),
-            "inspect".into(),
-            "--instance".into(),
-            session.id.clone(),
-            "--window".into(),
-            session
-                .window_id
-                .clone()
-                .context("Warp window id is missing")?,
-        ],
-        deadline,
-    )
-    .map_err(anyhow::Error::new)?;
-    let Some(response) = response else {
-        return Ok(false);
-    };
-    if response.action != "window.inspect"
-        || response.window.window_id != session.window_id.as_deref().expect("checked")
-    {
-        bail!("Warp window.inspect returned the wrong exact target identity");
     }
     Ok(true)
 }

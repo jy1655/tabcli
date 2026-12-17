@@ -95,10 +95,32 @@ struct Diagnosis {
 // text, so a path that is not Unicode text stays usable and its evidence `path` is null.
 #[cfg(target_os = "linux")]
 fn tmux_check(probe: bool, deadline: Instant) -> Check {
+    tmux_check_with(
+        crate::native::terminal::linux::pidfd::open_own(),
+        probe,
+        deadline,
+    )
+}
+
+// `pidfd` is the outcome of opening a pidfd on this process, which a tmux session needs.
+#[cfg(target_os = "linux")]
+fn tmux_check_with(pidfd: std::io::Result<()>, probe: bool, deadline: Instant) -> Check {
     use crate::native::terminal::linux::tmux::{
         InstalledVersion, MINIMUM_VERSION, installed_version, resolve_tmux,
     };
     use Availability::*;
+    if let Err(error) = pidfd {
+        return Check::new(
+            CheckId::TMUX,
+            Unavailable,
+            Reason::TMUX_UNAVAILABLE,
+            format!(
+                "{:#}",
+                crate::native::terminal::linux::pidfd::tmux_unsupported(error)
+            ),
+            "Use tmux sessions on Linux 5.3 or later.",
+        );
+    }
     let install = format!(
         "Install tmux {}.{} or later and check absolute PATH entries.",
         MINIMUM_VERSION.0, MINIMUM_VERSION.1
@@ -1981,5 +2003,28 @@ mod launch_host_tests {
             format!("snapshot and host unreadable: {UNJUDGED} None"),
         ];
         assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tmux_tests {
+    use super::*;
+
+    // Where this system refuses pidfd_open, tmux is unavailable whatever tmux is installed:
+    // a launch would be refused before tmux runs.
+    #[test]
+    fn tmux_is_unavailable_without_pidfd_open() {
+        let refused = std::io::Error::from_raw_os_error(libc::ENOSYS);
+        let check = tmux_check_with(Err(refused), false, Instant::now());
+        assert_eq!(check.id, "tmux");
+        assert!(matches!(check.availability, Availability::Unavailable));
+        assert_eq!(check.reason_code, "tmux_unavailable");
+        assert!(
+            check
+                .detail
+                .starts_with("tmux sessions need pidfd_open (Linux 5.3 or later)"),
+            "{}",
+            check.detail
+        );
     }
 }

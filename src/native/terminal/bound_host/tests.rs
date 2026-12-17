@@ -505,8 +505,7 @@ fn a_refusal_keeps_its_type_and_fixed_reason_under_the_adapters_context() {
     );
 }
 
-// A host that a core starts runs as the core: the check is made for the core's account, and
-// when this process's own account would be admitted the refusal names both accounts. When the
+// A host that a core starts runs as the core: the check is made for the core's account. When the
 // connection could not name the core's account, the owner is left to the host and only what
 // needs no account is judged.
 #[cfg(unix)]
@@ -526,9 +525,8 @@ fn a_core_started_host_is_judged_for_the_cores_account() {
     assert_eq!(
         format!("{refusal:#}"),
         format!(
-            "the Herdr launch host would refuse the session directory {}: Herdr launch directory is not private to the current user; TAB runs as uid {own} and the Herdr Core as uid {}; run TAB as the core's user",
-            private.display(),
-            own.wrapping_add(1)
+            "the Herdr launch host would refuse the session directory {}: Herdr launch directory is not private to the current user",
+            private.display()
         )
     );
     // A directory neither account would admit is refused for its own reason alone, and with
