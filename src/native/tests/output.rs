@@ -238,9 +238,28 @@ fn envelope_command_output_order() {
     );
 }
 
+const PARSE_FAILURE_CHILD: &str = "AGENT_BRIDGE_PARSE_FAILURE_OUTPUT_TEST";
+const PARSE_FAILURE_SENTINEL: &str = "parse-failure-test-root";
+const PARSE_FAILURE_STATE: &str = "missing-state";
+
+/// Runs the parse-failure test as a child whose role names `marker` as its root, with
+/// `state` as the state root override.
+fn parse_failure_child(marker: &std::path::Path, state: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "native::tests::output::a_parse_failure_prints_json_only_for_the_commands_describe_names",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(PARSE_FAILURE_CHILD, marker)
+        .env(STATE_DIR_ENV, state)
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn a_parse_failure_prints_json_only_for_the_commands_describe_names() {
-    const CHILD: &str = "AGENT_BRIDGE_PARSE_FAILURE_OUTPUT_TEST";
     // One argument list per public command that fails before the command does any work.
     const CASES: &[(&str, &[&str])] = &[
         ("describe", &["--bogus", "--json"]),
@@ -267,7 +286,28 @@ fn a_parse_failure_prints_json_only_for_the_commands_describe_names() {
     const JSON_ON_PARSE_FAILURE: [&str; 7] = [
         "describe", "hold", "cancel", "screen", "wait", "status", "search",
     ];
-    if std::env::var_os(CHILD).is_some() {
+    if let Some(marker) = std::env::var_os(PARSE_FAILURE_CHILD) {
+        // The child's prune runs only over the missing root inside the temporary root its
+        // parent made: the role names that absolute root, the override is its state root,
+        // which does not exist, and the parent's sentinel is in it.
+        let marker = std::path::PathBuf::from(marker);
+        assert!(marker.is_absolute(), "the child role names no root");
+        assert_eq!(
+            std::env::var_os(STATE_DIR_ENV).as_deref(),
+            Some(marker.join(PARSE_FAILURE_STATE).as_os_str()),
+            "the state root override is not the child's missing root"
+        );
+        assert!(
+            marker.join(PARSE_FAILURE_SENTINEL).is_file(),
+            "the child's root has no sentinel"
+        );
+        assert_eq!(
+            fs::symlink_metadata(marker.join(PARSE_FAILURE_STATE))
+                .map_err(|error| error.kind())
+                .err(),
+            Some(std::io::ErrorKind::NotFound),
+            "the child's state root exists"
+        );
         for (name, rest) in CASES {
             println!("{name}_BEGIN");
             let outcome = match parse_args(std::iter::once(*name).chain(rest.iter().copied())) {
@@ -305,18 +345,9 @@ fn a_parse_failure_prints_json_only_for_the_commands_describe_names() {
     covered.sort_unstable();
     assert_eq!(covered, public, "every public command needs a case");
     let root = tempfile::tempdir().unwrap();
-    let state = root.path().join("missing-state");
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "native::tests::output::a_parse_failure_prints_json_only_for_the_commands_describe_names",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .env(STATE_DIR_ENV, &state)
-        .output()
-        .unwrap();
+    fs::write(root.path().join(PARSE_FAILURE_SENTINEL), b"").unwrap();
+    let state = root.path().join(PARSE_FAILURE_STATE);
+    let output = parse_failure_child(root.path(), &state);
     assert!(output.status.success(), "{:?}", output);
     assert!(output.stderr.is_empty(), "{:?}", output);
     let text = String::from_utf8(output.stdout).unwrap();
@@ -346,6 +377,42 @@ fn a_parse_failure_prints_json_only_for_the_commands_describe_names() {
         serde_json::json!({"ok": true, "closed_before_days": 1, "pruned": []})
     );
     assert!(!state.exists(), "no case may create the state root");
+}
+
+#[test]
+fn a_parse_failure_child_refuses_a_root_its_parent_did_not_mark() {
+    let marked = tempfile::tempdir().unwrap();
+    fs::write(marked.path().join(PARSE_FAILURE_SENTINEL), b"").unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let state = other.path().join(PARSE_FAILURE_STATE);
+    // Another root's override, then a root without the sentinel.
+    for marker in [marked.path(), other.path()] {
+        let output = parse_failure_child(marker, &state);
+        assert!(!output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("_BEGIN"), "{text:?}");
+        assert!(!state.exists());
+    }
+    // A marked root whose state root exists, with a session prune would remove.
+    let existing = marked.path().join(PARSE_FAILURE_STATE);
+    let eligible = existing.join("session-free");
+    fs::create_dir_all(eligible.join("events")).unwrap();
+    crate::native::session::test_support::lifecycle::write_test_manifest(&eligible);
+    let status = crate::native::session::SessionStatus {
+        state: crate::native::session::SessionState::Closed,
+        generation: 2,
+        updated_unix_ms: 5,
+        exit_code: None,
+        error: None,
+        residual_surface: None,
+    };
+    let store = Store::open_unchecked(&eligible);
+    store.write_closed(&status).unwrap();
+    store.write_status(&status).unwrap();
+    let output = parse_failure_child(marked.path(), &existing);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!String::from_utf8(output.stdout).unwrap().contains("_BEGIN"));
+    assert!(eligible.exists());
 }
 
 #[test]

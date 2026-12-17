@@ -1540,6 +1540,58 @@ fn status_human_strings_cannot_inject_terminal_controls() {
     assert!(!text.contains('\u{1b}'));
 }
 
+// inspect's provider line and result's usage line escape the manifest's provider and the
+// event's usage coverage, so a control sequence in them reaches the terminal as text, on
+// the same lines as plain values; the JSON keeps the recorded text.
+#[test]
+fn inspect_and_result_usage_human_lines_cannot_inject_terminal_controls() {
+    let fixture = Fixture::new();
+    let mut event = fixture.event("event-1.json", "usage result");
+    event["usage"] = json!({"source": "pi_extension_agent_end", "scope": "request",
+        "coverage": "complete", "runs": 1, "assistant_messages": 1, "input_tokens": 1,
+        "output_tokens": 2, "cache_read_tokens": 0, "cache_write_tokens": 0, "total_tokens": 3});
+    write(&fixture.directory.join("events/event-1.json"), &event);
+    let human = |args: &[&str]| {
+        let output = fixture.run(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let commands: [&[&str]; 2] = [
+        &["inspect", "session-observe"],
+        &["result", "session-observe", "--latest"],
+    ];
+    let plain = commands.map(|args| human(args).lines().count());
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(fixture.directory.join("manifest.json")).unwrap())
+            .unwrap();
+    manifest["provider"] = json!("codex\n\u{1b}[31m");
+    write(&fixture.directory.join("manifest.json"), &manifest);
+    for (args, lines) in commands.into_iter().zip(plain) {
+        let text = human(args);
+        assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
+        assert!(text.contains("odex\\n\\u{1b}[31m"), "{args:?}: {text:?}");
+        assert_eq!(text.lines().count(), lines, "{args:?}: {text:?}");
+    }
+    manifest["provider"] = json!("claude");
+    write(&fixture.directory.join("manifest.json"), &manifest);
+    event["usage"]["coverage"] = json!("complete\n\u{1b}[31m");
+    write(&fixture.directory.join("events/event-1.json"), &event);
+    let text = human(commands[1]);
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert!(
+        text.contains("(coverage complete\\n\\u{1b}[31m)"),
+        "{text:?}"
+    );
+    assert_eq!(text.lines().count(), plain[1], "{text:?}");
+    let json: Value =
+        serde_json::from_str(&human(&["result", "session-observe", "--latest", "--json"])).unwrap();
+    assert_eq!(json["usage"]["coverage"], "complete\n\u{1b}[31m");
+}
+
 fn wait_second_session(fixture: &Fixture) -> PathBuf {
     let directory = fixture.root.path().join("session-second");
     fs::create_dir(&directory).unwrap();

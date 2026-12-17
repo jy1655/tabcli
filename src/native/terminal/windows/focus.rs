@@ -1,5 +1,5 @@
 //! Return focus only from the verified surface window, tracking user selections with a bounded watcher.
-//! Timing cannot distinguish every user action; see AGENTS.md, Current Windows Surface Boundary.
+//! Timing cannot distinguish every user action; see docs/agents/windows.md.
 use std::{
     sync::{
         Arc,
