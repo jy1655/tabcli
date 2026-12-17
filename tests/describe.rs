@@ -57,6 +57,13 @@ fn contract_is_repeatable_without_providers_or_state_and_lists_public_commands()
         one["commands"][0]["features"],
         serde_json::json!(["questions", "after_question", "question_deflection"])
     );
+    // search matches published result bodies, not session titles, workspaces or prompts.
+    let search = invoke(root.path(), &["describe", "search", "--json"]);
+    let search: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(
+        search["commands"][0]["summary"],
+        "Search published successful result bodies."
+    );
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
 

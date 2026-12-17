@@ -271,11 +271,15 @@ fn parse_args_from(args: impl IntoIterator<Item = OsString>) -> Result<Launch> {
         return Ok(Launch::Native(native::parse_args(args)?));
     }
 
+    // The removed TUI also took a directory as its first argument.
     if LEGACY_COMMANDS.contains(&command.as_str())
-        || matches!(command.as_str(), "--restore" | "--yolo" | "-yolo")
-        || !command.starts_with('-')
+        || matches!(command.as_str(), "" | "--restore" | "--yolo" | "-yolo")
+        || (!command.starts_with('-') && std::path::Path::new(first).is_dir())
     {
         bail!(legacy_removal_message());
+    }
+    if !command.starts_with('-') {
+        bail!("unknown command: {command}; run {PUBLIC_COMMAND} --help");
     }
 
     bail!("unknown command or option: {command}")
@@ -430,10 +434,14 @@ mod tests {
             native::parse_args(["unknown"]).unwrap_err().to_string(),
             "unknown native command: unknown"
         );
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().to_str().unwrap();
         for args in [
             vec![],
             vec![""],
-            vec!["unknown"],
+            vec!["."],
+            vec![directory],
+            vec![directory, "--yolo"],
             vec!["open"],
             vec!["prompt"],
             vec!["read"],
@@ -454,6 +462,13 @@ mod tests {
             parse(&["--unknown"]).unwrap_err().to_string(),
             "unknown command or option: --unknown"
         );
+        // A mistyped command is not a directory of the removed TUI.
+        for (args, name) in [(&["stauts"][..], "stauts"), (&["unknown", "x"], "unknown")] {
+            assert_eq!(
+                parse(args).unwrap_err().to_string(),
+                format!("unknown command: {name}; run {PUBLIC_COMMAND} --help")
+            );
+        }
         for flag in ["--help", "-h"] {
             assert!(matches!(parse(&[flag]).unwrap(), Launch::Help));
             assert_eq!(

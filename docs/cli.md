@@ -26,9 +26,13 @@ is empty, contains a space or another shell-sensitive character, or starts with 
 shown in double quotes; pass it as one argument. The page reads no provider, setting, state root
 or session and exits with status 0. `--help` must be the only argument after the command name:
 `tabcli ask --help extra` fails with `--help does not accept arguments`, and a hidden helper or
-unknown name fails with the same public-command error as `describe`. The commands of the removed
-embedded TUI (`open`, `prompt`, `read`, `list`, `close` and `hook`) keep their migration message
-with or without `--help`. A `--help` later in the arguments is still parsed by the command itself.
+unknown name fails with the same public-command error as `describe`. The removed TUI commands
+(`open`, `prompt`, `read`, `list`, `close` and `hook`) keep their migration message with or without
+`--help`. With no arguments or a legacy flag (`--restore`, `--yolo` or `-yolo`), TAB also prints the
+migration message. Outside command help, an unrecognized bare first argument gets that message if it
+is empty or names an existing directory. Other unknown bare words fail with
+`unknown command: NAME; run tabcli --help`. A `--help` later in the arguments is still parsed by the
+command itself.
 `tabcli --help` prints the main help, which keeps the runtime, session-policy and platform details
 that the command pages leave out.
 
@@ -1433,7 +1437,10 @@ signal; never the startup files' output or any environment value. It is not a re
 of the terminal's own environment. Without `--probe` it is `shell_environment_probe_not_requested`;
 on another platform or terminal `shell_environment_probe_not_applicable`; when the terminal
 cannot be determined `shell_environment_probe_context_unavailable`. The probe runs your
-startup files, which can have side effects.
+startup files, which can have side effects. A doctor capture timeout reports
+`shell_environment_probe_budget_exhausted` because the shared probe budget is shorter than the
+ten-second launch limit. Check the launch's `launch_stage` for the outcome and the capture budget
+available to that launch.
 
 Session reports add an `origin` check, and `observations` gains `origin` and
 `origin_observation` (see [origin observation](#origin-observation)). The check is `available` /
@@ -1613,9 +1620,11 @@ reports a tool confirmation for that request, the step's `reason` includes the t
 approval observation. Without that evidence, the timeout reason is unchanged. The step
 remains `timed_out`; TAB does not answer the approval or resend the request. `result`
 and `inspect` retain their existing output; use `doctor` for this Agy log diagnosis. On a
-Pi result timeout, self-test calls `doctor SESSION --probe --json` within five seconds
-and appends the same session's credential readiness to the step reason. This is a
-configuration observation, not proof of why the turn timed out; the request stays pending
+Pi result timeout, self-test calls `doctor SESSION --probe --json` within doctor's five-second
+probe budget plus five seconds and appends the same session's credential readiness to the step
+reason. The Pi diagnosis requests the full set of applicable doctor probes. On macOS iTerm2,
+WezTerm or Herdr, shell preparation can run your zsh startup files if enough probe time remains.
+This is a configuration observation, not proof of why the turn timed out; the request stays pending
 and claimed until ordinary cleanup closes the session.
 
 `--isolated` defaults to off. Normally the test uses the ordinary state root, including its settings
@@ -1721,6 +1730,14 @@ tabcli settings codex-question-notice on|off [--json] # default: off
 
 The report names the settings file beneath the state root, so a state root that is not Unicode
 text is refused before anything is written.
+
+A change holds `settings.lock` in the state root while it reads and rewrites `settings.json`. TAB
+limits each sleep to the time left in a ten-second wait. If the final attempt finds the lock busy,
+the change fails without writing settings. A successful attempt proceeds even if the wait ended
+late. A change keeps the keys of `settings.json` that this binary does not know; 0.4.56 and earlier
+drop them, so a change made with such a binary returns a newer binary's settings to their defaults.
+0.4.56 and earlier change `settings.json` without taking the lock and leave `settings.lock` in
+place, so a change they make at the same time can still undo one made with the lock.
 
 `codex-lifecycle-hooks` controls hook injection for new Codex launches only. It writes TAB's
 setting, never Codex configuration. Existing sessions retain their recorded launch mode and
