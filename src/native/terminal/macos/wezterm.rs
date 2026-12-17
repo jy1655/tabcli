@@ -141,6 +141,14 @@ impl Applications {
     }
 }
 
+/// Whether this process may execute `path` (`access(X_OK)`): an execute bit for another
+/// account does not let the owner run it.
+fn executable_by_this_user(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
+}
+
 // A `wezterm` command that takes nothing about its target from the caller. A program
 // inside WezTerm inherits its socket, its pane and its configuration paths. It runs the CLI
 // of the first accepted bundle that holds a usable one, else `wezterm` from `PATH`, where a
@@ -152,7 +160,7 @@ fn wezterm_command(
     let program = applications
         .bundled("wezterm")
         .into_iter()
-        .find(|candidate| is_usable_executable(candidate))
+        .find(|candidate| is_usable_executable(candidate) && executable_by_this_user(candidate))
         .unwrap_or_else(|| PathBuf::from("wezterm"));
     let mut command = crate::native::process_env::helper_command(program);
     for name in inherited {

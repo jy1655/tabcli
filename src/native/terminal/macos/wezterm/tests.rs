@@ -1127,8 +1127,23 @@ fn the_cli_comes_from_the_bundle_whose_gui_is_verified() {
         [system.join("WezTerm.app/Contents/MacOS/wezterm-gui")]
     );
     assert_eq!(programs(None), [path.clone(), path.clone()]);
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(programs(Some(home)), [path.clone(), path]);
+    // Not executable at all, or not by its owner (this unprivileged test user).
+    for mode in [0o644, 0o655] {
+        fs::set_permissions(&cli, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            programs(Some(home.clone())),
+            [path.clone(), path.clone()],
+            "{mode:o}"
+        );
+    }
+}
+
+// Production looks in the system's Applications folder and in the user's, from HOME.
+#[test]
+fn installed_applications_are_the_systems_and_the_users() {
+    let installed = Applications::installed();
+    assert_eq!(installed.system, Path::new("/Applications"));
+    assert_eq!(installed.home, env::var_os("HOME").map(PathBuf::from));
 }
 
 #[test]
@@ -1242,15 +1257,18 @@ fn explicit_target_dispatch_and_startup_ignore_the_invoking_host() {
         }
         other => panic!("explicit target dispatched to {other:?}"),
     };
+    // No WezTerm.app where this fixture looks, whatever this machine has installed.
+    let empty = tempfile::tempdir().unwrap();
+    let applications = Applications {
+        system: empty.path().to_path_buf(),
+        home: None,
+    };
     let command = gui_command(
-        &Applications::installed(),
+        &applications,
         env::vars_os().map(|(key, _)| key),
         &program(),
     );
-    assert!(matches!(
-        command.get_program().to_str().unwrap(),
-        "/Applications/WezTerm.app/Contents/MacOS/wezterm" | "wezterm"
-    ));
+    assert_eq!(command.get_program(), "wezterm");
     assert_eq!(
         command.get_args().take(4).collect::<Vec<_>>(),
         ["start", "--always-new-process", "--no-auto-connect", "--"]
