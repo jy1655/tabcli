@@ -1764,13 +1764,13 @@ mod preparation_tests {
     }
 }
 
-#[cfg(test)]
+// macOS file systems refuse or rewrite such a name.
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod unicode_tests {
     use super::super::store::native_key;
     use super::super::tests::setup;
     use super::*;
 
-    #[cfg(any(target_os = "linux", windows))]
     fn non_unicode_name(prefix: &str) -> std::ffi::OsString {
         #[cfg(unix)]
         {
@@ -1788,7 +1788,6 @@ mod unicode_tests {
     // A workspace that resolves, now, to a directory whose path is not Unicode text is refused
     // by the assessment itself, also when it is reached through an alias, so no assessment of
     // it reaches a Session record.
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_assessment_refuses_a_workspace_that_resolves_to_a_non_unicode_path() {
         let (temp, _, fixture) = setup();
@@ -1817,7 +1816,6 @@ mod unicode_tests {
 
     // A provider's trust store whose path is not Unicode text cannot be named in the record, so
     // the assessment refuses it, naming the store, before it writes a record.
-    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_assessment_refuses_a_trust_store_whose_path_is_not_unicode_text() {
         let (temp, workspace, mut fixture) = setup();
