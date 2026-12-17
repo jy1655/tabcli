@@ -115,7 +115,9 @@ fn notify_payload_check(directory: Option<&Path>) -> crate::native::diagnostics:
             NOTIFY_PAYLOAD_ACTION,
         );
     };
-    let pending = match read_pending_turn(directory) {
+    let reader = Reader::open_unchecked(directory);
+    let pending = unfinished_pending_turn(&reader);
+    let pending = match pending {
         Ok(Some(pending)) => pending,
         Ok(None) => {
             return Check::new(
@@ -145,7 +147,7 @@ fn notify_payload_check(directory: Option<&Path>) -> crate::native::diagnostics:
     };
     if injected
         && matches!(
-            super::turn::binding(&Reader::open_unchecked(directory), &pending.claim_token),
+            super::turn::binding(&reader, &pending.claim_token),
             Ok(Some(_))
         )
     {
@@ -158,11 +160,10 @@ fn notify_payload_check(directory: Option<&Path>) -> crate::native::diagnostics:
         );
     }
     // The decoder `result` and `inspect` use: a receipt they refuse names no request here.
-    let pending_request =
-        requests::for_claim(&Reader::open_unchecked(directory), &pending.claim_token)
-            .ok()
-            .flatten()
-            .map(|receipt| receipt.request_id);
+    let pending_request = requests::for_claim(&reader, &pending.claim_token)
+        .ok()
+        .flatten()
+        .map(|receipt| receipt.request_id);
     let executable_units = std::env::current_exe()
         .map(|path| path.to_string_lossy().encode_utf16().count())
         .unwrap_or(0);
@@ -206,6 +207,36 @@ fn notify_payload_check(directory: Option<&Path>) -> crate::native::diagnostics:
             "error": format!("{error:#}"),
             "pending_request": pending_request,
         })),
+    }
+}
+
+/// The pending-turn record when its turn is unfinished. The record stays after its turn ends,
+/// and a Claim can outlive a committed Close or a recorded completion, so under the shared
+/// lifecycle lock (taken once, without waiting; busy is an error) the turn is unfinished only
+/// while its Claim is current, no Close is committed and no completion journal exists. A
+/// journal, readable or not, means the completion was already recorded. Nothing is recovered.
+/// Each ended-turn exit holds without the lock; the unfinished verdict needs it, so a missing
+/// lock file (doctor creates none) is an error there.
+fn unfinished_pending_turn(reader: &Reader) -> Result<Option<super::PendingCodexTurn>> {
+    use crate::native::session::{CoreRecord, turn};
+    let lock = reader.lock_shared()?;
+    let Some(pending) = read_pending_turn(reader.directory())? else {
+        return Ok(None);
+    };
+    if turn::current_claim_token(reader)?.as_deref() != Some(pending.claim_token.as_str())
+        || reader.closed_if_present()?.is_some()
+    {
+        return Ok(None);
+    }
+    match std::fs::symlink_metadata(reader.record(CoreRecord::Completion).path()) {
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if lock.is_none() {
+                bail!("the session's lifecycle lock file is missing, so no pending turn is read");
+            }
+            Ok(Some(pending))
+        }
+        Err(error) => Err(error).context("failed to inspect the completion journal"),
     }
 }
 
@@ -360,7 +391,6 @@ fn diagnose_daemon_output(
         output.status.success(),
         &output.stdout,
         &output.stderr,
-        false,
         version,
     );
     let (availability, reason, detail) = match classified {
@@ -387,12 +417,9 @@ fn classify_codex_daemon_probe(
     success: bool,
     stdout: &[u8],
     stderr: &[u8],
-    output_truncated: bool,
     provider_version: &str,
 ) -> Result<()> {
-    if output_truncated {
-        bail!("Codex daemon probe output exceeded the safety limit");
-    }
+    // Output past the probe's limit never reaches here: `process_env::probe` fails instead.
     if !success {
         bail!(
             "Codex local app-server daemon is unavailable for {provider_version}: {}",

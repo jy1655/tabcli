@@ -733,8 +733,9 @@ fn prepare_launch_for_platform(
     }
     let mut trust_grant = None;
     if authorized(context.directory, FirstPartyCli::Codex)? {
-        // Official process-local TOML override; never edits config.toml or any
-        // approval/sandbox setting. Insert before the positional prompt.
+        // Process-local TOML override through `-c`, which Codex 0.178.0 labels deprecated
+        // (docs/agents/codex.md); never edits config.toml or any approval/sandbox setting.
+        // Insert before the positional prompt.
         own.splice(
             0..0,
             [

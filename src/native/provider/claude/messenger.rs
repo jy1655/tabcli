@@ -1,7 +1,6 @@
-// Claude's cross-session messenger: the follow-up Transport (also Claude's initial
-// transport on native Windows, reopened sessions included) and the two provider controls
-// `message-guard` and `message-receipt` that its hooks run. It carries four rules of
-// AGENTS.md "Current Claude Boundary":
+// Claude's cross-session messenger: the initial and follow-up Transport on every platform,
+// reopened sessions included, and the two provider controls `message-guard` and
+// `message-receipt` that its hooks run. It carries four rules of docs/agents/claude.md:
 //
 // 1. The follow-up payload stays out of the messenger model. The messenger presents only a
 //    per-request reference, the `PreToolUse` guard supplies the addressed payload through
@@ -55,8 +54,6 @@ const MESSAGE_GUARD_DENIAL_REASON: &str =
 const PROVIDER_STOPPED_CALL_RESULT: &str =
     "Not run: the response that made this tool call was stopped by a safety classifier.";
 
-// passes through the model can be cut short or refused by the provider before SendMessage
-// runs, so the guard supplies the addressed payload as the executed tool input instead.
 // The messenger model reads this envelope. Its message is only a reference: a payload that
 // passes through the model can be cut short or refused by the provider before SendMessage
 // runs, so the guard supplies the addressed payload as the executed tool input instead.

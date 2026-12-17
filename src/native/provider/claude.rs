@@ -471,9 +471,9 @@ fn prepare_resume_for_platform(context: ResumeContext<'_>, windows: bool) -> Res
     })
 }
 
-// Removable per platform once the macOS ownership check against the session registry has
-// been verified live; the Windows check reuses the process creation-time identity that the
-// console transport already verifies.
+// Removable per platform once the macOS and Linux ownership check against the session
+// registry has been verified live; the Windows check reuses the process creation-time
+// identity that the console transport already verifies.
 fn verify_reopen_available_for_platform(provider_session_id: &str, windows: bool) -> Result<()> {
     if !valid_claude_conversation_id(provider_session_id) {
         bail!(
@@ -482,7 +482,7 @@ fn verify_reopen_available_for_platform(provider_session_id: &str, windows: bool
     }
     if !windows {
         bail!(
-            "reopen unsupported: Claude reopen is implemented only for native Windows in this slice; the macOS check of ~/.claude/sessions ownership has not been verified live"
+            "reopen unsupported: Claude reopen is implemented only for native Windows in this slice; the ~/.claude/sessions ownership check has not been verified live on macOS or Linux"
         )
     }
     Ok(())
