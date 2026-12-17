@@ -2078,7 +2078,9 @@ A follow-up or initial prompt that TAB refused before anything was sent (a prepa
 hold or transport refusal, or a trust-dialog failure while the session still awaits a prompt
 delivered after launch) is `failed`: TAB records a failure event for the receipt whose
 `error` is the refusal text and whose `provenance` is `delivery_not_sent`, with no provider
-session or turn id. `unresolved` is a receipt without any event: a refusal recorded by an earlier
+session or turn id. A failure that a provider adapter's result monitor records when the monitor
+itself fails has `provenance: "monitor_failure"`; events that earlier releases recorded for the
+same cause have no provenance. `unresolved` is a receipt without any event: a refusal recorded by an earlier
 TAB release, a reopened-conversation refusal, or a claim-stage race. TAB never infers a
 refusal from `status.error` and never repairs such receipts.
 Error fallback output can use `unknown`. Request and session state are different: a session can

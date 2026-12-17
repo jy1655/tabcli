@@ -38,6 +38,8 @@ pub(super) struct DeliveryContext<'a> {
 #[derive(Debug)]
 pub(super) struct Delivered {
     pub correlation_id: Option<String>,
+    /// The event of the request's own published Result that answered an uncertain send.
+    pub published_event: Option<String>,
 }
 pub(super) trait Transport {
     fn facts(&self) -> TransportFacts;
@@ -310,6 +312,7 @@ pub(in crate::native) fn deliver(
             .map_err(Undelivered::not_uncertain)?;
         return Ok(Delivered {
             correlation_id: None,
+            published_event: None,
         });
     }
     let token = claim.token().to_owned();
@@ -379,10 +382,17 @@ pub(in crate::native) fn deliver(
         ))
     })()
     .unwrap_or_else(Outcome::NotSent);
-    // Only `send` returns Uncertain. Its own request's published Result already answered the
-    // request, so the send reached the provider and the wait reads that Result.
+    // Only `send` returns Uncertain. When its own request's published Result already answered
+    // the request, the send reached the provider and the run reads that Result by its event.
+    let mut published_event = None;
     let outcome = match outcome {
-        Outcome::Uncertain(_) if claim.retired_by_own_result() => Outcome::Sent,
+        Outcome::Uncertain(error) => match claim.own_published_event(context.deadline) {
+            Some(event) => {
+                published_event = Some(event);
+                Outcome::Sent
+            }
+            None => Outcome::Uncertain(error),
+        },
         outcome => outcome,
     };
     // Initial failure files historically disappear before rollback/uncertainty writes;
@@ -406,6 +416,7 @@ pub(in crate::native) fn deliver(
             }
             Ok(Delivered {
                 correlation_id: prepared.and_then(|p| p.correlation_id),
+                published_event,
             })
         }
         Outcome::NotSent(error) => {

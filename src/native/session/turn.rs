@@ -146,6 +146,10 @@ impl<'a> ClaimCurrency<'a> {
 /// sent to the provider, and the event's error is the refusal text.
 pub(in crate::native) const DELIVERY_NOT_SENT_PROVENANCE: &str = "delivery_not_sent";
 
+/// Provenance of a TAB-owned failure event that a provider adapter's result monitor records
+/// when the monitor itself fails: it says nothing about whether the provider got the prompt.
+pub(in crate::native) const MONITOR_FAILURE_PROVENANCE: &str = "monitor_failure";
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(in crate::native) struct PendingTurnCompletion {
     pub(in crate::native) schema: u32,
@@ -253,7 +257,7 @@ fn record_monitor_failure(directory: &Path, provider: FirstPartyCli, error: &str
     };
     let error = terminal_safe_text(error, true);
     let event = EventOutcome::Failure(error).into_event(
-        None,
+        Some(MONITOR_FAILURE_PROVENANCE.to_owned()),
         provider.as_str().to_owned(),
         None,
         None,
@@ -579,26 +583,49 @@ impl Claim {
         self.retained = true;
     }
 
-    /// Whether this Claim was released by its own request's published Result, read from the
-    /// records alone: the claim file no longer holds this token, no close tombstone exists,
-    /// the receipt stored for this token names an event that is recorded and readable, and a
-    /// completion journal naming that event matches it byte for byte. A record that cannot be
-    /// read answers no.
-    pub(in crate::native) fn retired_by_own_result(&self) -> bool {
-        self.path.parent().is_some_and(|directory| {
-            retired_by_own_result(&Reader::open_unchecked(directory), &self.token).unwrap_or(false)
-        })
+    /// The event of this Claim's own request when that request's published Result released
+    /// the Claim, read under the lifecycle lock taken before `deadline`: the claim file no
+    /// longer holds this token, no close tombstone exists, the receipt stored for this token
+    /// is the one this Claim holds, `events/` is a real directory, the receipt's event is
+    /// recorded, readable and not a monitor's failure about itself, and a completion journal
+    /// naming that event matches it byte for byte. The lock is released before this returns.
+    /// A lock not taken by `deadline`, or a record that cannot be read, answers `None`.
+    pub(in crate::native) fn own_published_event(&self, deadline: Instant) -> Option<String> {
+        let store = Store::open_unchecked(self.path.parent()?);
+        let _lock = lock_before(&store, deadline).ok()??;
+        own_published_event(&store, &self.token, &self.receipt).unwrap_or(None)
     }
 }
 
-fn retired_by_own_result(reader: &Reader, token: &str) -> Result<bool> {
+// The lifecycle lock, polled until `deadline`; `None` when it could not be taken by then.
+fn lock_before(store: &Store, deadline: Instant) -> Result<Option<session::TurnClaimLock>> {
+    loop {
+        if let Some(lock) = store.try_lock()? {
+            return Ok(Some(lock));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+fn own_published_event(
+    reader: &Reader,
+    token: &str,
+    held: &requests::Receipt,
+) -> Result<Option<String>> {
     let claim_matches_receipt = current_claim_token(reader)?.as_deref() == Some(token);
     if claim_matches_receipt || reader.closed_if_present()?.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(receipt) = requests::for_claim(reader, token)? else {
-        return Ok(false);
+    let Some(receipt) = requests::for_claim(reader, token)?.filter(|stored| {
+        stored.request_id == held.request_id && stored.event_file == held.event_file
+    }) else {
+        return Ok(None);
     };
+    reader.require_events_directory()?;
     let pending = reader
         .record(CoreRecord::Completion)
         .bytes()?
@@ -612,8 +639,25 @@ fn retired_by_own_result(reader: &Reader, token: &str) -> Result<bool> {
         .as_ref()
         .map(|pending| reader.journaled_event_state_within(pending, EVENT_READ_LIMIT))
         .transpose()?;
-    Ok(reader.event_strict(&receipt.event_file).is_ok()
-        && event_published(journaled.is_some(), read.as_ref(), claim_matches_receipt))
+    let Ok(event) = reader.event_strict(&receipt.event_file) else {
+        return Ok(None);
+    };
+    Ok(
+        (event.provenance.as_deref() != Some(MONITOR_FAILURE_PROVENANCE)
+            && event_published(journaled.is_some(), read.as_ref(), claim_matches_receipt))
+        .then_some(receipt.event_file),
+    )
+}
+
+/// The published event `name`, read as the wait reads a Result: `events/` must be a real
+/// directory, and an event that carries an error is that error.
+pub(in crate::native) fn published_result(reader: &Reader, name: &str) -> Result<SessionEvent> {
+    reader.require_events_directory()?;
+    let event = reader.event_strict(name).map_err(anyhow::Error::msg)?;
+    if let Some(error) = event.error.as_deref() {
+        bail!("{error}");
+    }
+    Ok(event)
 }
 
 /// Settles a delivery refusal under the lifecycle lock the caller already holds: the

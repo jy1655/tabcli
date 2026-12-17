@@ -907,3 +907,105 @@ fn a_not_sent_send_stays_not_sent_after_its_own_result_was_published() {
         "provider follow-up transport fake failed: failed to type into visible Windows Console session session-test: send cause"
     );
 }
+
+/// Puts back the state of a completion that wrote its journal, event and status but has not
+/// yet released the claim, and holds the lifecycle lock in another thread for `hold`; with
+/// `finish`, that thread then releases the claim and removes the journal as the completion
+/// does. Returns once the lock is held.
+fn hold_mid_completion(
+    dir: &std::path::Path,
+    token: &str,
+    event_file: &str,
+    hold: Duration,
+    finish: bool,
+) -> std::thread::JoinHandle<()> {
+    let store = Store::open_unchecked(dir);
+    turn::Report::for_claim(&store, FirstPartyCli::Pi, Some(token))
+        .complete("done", None, Some("correlation".into()))
+        .unwrap();
+    let mut pending =
+        turn::PendingTurnCompletion::new(token, store.event_strict(event_file).unwrap(), None)
+            .unwrap();
+    pending.event_file = event_file.to_owned();
+    store.write_completion(&pending).unwrap();
+    let claim = store.record(CoreRecord::TurnClaim).path().to_owned();
+    fs::write(&claim, token).unwrap();
+    let (locked, held) = std::sync::mpsc::channel();
+    let dir = dir.to_owned();
+    let handle = std::thread::spawn(move || {
+        let store = Store::open_unchecked(&dir);
+        let lock = store.lock().unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(hold);
+        if finish {
+            fs::remove_file(&claim).unwrap();
+            store.record(CoreRecord::Completion).remove().unwrap();
+        }
+        drop(lock);
+    });
+    held.recv().unwrap();
+    handle
+}
+
+// The evidence is read under the lifecycle lock: a completion that holds the lock while its
+// claim is still installed is waited for, and the released claim it leaves is then read.
+#[test]
+fn the_evidence_is_read_after_a_completion_that_holds_the_lifecycle_lock() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let event_file = claim.receipt().event_file.clone();
+    let dir = f.store.directory().to_owned();
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        *slot.borrow_mut() = Some(hold_mid_completion(
+            &dir,
+            &token,
+            &event_file,
+            Duration::from_millis(300),
+            true,
+        ));
+    }));
+    f.follow(claim).unwrap();
+    holder.borrow_mut().take().unwrap().join().unwrap();
+}
+
+// A lifecycle lock that is not free before the request's deadline leaves the send uncertain.
+#[test]
+fn a_lifecycle_lock_held_past_the_deadline_leaves_the_send_uncertain() {
+    let mut f = Fixture::new();
+    f.fake.result = "uncertain";
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let event_file = claim.receipt().event_file.clone();
+    let dir = f.store.directory().to_owned();
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        let store = Store::open_unchecked(&dir);
+        *slot.borrow_mut() = Some(hold_mid_completion(
+            &dir,
+            &token,
+            &event_file,
+            Duration::from_secs(2),
+            false,
+        ));
+        // The published Result alone, with the claim released, while the lock stays held.
+        fs::remove_file(store.record(CoreRecord::TurnClaim).path()).unwrap();
+        store.record(CoreRecord::Completion).remove().unwrap();
+    }));
+    let mut context = f.context();
+    context.deadline = Instant::now() + Duration::from_millis(500);
+    let error = deliver_with(
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        context,
+        &f.fake,
+        &f.checks,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").ends_with("send cause"), "{error:#}");
+    holder.borrow_mut().take().unwrap().join().unwrap();
+}

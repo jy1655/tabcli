@@ -767,11 +767,11 @@ fn an_uncertain_send_whose_claim_its_own_result_retired_returns_that_result() {
 // error as the request's failure, and the delivery hook is not called.
 #[test]
 fn an_uncertain_send_whose_own_failed_result_retired_its_claim_reports_that_failure() {
-    for initial in [true, false] {
-        let mut f = Fixture::new();
-        let (claim, baseline) = uncertain_claim(&f, initial);
-        f.fake.result = "uncertain";
-        let (outcome, hooked) = run_uncertain(&f, initial, claim, baseline, |dir, receipt| {
+    // A turn failure as Pi records it, and as Agy records a turn it gives up on (its
+    // conversation id, no turn id); neither carries a provenance.
+    type Fail = fn(&Path, &requests::Receipt);
+    let shapes: [(&str, Fail); 2] = [
+        ("pi", |dir, receipt| {
             turn::Report::for_claim(
                 &Store::open_unchecked(dir),
                 FirstPartyCli::Pi,
@@ -779,7 +779,27 @@ fn an_uncertain_send_whose_own_failed_result_retired_its_claim_reports_that_fail
             )
             .fail("provider gave up", None, Some("correlation".into()))
             .unwrap()
-        });
+        }),
+        ("agy", |dir, receipt| {
+            turn::Report::for_claim(
+                &Store::open_unchecked(dir),
+                FirstPartyCli::Agy,
+                Some(&receipt.claim_token),
+            )
+            .fail("provider gave up", Some("conversation".into()), None)
+            .unwrap()
+        }),
+    ];
+    for (initial, (shape, fail)) in [true, false]
+        .into_iter()
+        .flat_map(|i| shapes.map(|s| (i, s)))
+    {
+        let initial_label = format!("{initial} {shape}");
+        let mut f = Fixture::new();
+        let (claim, baseline) = uncertain_claim(&f, initial);
+        f.fake.result = "uncertain";
+        let (outcome, hooked) = run_uncertain(&f, initial, claim, baseline, fail);
+        let initial = initial_label;
         assert_eq!(hooked, [false; 0], "{initial}");
         assert_eq!(
             format!("{:#}", outcome.unwrap_err()),
@@ -863,4 +883,165 @@ fn an_uncertain_send_stays_a_delivery_failure_unless_its_own_result_retired_the_
             "{label}"
         );
     }
+}
+
+/// A follow-up whose send is uncertain after `change` ran: the delivery hook's uncertain bits
+/// and the run's error text.
+fn uncertain_follow_up(
+    change: impl FnOnce(&Path, &requests::Receipt) + 'static,
+) -> (Vec<bool>, String) {
+    let mut f = Fixture::new();
+    let (claim, baseline) = uncertain_claim(&f, false);
+    f.fake.result = "uncertain";
+    let (outcome, hooked) = run_uncertain(&f, false, claim, baseline, change);
+    (hooked, format!("{:#}", outcome.unwrap_err()))
+}
+
+const SEND_CAUSE: &str = "provider follow-up transport fake failed: failed to type into visible Windows Console session session-test: send cause";
+
+// A monitor that failed about itself publishes a failure for the current request without
+// knowing whether the provider got the prompt; that is no evidence that the send arrived.
+#[test]
+fn a_monitor_failure_about_itself_leaves_the_send_uncertain() {
+    let (hooked, error) = uncertain_follow_up(|dir, _| {
+        turn::Report::monitor_failure(
+            &Store::open_unchecked(dir),
+            FirstPartyCli::Pi,
+            "Pi result recovery monitor failed: boom",
+        )
+        .unwrap()
+    });
+    assert_eq!(hooked, [true]);
+    assert_eq!(error, SEND_CAUSE);
+}
+
+// Event names follow the wall clock. After it moved back, an earlier request's answer sorts
+// after this request's own failed Result: the run must report this request's own Result.
+#[test]
+fn a_converted_send_reads_its_own_result_and_not_an_answer_sorted_after_it() {
+    let mut f = Fixture::new();
+    let (earlier, _) = f.claim_ready();
+    let earlier_event = earlier.receipt().event_file.clone();
+    publish_on_send(
+        &f,
+        earlier.token().to_owned(),
+        "earlier answer",
+        "correlation",
+    );
+    f.follow(earlier).unwrap();
+    let (claim, baseline) = f.claim_ready();
+    assert_eq!(baseline, 1);
+    f.fake.result = "uncertain";
+    let (outcome, hooked) = run_uncertain(&f, false, claim, baseline, move |dir, receipt| {
+        turn::Report::for_claim(
+            &Store::open_unchecked(dir),
+            FirstPartyCli::Pi,
+            Some(&receipt.claim_token),
+        )
+        .fail("provider gave up", None, Some("correlation".into()))
+        .unwrap();
+        let events = Reader::open_unchecked(dir)
+            .record(CoreRecord::Events)
+            .path()
+            .to_owned();
+        let later = "event-99999999999999999999-1.json";
+        assert!(later > receipt.event_file.as_str());
+        fs::rename(events.join(&earlier_event), events.join(later)).unwrap();
+    });
+    assert_eq!(hooked, [false; 0]);
+    assert!(
+        format!("{:#}", outcome.unwrap_err()).ends_with(": provider gave up"),
+        "the earlier answer was returned"
+    );
+}
+
+// The stored receipt must be the one the Claim holds: one redirected to the earlier
+// request's event, or naming another request, proves nothing about this request.
+#[test]
+fn a_stored_receipt_that_differs_from_the_held_one_leaves_the_send_uncertain() {
+    let (hooked, error) = uncertain_follow_up(|dir, receipt| {
+        let reader = Reader::open_unchecked(dir);
+        let earlier = requests::list(&reader)
+            .unwrap()
+            .receipts
+            .into_iter()
+            .find(|r| r.claim_token != receipt.claim_token)
+            .unwrap();
+        let mut redirected = receipt.clone();
+        redirected.event_file = earlier.event_file;
+        fs::write(
+            requests::receipt_record(&reader, &receipt.claim_token).path(),
+            serde_json::to_vec(&redirected).unwrap(),
+        )
+        .unwrap();
+        // The wrapper ends without completing this request.
+        fs::remove_file(claim_path(dir)).unwrap();
+        crate::native::session::update_status(
+            dir,
+            SessionState::Failed,
+            None,
+            Some("wrapper exited".into()),
+        )
+        .unwrap();
+    });
+    assert_eq!(hooked, [true], "redirected event: {error}");
+    assert_eq!(error, SEND_CAUSE);
+    let (hooked, error) = uncertain_follow_up(|dir, receipt| {
+        complete_for(dir, &receipt.claim_token, "done");
+        let reader = Reader::open_unchecked(dir);
+        let mut renamed = receipt.clone();
+        renamed.request_id = "request-1-2-3".into();
+        fs::write(
+            requests::receipt_record(&reader, &receipt.claim_token).path(),
+            serde_json::to_vec(&renamed).unwrap(),
+        )
+        .unwrap();
+    });
+    assert_eq!(hooked, [true], "another request id: {error}");
+    assert_eq!(error, SEND_CAUSE);
+}
+
+// A linked `events/` would carry the publication read outside the session directory.
+#[test]
+fn a_linked_events_directory_leaves_the_send_uncertain() {
+    let (hooked, error) = uncertain_follow_up(|dir, receipt| {
+        complete_for(dir, &receipt.claim_token, "done");
+        let events = Reader::open_unchecked(dir)
+            .record(CoreRecord::Events)
+            .path()
+            .to_owned();
+        let real = dir.join("events-elsewhere");
+        fs::rename(&events, &real).unwrap();
+        assert!(crate::native::tests::link_directory(&real, &events));
+    });
+    assert_eq!(hooked, [true], "{error}");
+    assert_eq!(error, SEND_CAUSE);
+}
+
+// The run reads the converted Result by name after Delivery released the lock, so the read
+// checks `events/` again: a link planted after Delivery's check is refused, not followed.
+#[test]
+fn reading_a_published_result_by_name_refuses_a_linked_events_directory() {
+    let f = Fixture::new();
+    let (mut claim, _) = f.claim_ready();
+    claim.begin_delivery().unwrap();
+    let receipt = claim.receipt().clone();
+    let dir = f.store.directory().to_owned();
+    complete_for(&dir, &receipt.claim_token, "done");
+    drop(claim);
+    assert_eq!(
+        turn::published_result(&f.store, &receipt.event_file)
+            .unwrap()
+            .message,
+        "done"
+    );
+    let events = f.store.record(CoreRecord::Events).path().to_owned();
+    let real = dir.join("events-elsewhere");
+    fs::rename(&events, &real).unwrap();
+    assert!(crate::native::tests::link_directory(&real, &events));
+    let error = turn::published_result(&f.store, &receipt.event_file).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("events directory"),
+        "{error:#}"
+    );
 }
