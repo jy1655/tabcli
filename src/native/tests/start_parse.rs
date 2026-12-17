@@ -591,20 +591,25 @@ fn cwd_and_literal_prompt_file_subprocess() {
         if mode == "deleted" {
             let cwd = std::env::current_dir().unwrap();
             fs::remove_dir(&cwd).unwrap();
-            let expected = std::env::current_dir().unwrap_err().to_string();
-            for options in [
-                vec!["--workspace", "/"],
-                vec![],
-                vec!["--workspace", "/", "--prompt-file", "missing"],
-            ] {
-                assert_eq!(parse("ask", &options).unwrap_err().to_string(), expected);
-            }
-            error(
-                "reopen",
-                &[],
-                "reopen requires --prompt <text> or --prompt-file <path>",
+            // Only a missing --workspace reads the current directory.
+            assert_eq!(
+                parse("ask", &[]).unwrap_err().to_string(),
+                std::env::current_dir().unwrap_err().to_string()
             );
-            assert!(parse("reopen", &["--prompt", "x"]).is_ok());
+            for command in ["ask", "reopen"] {
+                let workspace: &[&str] = if command == "ask" {
+                    &["--workspace", "/"]
+                } else {
+                    &[]
+                };
+                error(
+                    command,
+                    workspace,
+                    &format!("{command} requires --prompt <text> or --prompt-file <path>"),
+                );
+                let prompt = [workspace, &["--prompt", "x"]].concat();
+                assert!(parse(command, &prompt).is_ok());
+            }
         } else {
             fs::write("-", "literal\r\n").unwrap();
             for command in ["ask", "reopen"] {
