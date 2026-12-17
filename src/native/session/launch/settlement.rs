@@ -225,8 +225,8 @@ impl StatusWrite {
     }
 }
 
-// The caller established authority under the lifecycle lock. Evaluate retirement after
-// the status write so wrapper finalization can re-read its receipt at the same boundary.
+// The caller established authority under the lifecycle lock. Evaluate retirement after a
+// successful status write, or immediately when no write is needed.
 fn publish_locked(
     store: &Store,
     status: Option<StatusWrite>,
@@ -801,14 +801,25 @@ pub(super) fn finished_before_startup(
 
 pub(super) fn finalize_locked(store: &Store, failure: Option<&anyhow::Error>) -> Result<()> {
     let directory = store.directory();
-    if let Some(record) = read(store)?
+    // One predicate, `confirmed`, decides both steps: a `Spawning` receipt it accepts is a
+    // spawn whose last receipt write failed, and its wrapper's exit settles as after
+    // `Spawned`. Every caller is a wrapper whose recorded owner is its own, or comes before
+    // any provider process record exists.
+    let receipt = read(store)?;
+    if let Some(record) = &receipt
         && record.phase != Phase::Spawned
+        && !store
+            .status()
+            .is_ok_and(|status| confirmed(store, record, &status))
         && turn::current_claim_token(store)?.as_deref() != Some(&record.claim_token)
     {
         return Ok(());
     }
     recover_pending_completion_locked(directory, store.record(CoreRecord::TurnClaim).path())?;
     let status = store.status()?;
+    let uncertain = receipt.as_ref().is_some_and(|record| {
+        record.phase == Phase::Spawning && !confirmed(store, record, &status)
+    });
     let write = (!status.state.ended()).then(|| match failure {
         None => StatusWrite {
             state: SessionState::Exited,
@@ -818,23 +829,16 @@ pub(super) fn finalize_locked(store: &Store, failure: Option<&anyhow::Error>) ->
         },
         Some(error) => StatusWrite {
             exit_code: Some(1),
-            ..StatusWrite::failed(spawn_reason(&format!("{error:#}"), uncertain(store)))
+            ..StatusWrite::failed(spawn_reason(&format!("{error:#}"), uncertain))
         },
     });
     publish_locked(
         store,
         write,
-        || !uncertain(store) || status.state == SessionState::Closed,
+        || !uncertain || status.state == SessionState::Closed,
         None,
     )
     .map(|_| ())
-}
-
-fn uncertain(reader: &Reader) -> bool {
-    read(reader)
-        .ok()
-        .flatten()
-        .is_some_and(|record| record.phase == Phase::Spawning)
 }
 
 #[cfg(test)]

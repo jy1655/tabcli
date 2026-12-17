@@ -1158,3 +1158,34 @@ fn an_expired_uncertain_send_still_records_its_error_when_the_lock_is_free() {
     );
     assert!(turn::current_claim_token(&f.store).unwrap().is_some());
 }
+
+// A refusal whose not-sent settlement fails returns both causes and keeps the claim.
+#[test]
+fn a_refusal_whose_settlement_fails_reports_both_and_keeps_the_claim() {
+    let f = Fixture::new();
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    hold::change(&f.store, false).unwrap();
+    let error = crate::native::session::primitives::with_fault_at(
+        "creating a temporary record file",
+        || f.follow(claim),
+    )
+    .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("is held"), "{text}");
+    assert!(
+        text.contains("the not-sent settlement did not complete"),
+        "{text}"
+    );
+    assert!(
+        crate::native::session::primitives::injected_fault(&error),
+        "{text}"
+    );
+    assert!(!f.calls().contains(&"send"));
+    assert_eq!(
+        turn::current_claim_token(&f.store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert_eq!(f.store.status().unwrap().state, SessionState::Claimed);
+    assert!(f.store.events().unwrap().is_empty());
+}
