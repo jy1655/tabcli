@@ -371,6 +371,236 @@ fn prompt_file_refuses_a_non_unicode_path_even_when_the_replacement_spelling_exi
     }
 }
 
+// The refusal a command gave, without its `Error: ` prefix, or what it did instead.
+fn outcome(output: &Output) -> String {
+    match output.status.code() {
+        Some(101) => format!(
+            "panicked: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        _ if output.status.success() => "command succeeded".to_owned(),
+        _ => {
+            let error = error_of(output);
+            let error = error.trim();
+            error.strip_prefix("Error: ").unwrap_or(error).to_owned()
+        }
+    }
+}
+
+// A Unicode spelling of a directory whose own name is not Unicode text: `.` inside it, and on
+// Linux a symlink. Every command that resolves the workspace refuses it as `ask` does, under
+// the command's own error output, and none panics or creates the state root.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn commands_refuse_a_workspace_that_resolves_to_a_non_unicode_path() {
+    let fixture = Fixture::new();
+    let workspace = fixture.base.join(non_unicode_value("workspace-"));
+    std::fs::create_dir(&workspace).unwrap();
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::symlink(&workspace, fixture.base.join("link")).unwrap();
+    let spellings = [
+        Some((workspace.clone(), ".")),
+        cfg!(target_os = "linux").then(|| (fixture.base.clone(), "link")),
+    ];
+    let empty = fixture.directory("empty-path");
+    let mut cases = Vec::new();
+    for (directory, spelling) in spellings.iter().flatten() {
+        for args in [
+            &["status", "--workspace", spelling, "--json"][..],
+            &["status", "--workspace", spelling],
+            &["search", "needle", "--workspace", spelling, "--json"],
+            &["sessions", "--workspace", spelling, "--json"],
+            &["consent", "inspect", spelling, "--json"],
+            &["consent", "revoke", spelling, "--json"],
+            &["consent", "reset", spelling, "--json"],
+        ] {
+            cases.push((directory, args.to_vec()));
+        }
+    }
+    // Without --workspace, these commands take the current directory as the workspace.
+    for args in [
+        &["status", "--json"][..],
+        &["search", "needle", "--json"],
+        &["doctor", "--provider", "codex", "--json"],
+    ] {
+        cases.push((&workspace, args.to_vec()));
+    }
+    let mut errors = Vec::new();
+    for (directory, args) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_tabcli"))
+            .args(&args)
+            .current_dir(directory)
+            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", &fixture.root)
+            .env("HOME", &fixture.base)
+            .env("PATH", &empty)
+            .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
+            .env_remove("HC_TERMINAL_ID")
+            .output()
+            .unwrap();
+        let actual = outcome(&output);
+        if actual != "workspace path is not Unicode text" {
+            errors.push(format!("{args:?}: {actual}"));
+        }
+        if fixture.root.exists() {
+            errors.push(format!("{args:?}: created the state root"));
+            std::fs::remove_dir_all(&fixture.root).unwrap();
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+// A Windows junction keeps its own Unicode spelling as the current directory, while its target's
+// name is not Unicode text: doctor refuses it as `status` does.
+#[cfg(windows)]
+#[test]
+fn doctor_refuses_a_junction_to_a_non_unicode_directory() {
+    let fixture = Fixture::new();
+    let target = fixture.base.join(non_unicode_value("workspace-"));
+    std::fs::create_dir(&target).unwrap();
+    let junction = fixture.base.join("junction");
+    let created = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let empty = fixture.directory("empty-path");
+    for args in [
+        &["doctor", "--provider", "codex", "--json"][..],
+        &["status", "--json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tabcli"))
+            .args(args)
+            .current_dir(&junction)
+            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", &fixture.root)
+            .env("PATH", &empty)
+            .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
+            .env_remove("HC_TERMINAL_ID")
+            .output()
+            .unwrap();
+        assert_eq!(
+            outcome(&output),
+            "workspace path is not Unicode text",
+            "{args:?}"
+        );
+    }
+}
+
+// A provider found on a PATH entry whose name is not Unicode text: `ask` refuses it before the
+// state root exists, and doctor reports the refusal in the executable row. On Linux the tmux of
+// that entry stays usable; doctor's evidence carries no path for it.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_provider_on_a_non_unicode_path_entry_is_refused_before_the_session_exists() {
+    let fixture = Fixture::new();
+    let bin = fixture.base.join(non_unicode_value("bin-"));
+    std::fs::create_dir(&bin).unwrap();
+    #[cfg(target_os = "linux")]
+    for (name, version) in [("codex", "codex-cli 0.169.0"), ("tmux", "tmux 3.4")] {
+        use std::os::unix::fs::PermissionsExt;
+        let file = bin.join(name);
+        std::fs::write(&file, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    std::fs::write(bin.join("codex.exe"), b"").unwrap();
+    let workspace = fixture.directory("workspace");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tabcli"))
+            .args(args)
+            .current_dir(&workspace)
+            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", &fixture.root)
+            .env("HOME", &fixture.base)
+            .env("PATH", &bin)
+            .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
+            .env_remove("HC_TERMINAL_ID")
+            .output()
+            .unwrap()
+    };
+    let refusal = "codex executable path is not Unicode text";
+    let output = run(&["ask", "codex", "--prompt", "test", "--json"]);
+    assert_eq!(outcome(&output), refusal);
+    assert!(!fixture.root.exists(), "created the state root");
+    for probe in [false, true] {
+        let mut args = vec!["doctor", "--provider", "codex", "--json"];
+        if probe {
+            args.push("--probe");
+        }
+        let output = run(&args);
+        assert!(output.status.success(), "{}", outcome(&output));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let row = |id: &str| {
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("no {id} row: {report:#}"))
+        };
+        let executable = row("provider_executable");
+        assert_eq!(executable["availability"], "unavailable");
+        assert_eq!(executable["detail"], refusal);
+        assert_eq!(report["scope"]["executable"], Value::Null);
+        #[cfg(target_os = "linux")]
+        {
+            let tmux = row("tmux");
+            assert_eq!(tmux["reason_code"], "tmux_found", "{tmux}");
+            assert_eq!(tmux["evidence"]["path"], Value::Null, "{tmux}");
+        }
+    }
+}
+
+// `settings` reports its file beneath the state root; a root that is not Unicode text is
+// refused, as `ask` refuses it, before anything is written there.
+#[test]
+fn settings_refuse_a_non_unicode_state_root_before_creating_it() {
+    let fixture = Fixture::new();
+    let root = fixture.base.join(non_unicode_value("state-"));
+    let mut errors = Vec::new();
+    for args in [
+        &["settings", "--json"][..],
+        &["settings", "macos-open-mode", "tab-first"],
+    ] {
+        let output = fixture
+            .command_builder(args, &[])
+            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", &root)
+            .output()
+            .unwrap();
+        let actual = outcome(&output);
+        if actual != "state root path is not Unicode text" {
+            errors.push(format!("{args:?}: {actual}"));
+        }
+        if root.exists() {
+            errors.push(format!("{args:?}: created the state root"));
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn free_text_filters_refuse_non_unicode_values() {
+    let mut errors = Vec::new();
+    let value = non_unicode_value("value-");
+    for (args, expected) in [
+        (&["search"][..], "search QUERY is not Unicode text"),
+        (&["sessions", "--state"], "--state is not Unicode text"),
+    ] {
+        compare_argument_refusal(&mut errors, &Fixture::new(), args, &value, expected, true);
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    // The error envelope does not echo a query it refused.
+    let output = Fixture::new()
+        .command_builder(&["search"], &[])
+        .arg(&value)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["query"], Value::Null, "{reply}");
+}
+
 #[cfg(target_os = "linux")]
 mod herdr_launch {
     use super::*;

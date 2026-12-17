@@ -232,7 +232,10 @@ pub(super) fn codex_question_notice(root: &Path) -> Result<CodexQuestionNotice> 
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
-    let settings = apply(&Reader::state_root()?, args)?;
+    let root = Reader::state_root()?;
+    // The report names the settings file, as text, beneath the root.
+    crate::native::session_start::launch_path_text(&root, "state root")?;
+    let settings = apply(&root, args)?;
     println!("{}", serde_json::to_string_pretty(&settings)?);
     Ok(())
 }

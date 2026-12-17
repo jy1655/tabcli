@@ -20,7 +20,8 @@ pub(in crate::native) fn resolve_provider(provider: FirstPartyCli) -> Result<Pat
 }
 
 // Only absolute entries are searched, and a candidate counts only when both its own path and
-// its canonical path pass the validity test; the canonical path is returned.
+// its canonical path pass the validity test; the canonical path is returned. The session
+// records that path as text, so a found path that is not Unicode text is refused.
 pub(in crate::native) fn resolve_provider_from_path(
     provider: FirstPartyCli,
     path: &OsStr,
@@ -48,6 +49,10 @@ pub(in crate::native) fn resolve_provider_from_path(
                     )
                 })?;
                 if is_usable_executable(&canonical) {
+                    crate::native::session_start::launch_path_text(
+                        &canonical,
+                        &format!("{} executable", provider.command()),
+                    )?;
                     return Ok(canonical);
                 }
             }
