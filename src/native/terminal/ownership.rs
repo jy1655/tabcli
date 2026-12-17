@@ -123,9 +123,9 @@ impl NativeSessionOwner {
     // Attestation, Close authority):
     // - `control_record` classifies all five. The macOS ownership proof
     //   (`verify_native_terminal_owner_with`), a dead owner's recorded app identity, the close and
-    //   teardown intents, Terminal.app's failed-start absence and Warp's close require it to be
-    //   complete; `native_owner_identity_matches` also treats a record with none of the five
-    //   as a legacy match and a partial one as a mismatch.
+    //   teardown intents and Terminal.app's failed-start absence require it to be complete;
+    //   `native_owner_identity_matches` also treats a record with none of the five as a legacy
+    //   match and a partial one as a mismatch.
     // - `attestation_compares_control` is attestation's: it compares the control identity of a
     //   live incarnation when any of the TTY device and the two process groups is recorded,
     //   and compares only the recorded ones. A partial record can attest verified although
@@ -698,7 +698,7 @@ fn owner_group_gone_with(
 // owner whose surface is proven absent and for every kind's close with a live owner:
 // - the close budget, then the ownership proof (`attest`: the owner record and its live
 //   incarnation, compared with the surface TTY where the kind supplies one);
-// - the shell check after the proof: Terminal.app and Warp observe the shell again from the
+// - the shell check after the proof: Terminal.app observes the shell again from the
 //   system, so a shell that ended, changed incarnation or cannot be inspected since the
 //   proof refuses here; the proof's own observation is not reused;
 // - what the kind records about the owner before the intent names it (Terminal.app: a

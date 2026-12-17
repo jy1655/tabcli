@@ -20,8 +20,7 @@
     "name: terminal::host::ITERM2_HOST_COMMAND": 1,
     "name: terminal::host::APPLE_TERMINAL_HOST_COMMAND": 1,
     "name: terminal::host::WEZTERM_HOST_COMMAND": 1,
-    "name: terminal::host::GHOSTTY_HOST_COMMAND": 1,
-    "name: terminal::host::WARP_HOST_COMMAND": 1
+    "name: terminal::host::GHOSTTY_HOST_COMMAND": 1
   },
   "src/native/hook.rs": {
     "native-hook": 2
@@ -423,25 +422,6 @@
   "src/native/terminal/macos/process.rs": {
     "native-session": 7
   },
-  "src/native/terminal/macos/warp.rs": {
-    "const CONTROL_FILE: &str = \"warp-control.json\";": 1,
-    "const HOST_PLAN_FILE: &str = \"warp-host-plan.json\";": 1,
-    "const HOST_OFFER_FILE: &str = \"warp-host-offer.json\";": 1,
-    "const HOST_DECISION_FILE: &str = \"warp-host-decision.json\";": 1,
-    "const EXCLUSIVE_TEMPORARY_PREFIX: &str = \".agent-bridge-warp-\";": 1,
-    "const HOST_SESSION_DIRECTORY_LABEL: &str = \"Warp host session\";": 1,
-    "format!(\"agent-bridge-{attempt}\")": 2,
-    "format!(\"agent-bridge-offer-{attempt}\")": 1,
-    "warp-control.json": 1,
-    "warp-host-decision.json": 1,
-    "warp-host-offer.json": 1,
-    "warp-host-plan.json": 1,
-    "let config_name = format!(\"agent-bridge-{attempt}\");": 1,
-    "let offer_title = format!(\"agent-bridge-offer-{attempt}\");": 1,
-    "let bound_title = format!(\"agent-bridge-{attempt}\");": 1,
-    "{HOST_COMMAND}": 1,
-    "const HOST_COMMAND: &str = TerminalKind::Warp.registration().host_command;": 1
-  },
   "src/native/terminal/macos/wezterm.rs": {
     "gui-sock-": 3,
     "/dev/ttys": 1,
@@ -508,10 +488,6 @@
     "host_command: \"native-ghostty-host\",": 1,
     "native-ghostty-host": 1
   },
-  "src/native/terminal/macos/warp/facts.rs": {
-    "host_command: \"native-warp-host\",": 1,
-    "native-warp-host": 1
-  },
   "src/native/terminal/host.rs": {
     "pub(in crate::native) const CONSOLE_HOST_COMMAND: &str =": 1,
     "TerminalKind::WindowsConsole.registration().host_command;": 1,
@@ -523,13 +499,7 @@
     "TerminalKind::WezTerm.registration().host_command;": 1,
     "pub(in crate::native) const GHOSTTY_HOST_COMMAND: &str =": 1,
     "TerminalKind::Ghostty.registration().host_command;": 1,
-    "pub(in crate::native) const WARP_HOST_COMMAND: &str =": 1,
-    "TerminalKind::Warp.registration().host_command;": 1,
-    "{GHOSTTY_HOST_COMMAND} takes no argument": 1,
-    "{WARP_HOST_COMMAND} requires a session directory and attempt token": 1,
-    "{WARP_HOST_COMMAND} requires a session directory\"": 1,
-    "{WARP_HOST_COMMAND} requires an absolute session directory": 1,
-    "{WARP_HOST_COMMAND} requires a valid attempt token": 1
+    "{GHOSTTY_HOST_COMMAND} takes no argument": 1
   },
   "src/native/provider/codex/transcript.rs": {
     "const COMPLETE_SOURCE: &str = \"codex_transcript_task_complete\";": 1,

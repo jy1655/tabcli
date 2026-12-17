@@ -83,7 +83,6 @@ fn assert_internal_wait_reports_dead_owner(status_wait: bool) {
         terminal::TerminalKind::AppleTerminal,
         terminal::TerminalKind::Ghostty,
         terminal::TerminalKind::WezTerm,
-        terminal::TerminalKind::Warp,
     ] {
         for retained in [
             TERMINAL_HANDLE_FILE,
@@ -340,12 +339,6 @@ fn apple_terminal_dead_before_first_close_retains_unverified_surface() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn warp_dead_before_first_close_retains_unverified_surface() {
-    assert_dead_owner_preserves_unverified_surface(terminal::TerminalKind::Warp);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
 fn wezterm_dead_before_first_close_retains_unverified_surface() {
     assert_dead_owner_preserves_unverified_surface(terminal::TerminalKind::WezTerm);
 }
@@ -361,7 +354,6 @@ fn ghostty_dead_before_first_close_retains_unverified_surface() {
 fn dead_owner_exact_absence_can_finish_without_adapter_or_signal() {
     for kind in [
         terminal::TerminalKind::AppleTerminal,
-        terminal::TerminalKind::Warp,
         terminal::TerminalKind::WezTerm,
         terminal::TerminalKind::Ghostty,
     ] {
@@ -580,7 +572,6 @@ fn failed_launch_with_a_recorded_owner_gets_no_close_without_a_prior_intent() {
     let (mut other_process, _pty) = spawn_on_private_pty();
     let mut failures = Vec::new();
     for kind in [
-        terminal::TerminalKind::Warp,
         terminal::TerminalKind::WezTerm,
         terminal::TerminalKind::AppleTerminal,
     ] {
@@ -722,11 +713,9 @@ fn failed_launch_with_a_recorded_owner_gets_no_close_without_a_prior_intent() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn ownerless_warp_and_wezterm_failures_only_consume_proven_absence() {
-    for kind in [
-        terminal::TerminalKind::Warp,
-        terminal::TerminalKind::WezTerm,
-    ] {
+fn ownerless_wezterm_failures_only_consume_proven_absence() {
+    {
+        let kind = terminal::TerminalKind::WezTerm;
         for phase in [launch::Phase::Pending, launch::Phase::Spawning] {
             for mode in ["absent", "present", "unreadable", "foreign"] {
                 let directory = tempfile::tempdir().unwrap();
@@ -801,7 +790,6 @@ fn ownerless_warp_and_wezterm_failures_only_consume_proven_absence() {
 #[test]
 fn failed_launch_keeps_the_prior_intent_retry_and_the_stable_id_recovery() {
     for kind in [
-        terminal::TerminalKind::Warp,
         terminal::TerminalKind::WezTerm,
         terminal::TerminalKind::AppleTerminal,
         terminal::TerminalKind::Iterm2,

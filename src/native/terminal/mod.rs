@@ -128,7 +128,6 @@ pub(crate) enum TerminalKind {
     Iterm2,
     AppleTerminal,
     Ghostty,
-    Warp,
     #[serde(rename = "wezterm")]
     WezTerm,
     WindowsConsole,
@@ -139,11 +138,10 @@ pub(crate) enum TerminalKind {
 
 impl TerminalKind {
     /// Every kind, in declaration order.
-    pub(in crate::native) const ALL: [Self; 8] = [
+    pub(in crate::native) const ALL: [Self; 7] = [
         Self::Iterm2,
         Self::AppleTerminal,
         Self::Ghostty,
-        Self::Warp,
         Self::WezTerm,
         Self::WindowsConsole,
         Self::Tmux,
@@ -163,7 +161,6 @@ impl TerminalKind {
             Self::Iterm2 => "iterm2",
             Self::AppleTerminal => "apple-terminal",
             Self::Ghostty => "ghostty",
-            Self::Warp => "warp",
             Self::WezTerm => "wezterm",
             Self::WindowsConsole => "windows-console",
             Self::Tmux => "tmux",
@@ -176,7 +173,6 @@ impl TerminalKind {
             Self::Iterm2 => "iTerm2",
             Self::AppleTerminal => "Terminal.app",
             Self::Ghostty => "Ghostty",
-            Self::Warp => "Warp",
             Self::WezTerm => "WezTerm",
             Self::WindowsConsole => "Windows Console",
             Self::Tmux => "tmux",
@@ -191,7 +187,6 @@ impl FromStr for TerminalKind {
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         match value.to_ascii_lowercase().as_str() {
             "ghostty" => Ok(Self::Ghostty),
-            "warp" | "warpterminal" => Ok(Self::Warp),
             "wezterm" => Ok(Self::WezTerm),
             "windows-console" | "windows" | "console" => Ok(Self::WindowsConsole),
             "tmux" => Ok(Self::Tmux),
@@ -201,7 +196,7 @@ impl FromStr for TerminalKind {
                 Ok(Self::AppleTerminal)
             }
             _ => Err(format!(
-                "unsupported terminal {value:?}; expected ghostty, herdr, iterm2, terminal, tmux, warp, wezterm, or windows-console"
+                "unsupported terminal {value:?}; expected ghostty, herdr, iterm2, terminal, tmux, wezterm, or windows-console"
             )),
         }
     }
@@ -222,7 +217,6 @@ impl OsTerminals {
             TerminalKind::Iterm2,
             TerminalKind::AppleTerminal,
             TerminalKind::Ghostty,
-            TerminalKind::Warp,
             TerminalKind::WezTerm,
             TerminalKind::Herdr,
         ],
@@ -577,8 +571,7 @@ pub(in crate::native) fn refuse_before_launch(kind: TerminalKind, directory: &Pa
     }
 }
 
-// `directory` is the private directory of the managed session. Windows and Warp use it
-// for a one-writer host offer/start decision before the provider process can run.
+// `directory` is the private directory of the managed session.
 pub(super) fn open_bound_tab<F, U>(
     kind: TerminalKind,
     endpoint: Option<&Path>,
@@ -1191,8 +1184,8 @@ mod tests {
             (
                 OsTerminals::MACOS,
                 "macOS",
-                vec![Iterm2, AppleTerminal, Ghostty, Warp, WezTerm, Herdr],
-                "iterm2, apple-terminal, ghostty, warp, wezterm or herdr",
+                vec![Iterm2, AppleTerminal, Ghostty, WezTerm, Herdr],
+                "iterm2, apple-terminal, ghostty, wezterm or herdr",
             ),
             (
                 OsTerminals::LINUX,
@@ -1227,7 +1220,7 @@ mod tests {
         // before the list existed.
         for kind in TerminalKind::ALL {
             let before = match kind {
-                Iterm2 | AppleTerminal | Ghostty | Warp | WezTerm => cfg!(target_os = "macos"),
+                Iterm2 | AppleTerminal | Ghostty | WezTerm => cfg!(target_os = "macos"),
                 Herdr => cfg!(any(target_os = "macos", target_os = "linux", windows)),
                 WindowsConsole => cfg!(windows),
                 Tmux => cfg!(target_os = "linux"),
@@ -1245,10 +1238,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn this_os_refusal(kind: TerminalKind) -> String {
         let (os, alternatives) = if cfg!(target_os = "macos") {
-            (
-                "macOS",
-                "iterm2, apple-terminal, ghostty, warp, wezterm or herdr",
-            )
+            ("macOS", "iterm2, apple-terminal, ghostty, wezterm or herdr")
         } else if cfg!(target_os = "linux") {
             ("Linux", "tmux or herdr")
         } else {
@@ -1400,11 +1390,6 @@ mod tests {
             );
         }
         assert_eq!(TerminalKind::from_str("Ghostty"), Ok(TerminalKind::Ghostty));
-        assert_eq!(TerminalKind::from_str("Warp"), Ok(TerminalKind::Warp));
-        assert_eq!(
-            TerminalKind::from_str("WarpTerminal"),
-            Ok(TerminalKind::Warp)
-        );
         assert_eq!(TerminalKind::from_str("WezTerm"), Ok(TerminalKind::WezTerm));
         assert_eq!(
             serde_json::to_value(TerminalKind::WezTerm).unwrap(),

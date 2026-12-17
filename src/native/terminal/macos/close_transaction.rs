@@ -145,7 +145,7 @@ mod tests {
                 pauses: 1,
             },
             Row {
-                name: "Warp checks time before propagating inspection",
+                name: "fatal policy checks time before propagating inspection",
                 policy: InspectionError::Fatal,
                 absent_at: 3,
                 error_at: Some(1),

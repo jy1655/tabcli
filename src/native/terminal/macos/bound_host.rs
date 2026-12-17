@@ -115,7 +115,7 @@ fn every_host_admits_in_one_order_with_one_refusal_vocabulary() {
     std::os::unix::fs::symlink(&private, &link).unwrap();
     let missing = root.path().join("session-missing");
     let relative = Path::new("session-relative");
-    for name in ["Terminal.app", "iTerm2", "WezTerm", "Ghostty", "Warp"] {
+    for name in ["Terminal.app", "iTerm2", "WezTerm", "Ghostty"] {
         let spec = BoundHostSpec { name };
         for path in [
             &private, &shared, &invalid, &file, &link, &missing, relative,

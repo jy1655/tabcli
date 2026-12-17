@@ -75,7 +75,6 @@ fn terminal_owner_verifier_observes_owner_tty_then_shell_for_multiple_terminals(
         (TerminalKind::Iterm2, Some(SESSION_ID)),
         (TerminalKind::Iterm2, None),
         (TerminalKind::Ghostty, Some(SESSION_ID)),
-        (TerminalKind::Warp, Some(SESSION_ID)),
         (TerminalKind::WezTerm, Some(SESSION_ID)),
     ] {
         for window_id in [None, Some("")] {
@@ -981,7 +980,6 @@ fn terminal_owner_verifier_shell_refusals_name_the_kind() {
         TerminalKind::AppleTerminal,
         TerminalKind::Iterm2,
         TerminalKind::Ghostty,
-        TerminalKind::Warp,
         TerminalKind::WezTerm,
     ] {
         let (mut terminal, owner, live, shell) = owner_fixture();
@@ -1049,7 +1047,6 @@ fn macos_ownership_proof_without_an_owner_record_names_the_kind() {
         TerminalKind::AppleTerminal,
         TerminalKind::Iterm2,
         TerminalKind::Ghostty,
-        TerminalKind::Warp,
         TerminalKind::WezTerm,
     ] {
         let directory = tempfile::tempdir().unwrap();

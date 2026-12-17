@@ -1299,11 +1299,11 @@ pub(in crate::native) mod tests {
     #[test]
     fn surface_rows_carry_source_binding_support_and_error_text() {
         #[cfg(target_os = "macos")]
-        let (supported, unsupported) = (Some(TerminalKind::Warp), TerminalKind::WindowsConsole);
+        let (supported, unsupported) = (Some(TerminalKind::Ghostty), TerminalKind::WindowsConsole);
         #[cfg(windows)]
-        let (supported, unsupported) = (Some(TerminalKind::WindowsConsole), TerminalKind::Warp);
+        let (supported, unsupported) = (Some(TerminalKind::WindowsConsole), TerminalKind::Ghostty);
         #[cfg(not(any(target_os = "macos", windows)))]
-        let (supported, unsupported) = (None::<TerminalKind>, TerminalKind::Warp);
+        let (supported, unsupported) = (None::<TerminalKind>, TerminalKind::Ghostty);
         let unreadable = |source, text: &str| Surface::Unreadable {
             source,
             reason: text.to_owned(),
@@ -1311,13 +1311,13 @@ pub(in crate::native) mod tests {
         let mut rows: Vec<(&str, SurfaceRecord, Surface, Option<ActiveHandle>)> = vec![
             (
                 "consumed tombstone",
-                SurfaceRecord::Closed(Ok(json!({"consumed": true, "terminal": "warp"}))),
+                SurfaceRecord::Closed(Ok(json!({"consumed": true, "terminal": "ghostty"}))),
                 Surface::Closed { consumed: true },
                 None,
             ),
             (
                 "tombstone without a consumed fact",
-                SurfaceRecord::Closed(Ok(json!({"terminal": "warp"}))),
+                SurfaceRecord::Closed(Ok(json!({"terminal": "ghostty"}))),
                 Surface::Closed { consumed: false },
                 None,
             ),

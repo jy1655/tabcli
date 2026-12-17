@@ -2813,7 +2813,7 @@ fn copied_tell_recovers_a_journal_before_refusing_and_honors_hold_first() {
     let expected = match std::env::consts::OS {
         "windows" => "tmux is not available on Windows; use windows-console or herdr",
         "macos" => {
-            "Windows Console is not available on macOS; use iterm2, apple-terminal, ghostty, warp, wezterm or herdr"
+            "Windows Console is not available on macOS; use iterm2, apple-terminal, ghostty, wezterm or herdr"
         }
         _ => "Windows Console is not available on Linux; use tmux or herdr",
     };

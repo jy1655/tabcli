@@ -402,7 +402,7 @@ fn linux_owner_stop_publishes_intent_rechecks_and_resumes_without_resignalling()
         owner.managed_session_id = Some("session-stop".into());
         owner.terminal_tty = Some("/dev/pts/fixture".into());
         store.write_owner(&owner).unwrap();
-        let surface:TerminalSession=serde_json::from_value(serde_json::json!({"terminal":"warp","session_id":"fixture","managed_session_id":"session-stop"})).unwrap();
+        let surface:TerminalSession=serde_json::from_value(serde_json::json!({"terminal":"wezterm","session_id":"fixture","managed_session_id":"session-stop"})).unwrap();
         store
             .record(CoreRecord::Terminal)
             .write_json(&surface)

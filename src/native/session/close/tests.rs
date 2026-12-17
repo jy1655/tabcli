@@ -2545,17 +2545,17 @@ fn terminal_record_without_app_incarnation_is_consumed_only_by_proven_absence() 
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-// Warp can close the owned tab (ending its owner) while its dedicated window remains.
+// A close can end the owned tab (ending its owner) while the surface's window remains.
 // A second close must retain authority to verify the window, not consume the handle
 // merely because the owner died during the first requested close.
 #[cfg(target_os = "macos")]
 #[test]
-fn warp_close_retry_preserves_authority_after_partial_surface_cleanup() {
+fn ghostty_close_retry_preserves_authority_after_partial_surface_cleanup() {
     let directory = tempfile::tempdir().unwrap();
     let owner = write_attested_apple_terminal_state(directory.path(), "ready", reaped_child_pid());
     let mut handle: terminal::TerminalSession =
         read_json(&directory.path().join(TERMINAL_HANDLE_FILE)).unwrap();
-    handle.kind = terminal::TerminalKind::Warp;
+    handle.kind = terminal::TerminalKind::Ghostty;
     handle.id = "instance-test".into();
     handle.tab_id = Some("tab-test".into());
     handle.window_id = Some("window-test".into());
@@ -2570,7 +2570,7 @@ fn warp_close_retry_preserves_authority_after_partial_surface_cleanup() {
                 session,
                 &owner,
             )?;
-            bail!("managed Warp tab is closed but its dedicated empty window remains")
+            bail!("managed Ghostty tab is closed but its window remains")
         },
         crate::native::session::close::budget::close_deadline(),
     )

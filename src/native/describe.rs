@@ -51,7 +51,7 @@ pub(super) const DESCRIBE: Contract = Contract {
 pub(super) const ASK: Contract = Contract {
     summary: "Start a new visible provider session and submit a prompt.",
     synopsis: &[
-        "ask <codex|claude|agy|pi> [--workspace PATH] (--prompt TEXT | --prompt-file PATH) [--title NAME]\n      [--model MODEL] [--effort EFFORT] [--terminal <ghostty|herdr|iterm2|terminal|tmux|warp|wezterm|windows-console>]\n      [--yolo] [--timeout-secs N] [--detach] [--json] [--context-result <session>/<request-id>]... [--context-mode <full|compact>]",
+        "ask <codex|claude|agy|pi> [--workspace PATH] (--prompt TEXT | --prompt-file PATH) [--title NAME]\n      [--model MODEL] [--effort EFFORT] [--terminal <ghostty|herdr|iterm2|terminal|tmux|wezterm|windows-console>]\n      [--yolo] [--timeout-secs N] [--detach] [--json] [--context-result <session>/<request-id>]... [--context-mode <full|compact>]",
     ],
     possible_effects: &[
         ReadsRecords,
@@ -82,7 +82,7 @@ pub(super) const ASK: Contract = Contract {
 pub(super) const SELF_TEST: Contract = Contract {
     summary: "Exercise a real provider round trip and close the session it creates.",
     synopsis: &[
-        "self-test <codex|claude|agy|pi> [--workspace PATH]\n      [--terminal <ghostty|herdr|iterm2|terminal|tmux|warp|wezterm|windows-console>] [--model MODEL] [--effort EFFORT]\n      [--yolo] [--timeout-secs N] [--isolated] [--json]",
+        "self-test <codex|claude|agy|pi> [--workspace PATH]\n      [--terminal <ghostty|herdr|iterm2|terminal|tmux|wezterm|windows-console>] [--model MODEL] [--effort EFFORT]\n      [--yolo] [--timeout-secs N] [--isolated] [--json]",
     ],
     possible_effects: &[
         ReadsRecords,
@@ -236,7 +236,7 @@ pub(super) const SCREEN: Contract = Contract {
     examples: &[&["screen", "session-example", "--json"]],
     features: &[],
     notes: &[
-        "Reads only the surface the session's records bind, between two ownership checks like tell's, and withholds the text unless the same binding and owner hold after the read; sends no input or key and writes no record. Closed sessions, Ghostty and Warp are refused.",
+        "Reads only the surface the session's records bind, between two ownership checks like tell's, and withholds the text unless the same binding and owner hold after the read; sends no input or key and writes no record. Closed sessions and Ghostty are refused.",
         "Addresses no terminal application that is not running when it checks; one that quits before the read can be started again by the scripting call. On native Windows a caller without a console can get a console window from the helper (unverified).",
         "Default timeout is 10 seconds; on macOS a terminal call that times out is followed by a screen-lock probe of up to 0.5 s, so the command can return that much later.",
         "The text is what the terminal showed at one moment, not evidence of a request's state, and can contain secrets the provider printed. It is not written to session records, logs or diagnostics; helper output passes only through a temporary file deleted when the call ends.",

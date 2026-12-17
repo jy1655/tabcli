@@ -2,7 +2,7 @@
 
 [English](README.md) · 한국어 README는 영어 README를 따르며, 내용이 다르면 영어 README를 기준으로 합니다.
 
-`tabcli`로 이미 설치하고 로그인한 Codex, Claude Code, Agy, Pi를 지켜볼 수 있는 터미널 탭, 창 또는 tmux pane에서 실행합니다. 결과를 읽고 같은 대화에 후속 요청을 보낸 뒤, 작업을 마치면 세션을 명시적으로 닫습니다. TAB은 macOS, Windows에서 직접 실행하는 환경과 tmux 또는 Herdr Core를 통한 Linux 실행을 지원합니다. WSL 안의 Linux 프로세스는 미검증이며 Warp 지원은 제한적입니다.
+`tabcli`로 이미 설치하고 로그인한 Codex, Claude Code, Agy, Pi를 지켜볼 수 있는 터미널 탭, 창 또는 tmux pane에서 실행합니다. 결과를 읽고 같은 대화에 후속 요청을 보낸 뒤, 작업을 마치면 세션을 명시적으로 닫습니다. TAB은 macOS, Windows에서 직접 실행하는 환경과 tmux 또는 Herdr Core를 통한 Linux 실행을 지원합니다. WSL 안의 Linux 프로세스는 미검증입니다.
 
 전역 에이전트 지침을 직접 작성하지 않고 위임하려면 Claude Code, Codex, Agy, Pi용
 [TAB 플러그인](#에이전트-플러그인-설치)을 설치하세요. 네 패키지는 동일한
@@ -65,7 +65,6 @@ closed session-K7m2Qx
 | macOS / Ghostty | 구현됨 | [네 CLI, 1.4.0, 2026-10-28](docs/verification/2026-10-28-macos-104-ghostty-1.4.0.md) |
 | macOS / WezTerm | 구현됨 | Codex/Claude/Agy, 2026-10-07 |
 | macOS / Herdr Core | 구현됨 | [네 CLI, hc 0.1.21, 2026-11-18](docs/verification/2026-11-18-herdr.md) |
-| macOS / Warp | 제한적 | 미검증 |
 | Windows에서 직접 실행 | 구현됨 | 네 CLI 모두, 2026-10-02 |
 | Windows / Herdr Core | Claude, Agy, Pi 지원 | [Windows 11에서 Pi 실기 검증, hc 0.1.21](https://github.com/jy1655/tabcli/pull/398) |
 | Windows Terminal 탭 | 우선 사용 | 탭 생성/후속 요청/종료, 2026-10-01 |
@@ -83,8 +82,6 @@ Linux는 기본적으로 tmux 3.2 이상을 사용하며 GUI 창을 열지 않�
 `ask`, `reopen`, `self-test`는 기본적으로 Codex 메모리 작업 공간(`$CODEX_HOME/memories`, 기본값 `~/.codex/memories`)이나 그 안의 디렉터리에서는 세션이나 터미널을 만들기 전에 모든 에이전트 CLI의 실행을 거부합니다. Codex의 백그라운드 메모리 정리가 그곳에서 TAB 세션을 시작하고 아무도 닫지 않은 일이 있었기 때문입니다. 사용자가 그곳에서 직접 시작한 실행도 거부하며, `tabcli settings codex-memory-workspace allow`로 허용합니다. [`ask`](docs/cli.md#ask)를 참고합니다.
 
 macOS와 Linux에서는 `--terminal herdr`로 실행 중인 Herdr Core(`hc`) 안에 세션을 엽니다. Herdr 터미널 내부에서는 자동 감지합니다. [Herdr 지원](docs/terminals.md#herdr-core-on-macos-and-linux)을 참고하세요. Windows에서도 Claude, Agy, Pi는 [로컬 Herdr Core](docs/terminals.md#herdr-core-on-native-windows)를 사용할 수 있습니다.
-
-Warp는 접근이 허용된 공식 Control 연결과 탭·창 생성 기능이 있어야 사용할 수 있습니다. 터미널 입력을 제출하지 못하므로 Agy와 Pi의 후속 요청은 지원하지 않습니다. 로그인한 CLI로 요청·결과·후속 요청·종료를 거치는 경로도 미검증입니다. 이 두 CLI에는 다른 터미널을 사용합니다.
 
 | 에이전트 CLI | 최소 실행 버전 |
 | --- | --- |
@@ -107,7 +104,7 @@ Codex 후속 요청에는 0.149.0 이상이 필요하며 공유 데몬은 필요
 - [2026-10-07 Windows, 0.2.6](docs/verification/2026-10-07-windows-0.2.6.md): 기본 권한 모드에서 Codex·Claude·Pi의 두 요청과 종료를 확인했습니다. Agy는 도구 승인 대기가 기록된 상태로 초기 결과 제한 시간을 넘겼으며 세션은 종료했습니다.
 - [2026-10-07 macOS, 0.2.5](docs/verification/2026-10-07-macos-0.2.5.md): iTerm2에서 Codex·Claude·Agy·Pi의 초기 요청·후속 요청·종료를 모두 확인했습니다.
 - [2026-10-07 macOS, 0.2.4](docs/verification/2026-10-07-macos-0.2.4.md): 네 터미널의 Codex와 WezTerm의 Claude·Agy·Pi 왕복, Pi 자격 증명 누락 타임아웃 진단을 확인했습니다.
-- [2026-10-07 macOS, 0.2.3](docs/verification/2026-10-07-macos-0.2.3.md): iTerm2의 Codex, WezTerm의 Pi(로그인된 provider와 자격 증명이 없는 provider, #83의 사유 확인), WezTerm의 Claude와 Agy를 검증했습니다. Warp는 실행하지 않았습니다.
+- [2026-10-07 macOS, 0.2.3](docs/verification/2026-10-07-macos-0.2.3.md): iTerm2의 Codex, WezTerm의 Pi(로그인된 provider와 자격 증명이 없는 provider, #83의 사유 확인), WezTerm의 Claude와 Agy를 검증했습니다.
 - [2026-10-07 macOS, 0.2.2](docs/verification/2026-10-07-macos-0.2.2.md): 화면이 잠기지 않은 상태에서 위의 네 터미널의 Codex, WezTerm의 Claude, WezTerm의 Agy(기본 권한 모드와 `--yolo`), 로그인된 provider로 WezTerm의 Pi를 검증했습니다.
 - [2026-10-07 macOS, 0.2.1](docs/verification/2026-10-07-macos-0.2.1.md): 위의 네 터미널에서 Codex를, WezTerm에서 Claude를 CLI 기본값으로 검증했습니다. Agy는 WezTerm에서 `--yolo`로 검증했습니다. 그 당시 실행에서 화면이 잠긴 상태에서는 Terminal.app과 Ghostty가 요청부터 종료까지의 과정을 마치지 못했습니다. 기본 권한 모드의 Agy와 Pi는 첫 결과를 기다리다 시간이 초과되어, 성공한 검증에 포함하지 않습니다.
 - [2026-10-06 macOS](docs/verification/2026-10-06-macos-0.1.2.md): 위의 네 터미널에서 Codex를, WezTerm에서 Claude를 검증했습니다. 기본 권한 모드 대신 `--yolo`를 사용했습니다.

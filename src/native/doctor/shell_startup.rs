@@ -961,7 +961,6 @@ mod tests {
             host("Iterm2"),
             other("AppleTerminal", "apple-terminal"),
             other("Ghostty", "ghostty"),
-            other("Warp", "warp"),
             host("WezTerm"),
             other("WindowsConsole", "windows-console"),
             other("Tmux", "tmux"),

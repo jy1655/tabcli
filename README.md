@@ -6,7 +6,7 @@ Use `tabcli` to launch the Codex, Claude Code, Agy, and Pi CLIs you already have
 signed in to, in terminal tabs, windows, or tmux panes you can watch. Read the result, send
 follow-up work to the same conversation, and explicitly close the session when you finish.
 TAB runs on macOS, native Windows, and Linux through tmux or Herdr Core. Linux processes in WSL are not
-verified, and Warp support is limited.
+verified.
 
 To delegate from your assistant without writing global instructions, install the
 [TAB plugin](#install-an-assistant-plugin) for Claude Code, Codex, Agy, or Pi.
@@ -79,7 +79,6 @@ settings, and limitations. These are not checks of every combination on the curr
 | macOS / Ghostty | Implemented | [Four providers, 1.4.0, 2026-10-28](docs/verification/2026-10-28-macos-104-ghostty-1.4.0.md) |
 | macOS / WezTerm | Implemented | Codex/Claude/Agy, 2026-10-07 |
 | macOS / Herdr Core | Implemented | [Four providers, hc 0.1.21, 2026-11-18](docs/verification/2026-11-18-herdr.md) |
-| macOS / Warp | Limited | Not verified |
 | Native Windows | Implemented | All four providers, 2026-10-02 |
 | Windows / Herdr Core | Claude, Agy and Pi | [Pi on Windows 11, hc 0.1.21](https://github.com/jy1655/tabcli/pull/398) |
 | Windows Terminal tab | Preferred surface | Tab creation/follow-up/close, 2026-10-01 |
@@ -107,10 +106,6 @@ workspace (`$CODEX_HOME/memories`, default `~/.codex/memories`) or a directory i
 any session or terminal exists. Codex's background memory consolidation started TAB sessions
 there that nobody closed. The refusal also applies to a launch you start there yourself;
 `tabcli settings codex-memory-workspace allow` permits it. See [`ask`](docs/cli.md#ask).
-
-Warp requires an authorized official Control endpoint and the relevant creation features.
-It cannot submit terminal input, so Agy and Pi follow-ups are unsupported there. Its authenticated
-round trip and close are not verified. Choose another terminal for those providers.
 
 | Provider CLI | Minimum launch version |
 | --- | --- |
@@ -166,7 +161,7 @@ See [provider requirements](docs/providers.md) for delivery paths and failure ha
   terminals and Claude, Agy, Pi in WezTerm; Pi missing-credential timeout diagnostics.
 - [2026-10-07 macOS, 0.2.3](docs/verification/2026-10-07-macos-0.2.3.md): Codex in iTerm2, Pi in
   WezTerm with a logged-in provider and with a provider that has no credentials (the #83
-  reason), and Claude and Agy in WezTerm; Warp was not run.
+  reason), and Claude and Agy in WezTerm.
 - [2026-10-07 macOS, 0.2.2](docs/verification/2026-10-07-macos-0.2.2.md): Codex in the four
   terminals above, Claude in WezTerm, Agy in WezTerm in its default permission mode and with
   `--yolo`, and Pi in WezTerm with a logged-in provider, all with the screen unlocked.

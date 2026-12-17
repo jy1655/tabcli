@@ -663,7 +663,6 @@ fn unsupported_and_declared_refusals_answer_before_any_terminal_call() {
     let expected: &[terminal::TerminalKind] = if cfg!(target_os = "macos") {
         &[
             terminal::TerminalKind::Ghostty,
-            terminal::TerminalKind::Warp,
             terminal::TerminalKind::WindowsConsole,
             terminal::TerminalKind::Tmux,
         ]
@@ -672,7 +671,6 @@ fn unsupported_and_declared_refusals_answer_before_any_terminal_call() {
             terminal::TerminalKind::Iterm2,
             terminal::TerminalKind::AppleTerminal,
             terminal::TerminalKind::Ghostty,
-            terminal::TerminalKind::Warp,
             terminal::TerminalKind::WezTerm,
             terminal::TerminalKind::Tmux,
         ]
@@ -681,7 +679,6 @@ fn unsupported_and_declared_refusals_answer_before_any_terminal_call() {
             terminal::TerminalKind::Iterm2,
             terminal::TerminalKind::AppleTerminal,
             terminal::TerminalKind::Ghostty,
-            terminal::TerminalKind::Warp,
             terminal::TerminalKind::WezTerm,
             terminal::TerminalKind::WindowsConsole,
         ]

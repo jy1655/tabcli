@@ -29,7 +29,6 @@ fn console_paste_declares_soft_newlines_and_rejects_only_console_tabs() {
         "iterm2",
         "apple-terminal",
         "wezterm",
-        "warp",
     ] {
         let surface = serde_json::from_value(serde_json::json!({
             "terminal": kind, "session_id": "surface"

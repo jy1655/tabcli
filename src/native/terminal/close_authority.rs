@@ -537,7 +537,7 @@ pub(in crate::native) fn decide(
             // An explicit close may reclaim the exact startup surface after its wrapper
             // died, including an uncertain spawn. This is not automatic failure cleanup:
             // neither a live/unknown owner nor an unbound/foreign handle gains authority.
-            // Terminal.app, Warp and WezTerm gain none here: a failed launch is no close
+            // Terminal.app and WezTerm gain none here: a failed launch is no close
             // intent, and the dead-owner rules below apply to them.
             if core_kept_owner.is_none()
                 && let Some(launch) = observation.launch()?
@@ -1248,7 +1248,6 @@ mod projected_authority_tests {
         let kinds = [
             terminal::TerminalKind::Ghostty,
             terminal::TerminalKind::Iterm2,
-            terminal::TerminalKind::Warp,
             terminal::TerminalKind::WezTerm,
         ];
         for kind in kinds {
@@ -1530,7 +1529,7 @@ mod projected_authority_tests {
         #[cfg(windows)]
         let kinds = [WindowsConsole];
         #[cfg(unix)]
-        let kinds = [Ghostty, Iterm2, AppleTerminal, Warp, WezTerm];
+        let kinds = [Ghostty, Iterm2, AppleTerminal, WezTerm];
         for kind in kinds {
             let surface =
                 TerminalSession::new(kind, "42".into()).with_binding(Some("session-test".into()));

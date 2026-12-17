@@ -11,7 +11,6 @@ Claude's first-run workspace trust and tool permissions, macOS permissions, and 
 | macOS asks whether to allow control of another app, or an Apple Events permission error occurs | Automation permission from the calling app to the target app | The user must check the actual calling app and target app pair in System Settings → Privacy & Security → Automation. |
 | Claude shows a workspace trust or tool execution approval screen | Claude's workspace trust and tool policy | Run Claude directly in the workspace you will pass to TAB, review the prompt, and approve it. Check the rules with `/permissions`. Do not record this as permission to control the entire terminal app. |
 | A keychain access dialog, `CSSMERR_CSP_OPERATION_AUTH_DENIED`, or a login failure message | A clue to a credential access or authentication problem | The user must check the requesting app and keychain item. Do not conclude from authentication failure alone that there is a keychain problem or that a token was revoked. |
-| Warp Control access fails or creation features are unavailable | Availability of Warp's endpoint, Scripting, and TabConfigs | Check the conditions in [requirements and first-run prompts](terminals.md#requirements-and-first-run-prompts) and the actual error. A Stable or Preview build has no Settings > Scripting page, because Warp's `WarpControlCli` flag is enabled only in its internal builds; there is nothing for the user to turn on there. Approving Claude does not enable Warp features. |
 
 The [official Computer Use documentation](https://learn.chatgpt.com/docs/computer-use), checked on 2026-10-03, restricts bypassing security policies by operating terminal apps. The error above was confirmed again that day when accessing Warp (`dev.warp.Warp-Stable`) and Terminal.app (`com.apple.Terminal`). Do not report this error as merely an “automatic approval review denial.” Do not tell users that Always allow for ordinary apps, Full Access, or TAB's `--yolo` lifts this restriction. Do not retry the denied app operation through another UI technology.
 
@@ -61,24 +60,6 @@ ab_terminal_exit=$?
 printf 'Terminal exit=%s; report=%s\n' "$ab_terminal_exit" "$ab_report_dir/terminal-claude.json"
 ```
 
-After the Terminal check and cleanup finish, check Warp separately if its prerequisites are met. The following command uses Warp Stable's official Control CLI only to list instances. This path is the installed Stable app's control mode; do not infer a path for another channel such as Preview from it.
-
-```sh
-/Applications/Warp.app/Contents/MacOS/stable --warpctrl --output-format json instance list
-```
-
-`instances: []` means no controllable endpoint was found. Check whether Warp is running and which channel it is. Stable and Preview builds cannot publish an endpoint: the Settings > Scripting page and the control listener exist only while Warp's `WarpControlCli` feature flag is enabled, and at Warp commit `7c3f1f9` (2026-12-09) only the internal Dev and Local builds enable it (checked 2026-10-11 against Stable `0.2026.10.07.08.29.00`, which answered `No running Warp instances with local control were found`). There is nothing for the user to turn on in those builds. Do not conclude from an empty list alone that Scripting is off. On 2026-10-03, Stable `0.2026.09.30.08.29.01` returned exit 0 and an empty list for the command above. This result indicates neither a Claude workspace trust problem nor successful Warp tab creation. Even with an endpoint, the required actions and TabConfigs/Launch Configuration must be available separately.
-
-```sh
-"$ab_binary" self-test claude \
-  --workspace "$ab_workspace" --terminal warp \
-  --timeout-secs 120 --isolated --json \
-  > "$ab_report_dir/warp-claude.json" \
-  2> "$ab_report_dir/warp-claude.stderr"
-ab_warp_exit=$?
-printf 'Warp exit=%s; report=%s\n' "$ab_warp_exit" "$ab_report_dir/warp-claude.json"
-```
-
 `--isolated` separates TAB state, not provider logins or settings. Settings and consent from the ordinary TAB state root do not apply, so the checks above use the default `tab-first` policy. Do not report them as verification of a separate `new-window` setting. The timeout is a per-command budget, not a limit on the whole run. On failure, read the JSON, stderr, and actual screen before repeating the same command.
 
 Read the isolated run's records using `state_root` and `session` from the report.
@@ -94,8 +75,6 @@ Record the following separately.
 - The tested commit, binary SHA-256, provider version, terminal, workspace, session, request/event, and state root.
 - The new tab/window appearing and disappearing, preservation of existing tabs/windows, and effects on focus and keyboard input that the user actually observed. Do not claim to have confirmed that the surface disappeared based only on `session_state: "closed"` and a passed `cleanup` step in JSON.
 - If an approval screen appeared, its exact type, requesting app and workspace, and the scope the user selected. Do not record passwords or tokens.
-
-This candidate does not support terminal-based follow-up submission for Agy or Pi in Warp. First-run approval does not resolve that failure; do not extend a successful Claude round trip to all four providers.
 
 ## Reading Terminal.app close results
 
@@ -149,4 +128,4 @@ name, which is not resolved while it is not running (#99, fixed).
 
 ## Checking keyboard input and focus during startup
 
-A successful provider round trip and cleanup in `self-test` do not replace physical keyboard verification. With the screen unlocked, check separately with another app in the foreground and while typing in the same terminal's input area. In iTerm2, Terminal.app, Ghostty, and WezTerm, the startup gate discards keys received while the new surface is briefly selected; it does not resend them to the original input area. The Warp host does not discard startup input, and keyboard preservation in Warp is not verified. Do not force restoration if the user selects another window, tab, or app. Record each terminal's behavior, the original failures, and results after the fixes separately in the [0.1.0 focus verification record](verification/2026-10-03-v0.1.0-focus.md) (Korean).
+A successful provider round trip and cleanup in `self-test` do not replace physical keyboard verification. With the screen unlocked, check separately with another app in the foreground and while typing in the same terminal's input area. In iTerm2, Terminal.app, Ghostty, and WezTerm, the startup gate discards keys received while the new surface is briefly selected; it does not resend them to the original input area. Do not force restoration if the user selects another window, tab, or app. Record each terminal's behavior, the original failures, and results after the fixes separately in the [0.1.0 focus verification record](verification/2026-10-03-v0.1.0-focus.md) (Korean).

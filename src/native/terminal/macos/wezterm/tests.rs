@@ -1210,7 +1210,6 @@ fn explicit_target_dispatch_and_startup_ignore_the_invoking_host() {
         ("native", Some("WezTerm")),
         ("iterm", Some("iTerm.app")),
         ("terminal", Some("Apple_Terminal")),
-        ("warp", Some("WarpTerminal")),
         ("empty", None),
         ("unknown", Some("unknown")),
         ("conflict", Some("iTerm.app")),

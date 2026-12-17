@@ -271,12 +271,11 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   adapters keep the surface close. Each reader maps the rules' answers itself.
   The owner stop (`stop_attested_owner`) is one sequence for the owner teardown and for every
   kind's close with a live owner: the close budget, the ownership proof, the shell check after
-  it, the kind's record of the owner, the budget, the intent and the stop. Terminal.app and
-  Warp observe the shell again after the proof; only the teardown attests the owner again
+  it, the kind's record of the owner, the budget, the intent and the stop. Terminal.app
+  observes the shell again after the proof; only the teardown attests the owner again
   after its intent. A kind supplies the surface TTY its proof compares, what it records about
   the owner before the intent (Terminal.app: a missing App incarnation) and what it stops
-  (Terminal.app: SIGTERM to the owner's group and SIGKILL to the shell's; Warp: the owner's
-  foreground group; WezTerm: nothing); iTerm2 and Ghostty record no intent.
+  (Terminal.app: SIGTERM to the owner's group and SIGKILL to the shell's; WezTerm: nothing); iTerm2 and Ghostty record no intent.
   The macOS owner wrapper reads the record and calls the same ordered verifier as portable tests;
   live-process and TTY observations are lazy so that an earlier refusal prevents later OS reads.
   `session::owner` owns the one observation of the Owner record and
@@ -292,10 +291,10 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   The local handoff uses bash for Linux Herdr, PowerShell for Windows Herdr, and shell
   environment capture for iTerm2, WezTerm and macOS Herdr. The installed
   macOS dispatch is a value built from each adapter's injectable dependency (the AppleScript
-  automation, the Ghostty and Warp runners, the WezTerm host); a test builds one with a
+  automation, the Ghostty runner, the WezTerm host); a test builds one with a
   recording automation or a fake runner. The shared macOS operations refuse an operation the kind declares unsupported from
   its facts before any adapter is reached, so an adapter implements only what its kind
-  supports. Shared `open_with` preserves binding and cleanup order; Warp owns its open flow.
+  supports. Shared `open_with` preserves binding and cleanup order.
   `applescript` owns execution and common response vocabulary, while each adapter owns its
   screen and presence scripts.
   `terminal/bound_host.rs` admits a bound host's directory in one order (absolute path,
@@ -793,8 +792,7 @@ is not authority over the same apparent identity after a restart.
 
 The terminal seam passes the session directory to verification, presence, close (including
 owned and dead-owner close). Adapters read their session records
-from that directory. Warp requires the handle's managed session id to match the supplied
-private directory. macOS guarded input checks the current Claim, ended state and original
+from that directory. macOS guarded input checks the current Claim, ended state and original
 expiry under the lifecycle lock, then releases it before AppleScript. A busy lifecycle or
 unreadable evidence refuses the response before automation. This is a precheck, not an
 atomic check-and-write: retirement or repaint can occur before key consumption. iTerm2 and
@@ -816,16 +814,13 @@ The socket, named pipe and scripted test Core use the existing `Core` and `Conne
 Identity stays with each adapter, and each terminal kind selects its close evidence in
 `close_evidence::for_kind`: Terminal.app's evidence is its own (app incarnation), and the
 presence-only kinds share one adapter whose only declared variation is the ownerless-startup
-message context (Warp and WezTerm). Terminal.app keeps `terminal_app` in
-the owner record. Warp keeps its control binding in adapter-private `warp-control.json`.
-WezTerm keeps `wezterm_mux` in the surface handle. Windows keeps the console root's process
+message context (WezTerm). Terminal.app keeps `terminal_app` in
+the owner record. WezTerm keeps `wezterm_mux` in the surface handle. Windows keeps the console root's process
 identity in the handle and also uses `console-host-process.json` and owner and launch
 evidence for close. iTerm2 and Ghostty use their native ids.
 
 The launcher owns the residual-surface compatibility marker in stored and returned launch
 diagnostics; adapters return the typed retained-surface handoff and its cleanup uncertainty.
-The recovery close in #87 is not implemented. Its authority decision waits for Warp runtime
-evidence from a `warp_control_cli` build or an upstream change.
 
 `terminal::close_authority` decides what a native explicit Close may do to a Surface. It can act
 with a live attested owner, act on a proven Surface alone, remove a verified finished Surface,
@@ -891,7 +886,7 @@ be verified, or whose record becomes unreadable after the close decision, keeps 
   registration declares unsupported is refused before the adapter is called. What an adapter
   does for a live owner before ending its surface is its part of the shared owner stop,
   called from its `close_owned_session`. Reuse `open_with` for binding and cleanup unless the adapter
-  owns a distinct open protocol, as Warp does. Keep screen and presence scripts in the adapter.
+  owns a distinct open protocol. Keep screen and presence scripts in the adapter.
   A creation preference in settings cannot substitute for recorded close authority.
 - For a new platform, start with the dispatch in `src/native/terminal/mod.rs` and the refusal
   paths in `src/native/terminal/refusing.rs`. Then read the process-identity code under the

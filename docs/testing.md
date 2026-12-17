@@ -482,22 +482,11 @@ failure, concurrent attempts, late refusals, and surviving provider processes. A
 test also compares read-only Result evidence with incremental publication before and after a
 truncated row's full body arrives. These tests require no authenticated provider.
 
-Warp fake-runner tests cover control-binding write failure with confirmed cleanup (no handle)
-and unconfirmed cleanup (retained handle and failed status), close refusal during pending
-creation, and late handoff into an already closed session with a warning that survives repeated
-close. Recovery through Warp's exact close after this write failure remains unimplemented:
-the saved surface ids do not replace the missing control binding. These tests establish neither
-a live record-write failure nor live Warp support (#63, #87).
-
 For release verification, run the packaged candidate's executable instead and record its path
 and SHA-256.
 
 Replace `codex` with `claude`, `agy`, or `pi` for that provider. Use `--terminal` to select a
-supported terminal explicitly; consult [Terminals](terminals.md) for limits. Warp needs a
-reachable authorized Control endpoint, which its Stable and Preview builds cannot publish: the
-Scripting setting is behind Warp's internal-only `WarpControlCli` flag (see
-[requirements](terminals.md#requirements-and-first-run-prompts)). Its control API cannot submit
-terminal input, so follow-ups without a provider-native input path are unsupported.
+supported terminal explicitly; consult [Terminals](terminals.md) for limits.
 
 Self-test launches a session, verifies the exact marker result of the initial request, sends
 one follow-up, verifies a distinct request and result event, and closes its owned session.

@@ -1589,7 +1589,7 @@ mod tests {
                 fs::write(store.record(CoreRecord::Launch).path(), "broken").unwrap();
             }
             let surface = serde_json::from_value(serde_json::json!({
-                "terminal":"warp", "session_id":"instance-1", "tab_id":"tab-1", "window_id":"window-1"
+                "terminal":"ghostty", "session_id":"instance-1", "tab_id":"tab-1", "window_id":"window-1"
             })).unwrap();
             let error =
                 terminal::RetainedLaunchSurface::new(surface, "exact cleanup failed".into())

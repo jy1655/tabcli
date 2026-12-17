@@ -38,7 +38,6 @@ use test_support::Unused as UnusedAdapter;
 pub(in crate::native) mod ghostty;
 use super::herdr;
 pub(in crate::native) mod iterm2;
-pub(in crate::native) mod warp;
 pub(in crate::native) mod wezterm;
 
 // The terminal this Mac chooses, Herdr's environment aside (`terminal::select_for` applies
@@ -61,40 +60,37 @@ pub(super) fn select(preferred: Option<TerminalKind>) -> Result<TerminalKind> {
     ))
 }
 
-/// The six macOS adapters, each over the dependency its own constructor took.
+/// The five macOS adapters, each over the dependency its own constructor took.
 /// Generic so that a test adapter needs neither `Sync` nor `'static`: the recording
 /// automation is reference counted, the WezTerm test host is deliberately not `Sync`,
 /// and Terminal.app's observation constructor borrows local callbacks.
-pub(super) struct Dispatch<I, T, G, Z, W, H = herdr::InstalledAdapter> {
+pub(super) struct Dispatch<I, T, G, Z, H = herdr::InstalledAdapter> {
     iterm2: I,
     apple_terminal: T,
     ghostty: G,
     wezterm: Z,
-    warp: W,
     herdr: H,
 }
 
 #[cfg(test)]
-impl<I, T, G, Z, W> Dispatch<I, T, G, Z, W> {
-    pub(super) const fn new(iterm2: I, apple_terminal: T, ghostty: G, wezterm: Z, warp: W) -> Self {
+impl<I, T, G, Z> Dispatch<I, T, G, Z> {
+    pub(super) const fn new(iterm2: I, apple_terminal: T, ghostty: G, wezterm: Z) -> Self {
         Self::with_herdr(
             iterm2,
             apple_terminal,
             ghostty,
             wezterm,
-            warp,
             herdr::Adapter::installed(),
         )
     }
 }
 
-impl<I, T, G, Z, W, H> Dispatch<I, T, G, Z, W, H> {
+impl<I, T, G, Z, H> Dispatch<I, T, G, Z, H> {
     pub(super) const fn with_herdr(
         iterm2: I,
         apple_terminal: T,
         ghostty: G,
         wezterm: Z,
-        warp: W,
         herdr: H,
     ) -> Self {
         Self {
@@ -102,19 +98,17 @@ impl<I, T, G, Z, W, H> Dispatch<I, T, G, Z, W, H> {
             apple_terminal,
             ghostty,
             wezterm,
-            warp,
             herdr,
         }
     }
 }
 
-impl<I, T, G, Z, W, H> Adapters for Dispatch<I, T, G, Z, W, H>
+impl<I, T, G, Z, H> Adapters for Dispatch<I, T, G, Z, H>
 where
     I: MacTerminalAdapter,
     T: MacTerminalAdapter,
     G: MacTerminalAdapter,
     Z: MacTerminalAdapter,
-    W: MacTerminalAdapter,
     H: MacTerminalAdapter,
 {
     fn adapter(&self, kind: TerminalKind) -> Result<&dyn MacTerminalAdapter> {
@@ -123,7 +117,6 @@ where
             TerminalKind::AppleTerminal => Ok(&self.apple_terminal),
             TerminalKind::Ghostty => Ok(&self.ghostty),
             TerminalKind::WezTerm => Ok(&self.wezterm),
-            TerminalKind::Warp => Ok(&self.warp),
             TerminalKind::Herdr => Ok(&self.herdr),
             // A kind macOS does not run gets the refusal every OS gives such a kind.
             TerminalKind::WindowsConsole | TerminalKind::Tmux => {
@@ -138,7 +131,6 @@ type InstalledDispatch = Dispatch<
     apple_terminal::InstalledAdapter,
     ghostty::InstalledAdapter,
     wezterm::InstalledAdapter,
-    warp::InstalledAdapter,
 >;
 
 static INSTALLED_DISPATCH: InstalledDispatch = installed_dispatch(None);
@@ -153,14 +145,13 @@ const fn installed_dispatch(endpoint: Option<PathBuf>) -> InstalledDispatch {
         apple_terminal::Adapter::installed(),
         ghostty::Adapter::installed(),
         wezterm::Adapter::installed(),
-        warp::Adapter::installed(),
         herdr::Adapter::installed_with_endpoint(endpoint),
     )
 }
 
 /// The adapters over the installed terminals: `osascript` for iTerm2 and Terminal.app,
-/// Ghostty's scripting dictionary and `osascript`, the installed `wezterm`, the
-/// installed Warp Control clients, and the running Herdr Core's socket. Production passes this to every shared operation.
+/// Ghostty's scripting dictionary and `osascript`, the installed `wezterm`, and the
+/// running Herdr Core's socket. Production passes this to every shared operation.
 pub(super) static INSTALLED: &(dyn Adapters + Sync) = &INSTALLED_DISPATCH;
 
 /// A dispatch for a test of Terminal.app alone, over the given automation; the other
@@ -172,7 +163,6 @@ pub(super) fn apple_terminal_dispatch(automation: automation_testing::Replay) ->
         apple_terminal::with_automation(automation),
         UnusedAdapter("Ghostty"),
         UnusedAdapter("WezTerm"),
-        UnusedAdapter("Warp"),
     )
 }
 
@@ -438,7 +428,6 @@ mod adapter_tests {
             apple_terminal::with_automation(apple_terminal.clone()),
             ghostty::Adapter::installed(),
             wezterm::Adapter::installed(),
-            warp::Adapter::installed(),
         );
         let read = |kind: TerminalKind| {
             read_screen(&dispatch, &handle(kind), deadline)
@@ -471,26 +460,18 @@ mod adapter_tests {
             "WezTerm cannot compare the screen and send a key in one call; answer the dialog in its pane"
         );
         // Both declared unsupported, each operation with its own message.
-        for (kind, expected_read, expected_guard) in [
-            (
-                TerminalKind::Ghostty,
-                "Ghostty's scripting dictionary exposes no screen text",
-                "managed dialog input unsupported for this terminal",
-            ),
-            (
-                TerminalKind::Warp,
-                "managed Warp screen reads and guarded input are unsupported; Warp Control input.insert/input.replace do not submit",
-                "managed Warp screen reads and guarded input are unsupported; Warp Control input.insert/input.replace do not submit",
-            ),
-        ] {
-            assert_eq!(read(kind), expected_read, "{kind:?}");
-            assert_eq!(guard(kind), expected_guard, "{kind:?}");
-        }
+        assert_eq!(
+            read(TerminalKind::Ghostty),
+            "Ghostty's scripting dictionary exposes no screen text"
+        );
+        assert_eq!(
+            guard(TerminalKind::Ghostty),
+            "managed dialog input unsupported for this terminal"
+        );
         // The adapters of the refusing kinds give only the invariant failure, so the
         // declared messages above can only have come from the shared dispatch.
         for (kind, name) in [
             (TerminalKind::Ghostty, "Ghostty"),
-            (TerminalKind::Warp, "Warp"),
             (TerminalKind::WezTerm, "WezTerm"),
         ] {
             let adapter = dispatch.adapter(kind).unwrap();
@@ -519,7 +500,7 @@ mod adapter_tests {
         // Windows refuse theirs, naming macOS and the kinds it runs.
         for kind in [TerminalKind::WindowsConsole, TerminalKind::Tmux] {
             let refusal = format!(
-                "{} is not available on macOS; use iterm2, apple-terminal, ghostty, warp, wezterm or herdr",
+                "{} is not available on macOS; use iterm2, apple-terminal, ghostty, wezterm or herdr",
                 kind.display_name()
             );
             assert_eq!(
@@ -546,21 +527,8 @@ mod adapter_tests {
                 Some(crate::native::failure_kind::FailureKind::Unsupported)
             );
         }
-        // Warp's send refusal is the adapter's own and separate from its declared ones.
-        let failure = send_file(
-            &dispatch,
-            &handle(TerminalKind::Warp),
-            Path::new("unused"),
-            Instant::now(),
-        )
-        .unwrap_err();
         iterm2.assert_finished();
         apple_terminal.assert_finished();
-        assert!(!failure.delivery_may_have_occurred());
-        assert_eq!(
-            failure.error().to_string(),
-            "Warp Control input.insert/input.replace only stage text and cannot submit it; managed Warp terminal input is unsupported"
-        );
     }
 
     // Every surface operation on a stored handle of a kind macOS does not run gets the
@@ -584,7 +552,7 @@ mod adapter_tests {
         };
         for kind in [TerminalKind::WindowsConsole, TerminalKind::Tmux] {
             let refusal = format!(
-                "{} is not available on macOS; use iterm2, apple-terminal, ghostty, warp, wezterm or herdr",
+                "{} is not available on macOS; use iterm2, apple-terminal, ghostty, wezterm or herdr",
                 kind.display_name()
             );
             let session = handle(kind).with_binding(Some("session-foreign".into()));
@@ -762,16 +730,11 @@ mod adapter_tests {
             apple_terminal::with_automation(apple_terminal.clone()),
             ghostty::with_runner(FailingSnapshot),
             wezterm::Adapter::installed(),
-            warp::Adapter::installed(),
         );
         for (kind, expected) in [
             (
                 TerminalKind::AppleTerminal,
                 "Terminal.app window id is missing",
-            ),
-            (
-                TerminalKind::Warp,
-                "Warp terminal handle is missing its managed session binding",
             ),
             (
                 TerminalKind::WezTerm,

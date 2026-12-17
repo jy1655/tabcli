@@ -807,7 +807,7 @@ The 2026-10-15 Mac record covers all four providers on iTerm2 with the downloade
 binary, after publication; it did not gate the release. Codex and Claude used defaults, Pi selected
 `openai-codex/gpt-5.6-sol`, and Agy used `--yolo`. The 0.4.3 candidate record covers all four in
 WezTerm, including Pi 1.0.4, with defaults for Codex, Claude and Pi and `--yolo` for Agy.
-Terminal.app, WezTerm and Warp were not verified on macOS 0.4.9; that record's two Ghostty
+Terminal.app and WezTerm were not verified on macOS 0.4.9; that record's two Ghostty
 `ask` round trips used the installed 0.4.9 with Ghostty already running, not a cold start. The later [Ghostty 1.4.0 record][ghostty140] supplies #104's
 unlocked cold-start measurement at the updated version.
 The Windows 0.4.9 record covers candidate Codex and Claude self-tests, not a downloaded published
@@ -816,10 +816,6 @@ fixed) and environment
 scrubbing on both Windows surfaces; the Windows Terminal cold-start observation of #111 remains
 open. The [daemon-absent Codex queue probe][queue] used a mock model, not an authenticated TUI.
 
-Warp requires a reachable official Control endpoint and provable surface ownership. It cannot
-submit terminal input, so Agy and Pi follow-ups are unsupported there; choose another terminal
-for those providers. Warp has automated tests. The [0.1.1 check][mac11] returned an empty Warp
-instance list; Warp was not exercised for [0.1.2][mac12] or the 0.4.9 and Ghostty 1.4.0 Mac runs (#63, #87).
 On Windows Herdr, Codex is refused at every version before any session exists: TAB cannot
 deliver its Windows initial prompt there (the [Herdr boundary](agents/herdr.md) gives the
 reason). Inside an hc terminal the automatic choice gives Codex the managed console. Claude,
@@ -832,8 +828,6 @@ paste delivery, shell environment, and close behavior.
 
 [linux6]: verification/2026-11-17-linux-6-tmux-3.6.md
 
-[mac12]: verification/2026-10-06-macos-0.1.2.md
-[mac11]: verification/2026-10-04-macos-0.1.1.md
 [win10]: verification/2026-10-02-windows.md
 [old7]: releases/0.0.7.md
 [queue]: verification/2026-10-04-codex-queue.md

@@ -634,7 +634,6 @@ fn a_failed_startup_closes_by_stable_id_or_settles_on_proven_absence() {
     #[cfg(unix)]
     for kind in [
         terminal::TerminalKind::AppleTerminal,
-        terminal::TerminalKind::Warp,
         terminal::TerminalKind::WezTerm,
     ] {
         let surface = terminal::TerminalSession::new(kind, "startup-id".into())

@@ -1045,12 +1045,12 @@ fn no_look_after_the_waiting_command_has_returned() {
 
 #[test]
 fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
-    // Terminal.app and iTerm2 read through Apple events; Ghostty and Warp cannot read. No run
+    // Terminal.app and iTerm2 read through Apple events; Ghostty cannot read. No run
     // asks for the observation, which is what any look starts from; looks may start until the
     // deadline, so that a look would be due in each run without the margin's wait.
     super::NO_READ_MARGIN.set(Duration::ZERO);
     crate::native::delivery::test_support::initial_waits();
-    for kind in ["apple-terminal", "iterm2", "ghostty", "warp"] {
+    for kind in ["apple-terminal", "iterm2", "ghostty"] {
         let (f, reads) =
             signed_out_fixture(kind, Duration::from_secs(60), |_| Ok(sign_in(SIGN_IN_TMUX)));
         let claim = launched_claim(&f);

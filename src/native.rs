@@ -402,14 +402,6 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         failure: None,
     },
     CommandSpec {
-        name: terminal::host::WARP_HOST_COMMAND,
-        parse: Parser::Text(|command, rest| {
-            terminal::host::parse(command, rest).map(NativeCommand::Host)
-        }),
-        contract: None,
-        failure: None,
-    },
-    CommandSpec {
         name: terminal::host::TMUX_HOST_COMMAND,
         parse: Parser::Text(|command, rest| {
             terminal::host::parse(command, rest).map(NativeCommand::Host)
