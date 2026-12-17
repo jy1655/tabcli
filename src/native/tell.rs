@@ -109,7 +109,7 @@ fn run_tell_inner(request: TellRequest, report: &mut TurnReport) -> Result<()> {
         session::hold::follow_up_admission(&Reader::open_unchecked(&directory), &request.id)?;
     let prompt = delegation_prompt(&attached.prompt_with_attachments(&request.prompt));
     let resumed_from = read_resumed_from(&directory)?;
-    let (mut claim, baseline) = turn::claim_ready(
+    let (mut claim, _) = turn::claim_ready(
         &Store::open_unchecked(&directory),
         &request.id,
         &attached.sources,
@@ -145,7 +145,6 @@ fn run_tell_inner(request: TellRequest, report: &mut TurnReport) -> Result<()> {
                 json: request.json,
             },
             extra: &serde_json::Map::new(),
-            baseline,
         },
         // Delivery already marked an uncertain follow-up's own context.
         |undelivered| undelivered.error,

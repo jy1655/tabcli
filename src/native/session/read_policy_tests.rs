@@ -321,7 +321,7 @@ fn turn_claim_read_policy() {
                 [Refused, Refused, Refused, NotUtf8, Absent],
             ),
             claim(
-                "turn::published (the wait barrier)",
+                "turn::published",
                 // Unpublished while the receipt's Claim is installed.
                 Box::new(|d| {
                     turn::published(&reader(d), Some(&receipt_token(d)))

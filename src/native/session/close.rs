@@ -1580,7 +1580,7 @@ fn repair_owner_from(
     // and the damage is reported in the close error. Under a live owner, or when the
     // owner cannot be shown dead, the damage is the result.
     let claim = store.record(CoreRecord::TurnClaim);
-    let mut recovery_damage = if let Some(marker) = locked.as_deref_mut() {
+    let recovery_damage = if let Some(marker) = locked.as_deref_mut() {
         match initial {
             Some(records) => records,
             None => CloseRecords::acquire(store, marker)?,
@@ -1595,13 +1595,12 @@ fn repair_owner_from(
     .err();
     // A bounded wait, or a lock left to its holder, is not journal damage and grants no
     // repair authority.
+    let recovery_damage = match recovery_damage {
+        Some(busy) if super::primitives::contended(&busy) => return Err(busy),
+        damage => damage,
+    };
     if let Err(expired) = budget::check() {
         return Err(recovery_damage.unwrap_or(expired));
-    }
-    if let Some(busy) = recovery_damage
-        .take_if(|damage| damage.is::<crate::native::session::primitives::LifecycleBusy>())
-    {
-        return Err(busy);
     }
     let untouched = |damage: Option<anyhow::Error>| match damage {
         Some(error) => Err(error),

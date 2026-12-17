@@ -29,8 +29,8 @@ pub(in crate::native) use durable::{
 #[cfg(test)]
 pub(in crate::native) use locks::with_turn_claim_release_hook;
 pub(in crate::native) use locks::{
-    LifecycleBusy, StatusLock, TurnClaimLock, lock_status, lock_turn_claim, try_lock,
-    without_lifecycle_wait,
+    StatusLock, TurnClaimLock, contended, lock_status, lock_turn_claim, try_lock,
+    trying_lifecycle_once, waiting_until,
 };
 #[allow(unused_imports)]
 pub(in crate::native) use state_root::{
@@ -132,6 +132,8 @@ pub(in crate::native) fn read_regular_record(
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         bail!("refusing non-regular session file: {}", path.display());
     }
+    #[cfg(test)]
+    record_check_test::checked(path);
     let Some(limit) = limit else {
         return fs::read(path)
             .map(Ok)
@@ -197,6 +199,40 @@ pub(in crate::native) fn read_json_with<T>(
     shape(&text).with_context(|| format!("invalid JSON in {}", path.display()))
 }
 
+// Test builds only: a hook that runs on this thread after a regular record passed its file
+// check and before it is opened.
+#[cfg(test)]
+pub(in crate::native) mod record_check_test {
+    use std::{cell::RefCell, path::Path};
+    type Hook = Box<dyn FnMut(&Path)>;
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+    pub(super) fn checked(path: &Path) {
+        let hook = HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(path);
+            HOOK.with(|slot| {
+                slot.borrow_mut().get_or_insert(hook);
+            });
+        }
+    }
+    pub(in crate::native) fn during<T>(
+        hook: impl FnMut(&Path) + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                HOOK.with(|slot| slot.borrow_mut().take());
+            }
+        }
+        let _reset = Reset;
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        run()
+    }
+}
+
 // Observe the actual I/O boundary, not time spent reaching it. Test callbacks
 // may synchronize a worker or advance its thread-local close clock.
 #[cfg(test)]
@@ -206,6 +242,8 @@ pub(in crate::native) mod close_io_test {
         BeforeLock(&'static str),
         BlockingLock,
         WouldBlock(&'static str),
+        /// The pause of a deadline-bounded lock wait before its next try.
+        LockRetryIn(std::time::Duration),
         #[cfg(windows)]
         RecordReplaceRetry,
     }
