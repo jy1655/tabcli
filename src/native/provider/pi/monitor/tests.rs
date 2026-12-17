@@ -48,6 +48,7 @@ fn hook_transport_failure_signal_recovers_the_bridge_turn() {
         agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::from_secs(1))
             .unwrap(),
         Duration::from_secs(1),
+        &mut || None,
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("native hook exited with status 1"));

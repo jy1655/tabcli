@@ -314,6 +314,14 @@ impl Transport for CodexQueue {
 
 const APPLIED_MARKER: &str = "codex-config-override";
 
+// Launch-argument launches were bound 2.4 to 5.3 s after their Claim on Linux (64 launches)
+// and 0.9 to 10.4 s on macOS (45 launches), recorded on two machines to 2026-12-17.
+const INITIAL_WAIT_FIRST_LOOK: Duration = Duration::from_secs(15);
+const INITIAL_WAIT_LOOK_EVERY: Duration = Duration::from_secs(5);
+// Codex draws the menu within seconds of its start; a long request costs no reads after this.
+const INITIAL_WAIT_LOOK_UNTIL: Duration = Duration::from_secs(60);
+const SIGNED_OUT: &str = "Codex shows its sign-in screen, so it has not started this request. The request stays pending: Codex goes on with it once someone signs in at that terminal, and its result can be read then. Otherwise close this session, run `codex login` and ask again";
+
 impl NativeProviderAdapter for CodexAdapter {
     fn question_emissions(
         &self,
@@ -332,6 +340,18 @@ impl NativeProviderAdapter for CodexAdapter {
         &self,
     ) -> Option<super::super::diagnostics::ResultTimeoutDiagnostic> {
         None
+    }
+
+    // Codex goes on with a launch-argument prompt once someone signs in at its menu, so the
+    // request is neither failed nor released: only the waiting caller is told (#500).
+    fn initial_wait_observation(&self) -> Option<super::InitialWaitObservation> {
+        Some(super::InitialWaitObservation {
+            after: INITIAL_WAIT_FIRST_LOOK,
+            every: INITIAL_WAIT_LOOK_EVERY,
+            until: INITIAL_WAIT_LOOK_UNTIL,
+            bound: |reader, token| Ok(turn::binding(reader, token)?.is_some()),
+            stalled: |screen| launch::is_sign_in_menu(screen).then_some(SIGNED_OUT),
+        })
     }
 
     fn launch_dialog(&self) -> crate::native::consent::LaunchDialogSupport<'static> {

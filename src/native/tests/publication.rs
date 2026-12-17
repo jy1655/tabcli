@@ -55,6 +55,7 @@ fn correlated_wait_ignores_other_completed_turns() {
         agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::from_secs(1))
             .unwrap(),
         Duration::from_secs(1),
+        &mut || None,
     )
     .unwrap();
     assert_eq!(event.message, "expected result");
@@ -98,6 +99,7 @@ fn completed_event_is_not_published_until_the_session_is_ready() {
         None,
         agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::ZERO).unwrap(),
         Duration::ZERO,
+        &mut || None,
     )
     .unwrap_err();
 
@@ -142,6 +144,7 @@ fn completed_event_uses_its_own_released_claim_not_a_later_turns_claim() {
         agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::from_secs(1))
             .unwrap(),
         Duration::from_secs(1),
+        &mut || None,
     )
     .unwrap();
 
@@ -180,6 +183,7 @@ fn completed_event_waits_for_its_own_claim_to_be_released() {
         Some(&claim_token),
         agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::ZERO).unwrap(),
         Duration::ZERO,
+        &mut || None,
     )
     .unwrap_err();
 
@@ -218,6 +222,7 @@ fn uncorrelated_wait_returns_the_first_event_after_its_baseline() {
         agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::from_secs(1))
             .unwrap(),
         Duration::from_secs(1),
+        &mut || None,
     )
     .unwrap();
 

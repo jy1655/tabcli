@@ -130,6 +130,7 @@ fn assert_internal_wait_reports_dead_owner(status_wait: bool) {
                     agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::ZERO)
                         .unwrap(),
                     Duration::ZERO,
+                    &mut || None,
                 )
                 .unwrap_err()
             };
@@ -207,6 +208,7 @@ fn internal_wait_does_not_call_live_or_unverified_owner_dead() {
                     agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::ZERO)
                         .unwrap(),
                     Duration::ZERO,
+                    &mut || None,
                 )
                 .unwrap_err()
             };
@@ -240,6 +242,7 @@ fn internal_event_wait_recovers_completion_before_reporting_dead_owner() {
             Some(token.trim()),
             agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::ZERO).unwrap(),
             Duration::ZERO,
+            &mut || None,
         )
         .unwrap();
         assert_eq!(event.message, "completed before owner exit");

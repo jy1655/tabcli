@@ -138,6 +138,7 @@ fn unmarked_interim_waits_for_marked_continuation_and_keeps_waiter_identity() {
         Some(&f.token),
         Instant::now() + Duration::from_secs(1),
         Duration::from_secs(1),
+        &mut || None,
     )
     .unwrap();
     assert_eq!(result.message, "final result");

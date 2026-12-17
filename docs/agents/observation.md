@@ -67,6 +67,26 @@
   to no record, log or diagnostic, addresses no terminal application that is not running when
   it checks (one that quits before the read can be started again, as with the presence and
   close scripts), and claims nothing about the request.
+- The initial-wait observation: a waiting command whose initial prompt travelled as a launch
+  argument (today `ask codex`; Codex refuses `reopen`) runs the provider adapter's
+  `initial_wait_observation` (only Codex declares one; every other adapter states that it has
+  none) inline in its wait loop, after a round found no result and no ended session. A look is
+  due at the declared delay, then at the declared interval, until the declared end of looking,
+  and is taken only while the Claim is still this request's and the adapter reports no turn
+  bound to it (a binding it cannot read counts as one). It reads with the `screen` reader
+  (`query::screen::read_launch_surface`), bounded by 2 s and never begun in the last 3 s before
+  the request deadline, so a result published meanwhile waits at most one read and is still
+  found. The reader resolves the handle once and reads only if it is the launch handle and its kind's registration declares `background_screen_read`
+  (tmux, Herdr, WezTerm and the Windows console; not Terminal.app and iTerm2, whose reads are
+  Apple events that can raise the Automation prompt, nor Ghostty and Warp, which refuse screen
+  reads), before any ownership check. A screen the adapter recognizes ends the wait with the
+  adapter's error only in the next round, once that round again found no result and no ended
+  session and the Claim is still current and unbound; the Claim, the receipt and the status stay
+  as they are. Without a lock, a result whose commit is under way between that round's event
+  read and its Claim read can still be reported as the sign-in error; that needs a
+  turn that completed without a binding, whether or not its hooks were injected. A failed or refused
+  read and any other screen change nothing. Nothing outlives the command. `--detach`, `wait`
+  and `result --wait` read records only and do not run it.
 - `created_unix_ms` of a receipt and of an event is optional only when a record is read,
   so that a damaged record can be reported with a reason. Every writer writes it, and no
   path may publish an event without it: the completion-journal validation rejects one.

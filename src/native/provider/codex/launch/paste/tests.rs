@@ -2239,6 +2239,7 @@ fn a_result_published_between_two_binding_reads_answers_the_request() {
         prompt: prompt.clone(),
     };
     let checks = crate::native::delivery::test_support::Check {
+        initial_wait: Default::default(),
         calls: Default::default(),
         fail: "",
         before_begin: std::cell::RefCell::new(None),

@@ -184,10 +184,31 @@ impl Checks for RuntimeChecks {
     ) -> Result<()> {
         terminal::validate_terminal_send_budget(count, context.surface.kind, remaining)
     }
+    fn initial_wait(
+        &self,
+        provider: agent_bridge::FirstPartyCli,
+    ) -> Option<super::provider::InitialWaitObservation> {
+        super::provider::initial_wait_observation(provider)
+    }
+    fn screen(&self, context: &DeliveryContext<'_>, deadline: Instant) -> Result<String> {
+        super::query::screen::read_launch_surface(
+            context.directory,
+            context.session_id,
+            context.surface,
+            deadline,
+        )
+    }
 }
 
 // Injection points for external checks; the real Store and Claim remain in tests.
 pub(in crate::native) trait Checks {
+    /// What the waiting command observes while the provider's initial request is unbound
+    /// (`turn_run`), and the read of the launch surface's screen it makes, by `deadline`.
+    fn initial_wait(
+        &self,
+        provider: agent_bridge::FirstPartyCli,
+    ) -> Option<super::provider::InitialWaitObservation>;
+    fn screen(&self, context: &DeliveryContext<'_>, deadline: Instant) -> Result<String>;
     fn ready(&self, context: &DeliveryContext<'_>, delay: Duration) -> Result<()>;
     fn ownership(&self, context: &DeliveryContext<'_>) -> Result<()>;
     fn remaining(&self, context: &DeliveryContext<'_>) -> Result<Duration>;

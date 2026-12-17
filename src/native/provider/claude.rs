@@ -123,6 +123,11 @@ impl NativeProviderAdapter for ClaudeAdapter {
         completion::observe_candidate(reader, claim)
     }
 
+    fn initial_wait_observation(&self) -> Option<super::InitialWaitObservation> {
+        // Claude's initial prompt is never a launch argument.
+        None
+    }
+
     fn result_timeout_diagnostic(
         &self,
     ) -> Option<super::super::diagnostics::ResultTimeoutDiagnostic> {

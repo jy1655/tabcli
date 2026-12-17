@@ -1,5 +1,6 @@
 mod lexical;
-use lexical::{COMPOSER_ROW, contains_hook_review_label, is_sign_in_menu};
+pub(super) use lexical::is_sign_in_menu;
+use lexical::{COMPOSER_ROW, contains_hook_review_label};
 #[cfg(any(windows, test))]
 mod paste;
 use super::PendingCodexTurn;

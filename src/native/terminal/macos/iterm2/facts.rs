@@ -25,6 +25,7 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
     directory_admission: Some(DirectoryAdmission::APPLICATION),
     close_evidence: CloseEvidenceChoice::PresenceOnly,
     screen_read_refusal: None,
+    background_screen_read: false,
     guarded_input_refusal: None,
     #[cfg(any(target_os = "linux", windows))]
     binding: None,

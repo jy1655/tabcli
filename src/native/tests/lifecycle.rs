@@ -38,6 +38,7 @@ fn provider_failures_finish_the_bridge_turn_without_reporting_success() {
         agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::from_secs(1))
             .unwrap(),
         Duration::from_secs(1),
+        &mut || None,
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("Pi turn aborted"));

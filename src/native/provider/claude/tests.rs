@@ -519,6 +519,7 @@ fn fresh_macos_launch_ignores_draft_stop_until_native_completion() {
         Some(&token),
         Instant::now() + Duration::from_millis(100),
         Duration::from_millis(100),
+        &mut || None,
     )
     .unwrap();
     assert_eq!(event.message, "PROBE-FINAL");
@@ -574,6 +575,7 @@ fn native_mod_final_settles_with_the_bridge_wait_identity() {
         Some(&token),
         Instant::now() + Duration::from_millis(100),
         Duration::from_millis(100),
+        &mut || None,
     )
     .unwrap();
     assert_eq!(event.message, "PROBE-FINAL");

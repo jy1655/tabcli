@@ -1152,6 +1152,7 @@ fn an_attached_wait_returns_once_the_owner_is_gone_on_every_os() {
         None,
         started + requested,
         requested,
+        &mut || None,
     )
     .unwrap_err();
     assert!(

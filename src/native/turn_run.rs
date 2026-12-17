@@ -113,6 +113,8 @@ pub(super) fn run_with(
     let claim_token = claim.token().to_owned();
     let receipt = claim.receipt().clone();
     report.addressed(facts.id.to_owned(), receipt.request_id.clone());
+    // Only a launch-argument prompt counts as sent with no screen check before it.
+    let launch_argument = transport.facts().readiness == delivery::Readiness::LaunchArgument;
     let delivered = delivery::deliver(
         claim,
         turn,
@@ -144,6 +146,22 @@ pub(super) fn run_with(
         );
     }
 
+    // The initial-wait observation (docs/agents/observation.md), inline in the wait; only a
+    // waiting caller can be told. A recognized screen ends the wait only in the next round.
+    let observation = (launch_argument && facts.surface.kind.registration().background_screen_read)
+        .then(|| checks.initial_wait(facts.provider))
+        .flatten();
+    let began = Instant::now();
+    let mut due = began + observation.map_or(Duration::ZERO, |observation| observation.after);
+    let mut seen: Option<&str> = None;
+    let screen_context = DeliveryContext {
+        directory: facts.directory,
+        session_id: facts.id,
+        surface: facts.surface,
+        provider_path: facts.provider_path,
+        deadline: timing.deadline,
+        requested: timing.requested,
+    };
     // A Result that Delivery found answering an uncertain send is read by its event.
     let event = match &delivered.published_event {
         Some(name) => turn::published_result(
@@ -152,12 +170,35 @@ pub(super) fn run_with(
             timing.deadline,
         ),
         None => turn::wait(
-            &Store::open_unchecked(facts.directory),
-            *baseline,
-            delivered.correlation_id.as_deref(),
-            Some(&claim_token),
-            timing.deadline,
-            timing.requested,
+        &Store::open_unchecked(facts.directory),
+        *baseline,
+        delivered.correlation_id.as_deref(),
+        Some(&claim_token),
+        timing.deadline,
+        timing.requested,
+        &mut || {
+            let observation = observation?;
+            let unbound = || unbound(facts.directory, &claim_token, observation.bound);
+            if let Some(message) = seen.take()
+                && unbound()
+            {
+                return Some(anyhow::Error::msg(message));
+            }
+            let now = Instant::now();
+            if now < due
+                || now >= began + observation.until
+                || timing.deadline.saturating_duration_since(now) < NO_READ_BEFORE_DEADLINE
+            {
+                return None;
+            }
+            due = now + observation.every;
+            if !unbound() {
+                return None;
+            }
+            let screen = checks.screen(&screen_context, timing.deadline.min(now + SCREEN_READ_LIMIT));
+            seen = screen.ok().as_deref().and_then(observation.stalled);
+            None
+        },
         ),
     }
     .with_context(|| {
@@ -178,6 +219,24 @@ pub(super) fn run_with(
         &query::finished_question_presence(facts.directory, &receipt.request_id),
         extra,
     )
+}
+
+// The longest one look holds the wait, and so a result published meanwhile.
+const SCREEN_READ_LIMIT: Duration = Duration::from_secs(2);
+// No read starts this close to the deadline, so that the rounds after a slow one still find a
+// result published meanwhile.
+const NO_READ_BEFORE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Whether the Claim `token` is still the session's and the provider bound no turn to it.
+fn unbound(
+    directory: &Path,
+    token: &str,
+    bound: fn(&crate::native::session::Reader, &str) -> Result<bool>,
+) -> bool {
+    let reader = crate::native::session::Reader::open_unchecked(directory);
+    turn::current_claim_token(&reader)
+        .is_ok_and(|current| current.is_some_and(|current| current.trim() == token))
+        && matches!(bound(&reader, token), Ok(false))
 }
 
 pub(super) fn emit_session_result_with(

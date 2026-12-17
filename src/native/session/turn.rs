@@ -1312,6 +1312,7 @@ fn wait_for_event_for_turn_until(
     expected_claim_token: Option<&str>,
     deadline: Instant,
     requested: Duration,
+    early_end: &mut dyn FnMut() -> Option<anyhow::Error>,
 ) -> Result<SessionEvent> {
     loop {
         Store::open_unchecked(directory).converge_until(deadline)?;
@@ -1354,6 +1355,10 @@ fn wait_for_event_for_turn_until(
         }
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         running_wait_owner(directory)?;
+        // After the result and the session's end were looked for in this round.
+        if let Some(error) = early_end() {
+            return Err(error);
+        }
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
@@ -1629,7 +1634,9 @@ pub(in crate::native) fn require_running_wait_owner(directory: &Path) -> Result<
     running_wait_owner(directory)
 }
 
-/// Wait for a delivered turn, converging its journal before observing its result.
+/// Wait for a delivered turn, converging its journal before observing its result; also end
+/// with the error `early_end` returns, asked once a round after neither a result nor the
+/// session's end was found.
 pub(in crate::native) fn wait(
     store: &Store,
     baseline: usize,
@@ -1637,6 +1644,7 @@ pub(in crate::native) fn wait(
     expected_claim_token: Option<&str>,
     deadline: Instant,
     requested: Duration,
+    early_end: &mut dyn FnMut() -> Option<anyhow::Error>,
 ) -> Result<SessionEvent> {
     wait_for_event_for_turn_until(
         store.directory(),
@@ -1645,6 +1653,7 @@ pub(in crate::native) fn wait(
         expected_claim_token,
         deadline,
         requested,
+        early_end,
     )
 }
 

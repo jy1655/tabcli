@@ -255,6 +255,11 @@ impl NativeProviderAdapter for PiAdapter {
         None
     }
 
+    fn initial_wait_observation(&self) -> Option<super::InitialWaitObservation> {
+        // No Pi screen is known to show that an argument-delivered request cannot start.
+        None
+    }
+
     fn result_timeout_diagnostic(
         &self,
     ) -> Option<super::super::diagnostics::ResultTimeoutDiagnostic> {

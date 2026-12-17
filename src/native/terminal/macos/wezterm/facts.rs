@@ -26,6 +26,7 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
     close_evidence: CloseEvidenceChoice::PresenceOnlyWithOwnerlessContext,
     // WezTerm reads its screen through `get-text`; only the one-call dialog answer is missing.
     screen_read_refusal: None,
+    background_screen_read: true,
     guarded_input_refusal: Some(
         "WezTerm cannot compare the screen and send a key in one call; answer the dialog in its pane",
     ),

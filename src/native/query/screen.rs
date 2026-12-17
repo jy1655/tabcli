@@ -117,6 +117,7 @@ pub(in crate::native) fn run(request: ScreenRequest) -> Result<()> {
             deadline,
             request.timeout,
             &Installed,
+            None,
         )
     })();
     match outcome {
@@ -139,6 +140,18 @@ pub(in crate::native) fn run(request: ScreenRequest) -> Result<()> {
     }
 }
 
+/// The same observation for the waiting `ask` (the initial-wait observation), within
+/// `deadline`, of its launch surface only.
+pub(in crate::native) fn read_launch_surface(
+    directory: &Path,
+    id: &str,
+    launch: &terminal::TerminalSession,
+    deadline: Instant,
+) -> Result<String> {
+    let requested = deadline.saturating_duration_since(Instant::now());
+    observe(directory, id, deadline, requested, &Installed, Some(launch)).map(|screen| screen.text)
+}
+
 fn value(id: &str, screen: &Screen) -> Value {
     envelope::ok(serde_json::Map::from_iter([
         ("session".into(), json!(id)),
@@ -154,8 +167,16 @@ fn observe(
     deadline: Instant,
     requested: Duration,
     access: &dyn SurfaceAccess,
+    launch: Option<&terminal::TerminalSession>,
 ) -> Result<Screen> {
     let surface = bound_surface(&Reader::open_unchecked(directory), id, deadline)?;
+    // A background read reaches only the launch handle, of a kind read in the background,
+    // resolved once and compared before any ownership check reaches the terminal.
+    if launch.is_some_and(|launch| {
+        surface != *launch || !surface.kind.registration().background_screen_read
+    }) {
+        bail!("the recorded terminal handle is not the launch surface read in the background");
+    }
     // Declared before any adapter, as the shared dispatch answers it: the ownership proof
     // below would otherwise reach the adapter of a kind that cannot read its screen.
     if let Some(refusal) = surface.kind.registration().screen_read_refusal {

@@ -319,6 +319,27 @@ pub(super) fn question_capability(
     adapter(provider).question_capability(reader)
 }
 
+/// A screen that shows that waiting for an initial request cannot help, which the waiting
+/// command reads from the session's own surface while the request's Claim has no turn bound
+/// to it. Only an adapter whose provider draws such a screen declares one.
+#[derive(Clone, Copy)]
+pub(super) struct InitialWaitObservation {
+    /// How long after the wait begins the first screen is read.
+    pub(super) after: std::time::Duration,
+    /// How long after one read begins the next one does.
+    pub(super) every: std::time::Duration,
+    /// How long after the wait begins no further read begins.
+    pub(super) until: std::time::Duration,
+    /// Whether a provider turn is bound to the Claim (`Ok(false)`: none yet). Reads only.
+    pub(super) bound: fn(&super::session::Reader, &str) -> Result<bool>,
+    /// The caller's error for a screen that shows waiting cannot help; `None` otherwise.
+    pub(super) stalled: fn(&str) -> Option<&'static str>,
+}
+
+pub(super) fn initial_wait_observation(provider: FirstPartyCli) -> Option<InitialWaitObservation> {
+    adapter(provider).initial_wait_observation()
+}
+
 pub(super) trait ReopenSupport: Sync {
     fn verify_available(&self, provider_session_id: &str) -> Result<()>;
     fn prepare(&self, context: ResumeContext<'_>) -> Result<ResumePlan>;
@@ -401,6 +422,10 @@ trait NativeProviderAdapter: Sync {
         env: &super::consent::Environment,
     ) -> Result<super::consent::ConsentTarget>;
     fn result_timeout_diagnostic(&self) -> Option<super::diagnostics::ResultTimeoutDiagnostic>;
+    // What the waiting `ask` or `reopen` reads from the session's screen while an initial
+    // request that travelled as a launch argument has no turn bound to it. No default: each
+    // adapter states its own, or that it has none.
+    fn initial_wait_observation(&self) -> Option<InitialWaitObservation>;
     fn diagnose(&self, context: super::diagnostics::Context<'_>) -> Vec<super::diagnostics::Check>;
     // Caller-environment variables removed from every short-lived provider query that
     // TAB runs (version preflight, doctor probes). Each adapter states its own list;
@@ -1081,6 +1106,75 @@ mod tests {
                 "{provider:?}"
             );
         }
+    }
+
+    // Only Codex declares a screen that ends the waiting caller: its sign-in menu, read from
+    // a signed-out Codex on 2026-12-17, and only while no Codex turn is bound to the Claim.
+    #[test]
+    fn adapters_declare_their_initial_wait_observation() {
+        const TMUX: &str =
+            include_str!("codex/launch/paste/fixtures/codex-0.178.0/sign-in-menu-tmux.txt");
+        const HERDR: &str =
+            include_str!("codex/launch/paste/fixtures/codex-0.175.0/sign-in-menu-herdr.txt");
+        const RUNNING: &str =
+            include_str!("codex/launch/paste/fixtures/codex-0.178.0/running-turn.txt");
+        for provider in agent_bridge::supported_clis().iter().copied() {
+            let observation = initial_wait_observation(provider);
+            assert_eq!(
+                observation.is_some(),
+                provider == FirstPartyCli::Codex,
+                "{provider:?}"
+            );
+        }
+        let codex = initial_wait_observation(FirstPartyCli::Codex).unwrap();
+        assert_eq!(
+            (codex.after, codex.every, codex.until),
+            (
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(60)
+            )
+        );
+        let decode = |fixture: &str| serde_json::from_str::<String>(fixture).unwrap();
+        let menu = decode(TMUX);
+        for screen in [menu.clone(), decode(HERDR)] {
+            let message = (codex.stalled)(&screen).unwrap();
+            assert!(message.starts_with("Codex shows its sign-in screen"));
+            assert!(message.contains("stays pending") && message.contains("codex login"));
+        }
+        // The menu's rows quoted in a running turn, or followed by a composer, are not the menu.
+        let running = decode(RUNNING);
+        assert_eq!((codex.stalled)(&running), None);
+        assert_eq!((codex.stalled)(&format!("{menu}\n{running}")), None);
+        assert_eq!(
+            (codex.stalled)(&format!("{menu}\n\u{203a} Ask Codex to do anything\n")),
+            None
+        );
+        // The two options in the other order are not the menu.
+        let reordered = menu
+            .replace("1. Sign in with ChatGPT", "SWAP")
+            .replace("2. Sign in with Device Code", "1. Sign in with ChatGPT")
+            .replace("SWAP", "2. Sign in with Device Code");
+        assert_eq!((codex.stalled)(&reordered), None);
+        assert_eq!((codex.stalled)(""), None);
+        let temp = tempfile::tempdir().unwrap();
+        let reader = super::super::session::Reader::open_unchecked(temp.path());
+        let token = "1-2-0";
+        assert!(!(codex.bound)(&reader, token).unwrap());
+        std::fs::write(
+            temp.path().join(format!("codex-turn-{token}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "claim_token": token,
+                "thread_id": "019b2a4e-0000-7000-8000-000000000000",
+                "turn_id": "turn-1",
+                "transcript_path": "/rollout.jsonl",
+                "bound_unix_ms": 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!((codex.bound)(&reader, token).unwrap());
     }
 
     #[test]
