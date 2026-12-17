@@ -328,6 +328,15 @@ impl ResolvedReopen {
         };
         let _ = retry_interrupted_launch_fence(&source_directory);
         let (manifest, workspace) = source_paths?;
+        // A provider that has no reopen refuses before any record of the source is read.
+        if let Ok(cli) = FirstPartyCli::from_str(&manifest.provider)
+            && let Err(error) = provider::reopen(cli)
+        {
+            return Err(reopen_refusal(
+                ReopenGate::ProviderUnsupported,
+                format!("{error:#}"),
+            ));
+        }
         // Every check against the source is read-only. Pending-completion recovery and dead-owner
         // repair are never run on it: a closed session has nothing to converge, and reopen must not
         // alter the record it continues from.
@@ -767,4 +776,76 @@ pub(super) fn parse_reopen(args: &[OsString]) -> Result<NativeCommand> {
         detach,
         json,
     }))
+}
+
+// A source of a provider without reopen is refused as provider-unsupported, whatever its
+// records hold; here it is not even closed.
+#[cfg(test)]
+#[test]
+fn a_provider_without_reopen_is_refused_before_the_source_records_are_read() {
+    use crate::native::session::primitives::{STATE_DIR_ENV, write_json_atomic};
+    use crate::native::session::schema::SESSION_SCHEMA;
+    const CHILD: &str = "TABCLI_REOPEN_UNSUPPORTED_PROVIDER_CHILD";
+    const TEST: &str =
+        "native::reopen::a_provider_without_reopen_is_refused_before_the_source_records_are_read";
+    if std::env::var_os(CHILD).is_none() {
+        let base = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(base.path()).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env(STATE_DIR_ENV, root.path())
+            .env_remove("HC_TERMINAL_ID")
+            .output()
+            .unwrap();
+        crate::native::tests::assert_child_ran_this_test(&out);
+        return;
+    }
+    let root = Reader::state_root().unwrap();
+    for provider in ["agy", "pi"] {
+        let id = format!("session-{provider}source");
+        let directory = root.join(&id);
+        std::fs::create_dir(&directory).unwrap();
+        write_json_atomic(
+            &directory.join("manifest.json"),
+            &SessionManifest {
+                schema: SESSION_SCHEMA,
+                id: id.clone(),
+                provider: provider.to_owned(),
+                provider_path: PathBuf::from(provider),
+                provider_version: "fixture".to_owned(),
+                workspace: root.clone(),
+                title: id.clone(),
+                model: None,
+                effort: None,
+                yolo: false,
+                created_unix_ms: 1,
+            },
+        )
+        .unwrap();
+        let request = ReopenRequest {
+            id,
+            prompt: "new prompt".into(),
+            title: None,
+            model: None,
+            effort: None,
+            terminal: None,
+            yolo: false,
+            timeout: Duration::from_secs(30),
+            detach: false,
+            json: false,
+        };
+        let error = ResolvedReopen::resolve(request, Instant::now() + Duration::from_secs(30))
+            .err()
+            .expect("reopen must be refused");
+        assert_eq!(
+            reopen_refusal_gate(&error),
+            Some(ReopenGate::ProviderUnsupported),
+            "{error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains("reopen unsupported: "),
+            "{error:#}"
+        );
+    }
 }

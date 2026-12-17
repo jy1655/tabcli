@@ -218,6 +218,44 @@ fn cancel_forwarding(intent: startup_ready::CancelIntent) -> super::CancelForwar
 
 const APPLIED_MARKER: &str = "pi-approve-once";
 
+// Pi's decisions for one folder key. Pi skips a `null` value. On Windows Pi compares keys
+// lowercased (`pathsEqual`: JavaScript `toLowerCase` of the resolved path), so every key equal
+// to `key` under Rust's `to_lowercase`, the same Unicode default mapping up to the Unicode
+// version, counts; only the exact spelling can be exact trust.
+#[derive(Default)]
+struct Decision {
+    exact: bool,
+    trusted: bool,
+    declined: bool,
+}
+
+fn store_decision(
+    entries: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Decision> {
+    let folded = cfg!(windows).then(|| key.to_lowercase());
+    let mut decision = Decision::default();
+    for (entry, value) in entries {
+        let names_key = match &folded {
+            Some(folded) => entry.to_lowercase() == *folded,
+            None => entry == key,
+        };
+        if !names_key {
+            continue;
+        }
+        match value {
+            serde_json::Value::Bool(true) => {
+                decision.trusted = true;
+                decision.exact |= entry == key;
+            }
+            serde_json::Value::Bool(false) => decision.declined = true,
+            serde_json::Value::Null => {}
+            _ => bail!("unknown Pi trust value"),
+        }
+    }
+    Ok(decision)
+}
+
 // Pi's home: `trust.json` under `PI_CODING_AGENT_DIR`, or under `.pi/agent` in the user
 // home. An empty override keeps the relative spelling, and the user home is required
 // even when the override is set.
@@ -336,32 +374,36 @@ impl NativeProviderAdapter for PiAdapter {
         let Some(text) = consent::read_store(&store)? else {
             return Ok(Trust::Absent);
         };
-        let config: serde_json::Value = serde_json::from_str(&text)?;
+        // Pi strips a byte order mark before parsing its store.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let config: serde_json::Value = serde_json::from_str(text)?;
         let entries = config
             .as_object()
             .context("Pi trust store is not an object")?;
         let key = consent::native_key(workspace)?;
-        match entries.get(&key) {
-            Some(serde_json::Value::Bool(true)) => Ok(Trust::Trusted(Evidence {
+        match store_decision(entries, &key)? {
+            Decision { declined: true, .. } => Ok(Trust::Declined),
+            Decision { exact: true, .. } => Ok(Trust::Trusted(Evidence {
                 provider: "pi".into(),
                 store,
                 key,
             })),
-            Some(serde_json::Value::Bool(false)) => Ok(Trust::Declined),
-            None => {
+            // A trust under another letter case is Pi's decision, not exact-workspace consent.
+            Decision { trusted: true, .. } => Ok(Trust::Absent),
+            Decision { .. } => {
                 // A parent's positive decision is not exact-workspace consent; a
                 // nearer negative decision still prevents overriding Pi's refusal.
                 for parent in workspace.ancestors().skip(1) {
-                    match entries.get(&consent::native_key(parent)?) {
-                        Some(serde_json::Value::Bool(false)) => return Ok(Trust::Declined),
-                        Some(serde_json::Value::Bool(true)) => break,
-                        Some(_) => bail!("unknown Pi ancestor trust value"),
-                        None => {}
+                    let decision = store_decision(entries, &consent::native_key(parent)?)
+                        .map_err(|_| anyhow::anyhow!("unknown Pi ancestor trust value"))?;
+                    match decision {
+                        Decision { declined: true, .. } => return Ok(Trust::Declined),
+                        Decision { trusted: true, .. } => break,
+                        Decision { .. } => {}
                     }
                 }
                 Ok(Trust::Absent)
             }
-            _ => bail!("unknown Pi trust value"),
         }
     }
 

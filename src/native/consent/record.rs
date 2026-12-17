@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 // for a workspace that is a verified linked git worktree of that repository. It is absent for
 // exact consent and then not written, so such a record keeps the bytes of a binary before it;
 // that binary ignores the field and refuses an inherited source, whose key is not the
-// workspace's (see the stored-data note in AGENTS.md, Trust Store Boundary).
+// workspace's (see the stored-data note in docs/agents/trust.md).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Record {
     schema: u32,
