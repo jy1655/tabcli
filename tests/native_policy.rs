@@ -613,7 +613,11 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
                 .take_while(|line| {
                     line.is_empty() || line.starts_with(' ') || line.starts_with('#')
                 })
-                .filter(|line| !line.starts_with('#') && !line.starts_with("  #"))
+                .filter(|line| {
+                    !["#", " #", "  #"]
+                        .iter()
+                        .any(|start| line.starts_with(start))
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         })
@@ -669,8 +673,11 @@ fn release_checks_the_windows_text_members_before_publication() {
         &workflow,
         &format!("{token_comment}  RELEASE_NOTE: fixture\n"),
     );
+    let comment_with_one_space =
+        after_release_tag(&workflow, " # Bind no secret or github.token here.\n");
     for (harmless, workflow) in [
         ("comment below env", &comment_below_env),
+        ("comment indented by one space", &comment_with_one_space),
         ("comment between bindings", &comment_between_bindings),
     ] {
         assert!(
