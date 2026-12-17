@@ -597,11 +597,11 @@ fn the_surface_gate_judges_the_recorded_handle_and_leaves_the_probe_unevaluated(
     assert!(observed["detail"].as_str().is_some());
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_ready_session_passes_every_record_gate_through_the_production_judgments() {
     let fixture = ready("agy");
-    // macOS's probe needs the recorded birth, TTY and process groups that the fixture's
+    // The macOS and Linux probes need the recorded birth, TTY and process groups that the fixture's
     // PID-only owner record lacks, so the owner gate is unknown there.
     assert_eq!(
         observe_all(&fixture.directory)["tell"],

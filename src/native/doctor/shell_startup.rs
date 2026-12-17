@@ -207,7 +207,10 @@ fn record_evidence(host: &HostRecord) -> Value {
 pub(super) enum ProbeContext {
     NotRequested,
     Terminal(TerminalKind),
+    /// A session whose records do not state its terminal.
     Unknown,
+    /// A provider report whose terminal selection named no terminal.
+    Undecided,
 }
 
 /// What a probe that ran returned, reduced to counters and numeric codes.
@@ -237,6 +240,15 @@ pub(super) fn shell_environment_check(
     use Availability::*;
     const SOURCE: &str = "current_caller";
     let kind = match context {
+        ProbeContext::Unknown | ProbeContext::Undecided if !cfg!(target_os = "macos") => {
+            return Check::new(
+                CheckId::SHELL_ENVIRONMENT,
+                Unavailable,
+                Reason::SHELL_ENVIRONMENT_PROBE_NOT_APPLICABLE,
+                "Only macOS iTerm2, WezTerm and Herdr launches prepare the shell environment this way.",
+                "No action is needed.",
+            );
+        }
         ProbeContext::NotRequested => {
             return Check::new(
                 CheckId::SHELL_ENVIRONMENT,
@@ -253,6 +265,15 @@ pub(super) fn shell_environment_check(
                 Reason::SHELL_ENVIRONMENT_PROBE_CONTEXT_UNAVAILABLE,
                 "The terminal of this launch could not be determined from its records, so the preparation was not run.",
                 "Run doctor --provider PROVIDER --probe from the terminal you launch with.",
+            );
+        }
+        ProbeContext::Undecided => {
+            return Check::new(
+                CheckId::SHELL_ENVIRONMENT,
+                Unknown,
+                Reason::SHELL_ENVIRONMENT_PROBE_CONTEXT_UNAVAILABLE,
+                "The terminal_selection check named no terminal, so the preparation was not run.",
+                "Resolve the terminal_selection check, then run doctor --provider PROVIDER --probe again.",
             );
         }
         ProbeContext::Terminal(kind) if !kind.captures_shell_environment() => {
@@ -297,7 +318,7 @@ pub(super) fn shell_environment_check(
                 Unknown,
                 Reason::SHELL_ENVIRONMENT_PROBE_BUDGET_EXHAUSTED,
                 format!("The probe budget ({budget_ms} ms) ran out before the startup files finished; the result is inconclusive."),
-                "Run doctor again with fewer other probes, or start a launch and read its launch_stage.",
+                "Doctor's probe budget is shorter than a launch's limit; start a launch and read its launch_stage.",
             )
             .evidence(json!({"source": SOURCE, "terminal": kind, "elapsed_ms": elapsed.as_millis(),
                 "budget_ms": budget_ms, "reason": reason, "exit_code": exit_code, "signal": signal}))
@@ -965,12 +986,20 @@ mod tests {
         let row = probe(ProbeContext::NotRequested, None);
         assert_eq!(row["reason_code"], "shell_environment_probe_not_requested");
         assert_eq!(row["ran"], false);
-        let row = probe(ProbeContext::Unknown, None);
-        assert_eq!(
-            row["reason_code"],
-            "shell_environment_probe_context_unavailable"
-        );
-        assert_eq!(row["ran"], false);
+        // Off macOS the platform alone decides, whatever the records or selection state.
+        for context in [ProbeContext::Unknown, ProbeContext::Undecided] {
+            let row = probe(context, None);
+            assert_eq!(
+                row["reason_code"],
+                if cfg!(target_os = "macos") {
+                    "shell_environment_probe_context_unavailable"
+                } else {
+                    "shell_environment_probe_not_applicable"
+                },
+                "{context:?}"
+            );
+            assert_eq!(row["ran"], false);
+        }
         let row = probe(ProbeContext::Terminal(TerminalKind::Ghostty), None);
         assert_eq!(row["reason_code"], "shell_environment_probe_not_applicable");
         assert_eq!(row["ran"], false);
@@ -1026,6 +1055,20 @@ mod tests {
             row["reason_code"],
             "shell_environment_probe_budget_exhausted"
         );
+        // No doctor run has a launch's limit, so the advice is a launch, not another doctor run.
+        assert_eq!(
+            row["next_action"],
+            "Doctor's probe budget is shorter than a launch's limit; start a launch and read its launch_stage."
+        );
+        // A provider report without a terminal points at its own selection, not at records.
+        let row = probe(ProbeContext::Undecided, None);
+        assert_eq!(
+            [&row["detail"], &row["next_action"]],
+            [
+                "The terminal_selection check named no terminal, so the preparation was not run.",
+                "Resolve the terminal_selection check, then run doctor --provider PROVIDER --probe again."
+            ]
+        );
         let row = failed(FailureReason::LaunchBudgetExhausted, Duration::ZERO);
         assert_eq!(
             row["reason_code"],
@@ -1033,6 +1076,16 @@ mod tests {
         );
         let row = failed(FailureReason::CaptureTimeout, LIMIT);
         assert_eq!(row["reason_code"], "shell_environment_failed");
+    }
+
+    // Doctor's shared deadline leaves its capture less than a launch's limit, so a capture
+    // timeout in doctor is never conclusive.
+    #[test]
+    fn doctor_never_gives_the_capture_a_launchs_limit() {
+        use crate::native::process_env::PROBE_TIMEOUT;
+        use crate::native::terminal::shell_environment_budget::{HANDOFF_RESERVE, capture_budget};
+        let start = Instant::now();
+        assert!(capture_budget(start, start + PROBE_TIMEOUT + HANDOFF_RESERVE) < LIMIT);
     }
 
     // A timeout is conclusive only when the probe had a launch's full 10 s limit.

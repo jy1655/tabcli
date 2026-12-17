@@ -565,7 +565,11 @@ fn doctor_probe_has_no_terminal_context_after_close_of_an_unstated_kind() {
     );
     assert_eq!(
         reason(&report["checks"], "shell_environment"),
-        "shell_environment_probe_context_unavailable"
+        if cfg!(target_os = "macos") {
+            "shell_environment_probe_context_unavailable"
+        } else {
+            "shell_environment_probe_not_applicable"
+        }
     );
 }
 

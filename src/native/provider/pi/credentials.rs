@@ -49,7 +49,7 @@ pub(super) fn credential_diagnosis(
     // Pi 1.0.0's resolver can prefer a raw model id on another provider even when
     // the prefix is known. Let Pi confirm the prefix, without refreshing or a turn;
     // never duplicate its catalog or infer a provider from an unqualified name.
-    // Both commands share this budget, inside self-test's five-second doctor budget.
+    // Both commands share this three-second limit within doctor's remaining probe budget.
     let deadline = context
         .deadline
         .min(Instant::now() + Duration::from_secs(3));

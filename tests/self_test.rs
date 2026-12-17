@@ -20,7 +20,13 @@ fn self_test_help_explicitly_describes_real_calls_and_terminals() {
     assert!(lower.contains("opens a real terminal"));
     assert!(lower.contains("ordinary state root with its settings and consent records"));
     assert!(lower.contains("closes only the session it creates"));
-    for effect in ["launches_provider", "closes_surface", "model_calls"] {
+    // A Pi result timeout runs `doctor SESSION --probe`.
+    for effect in [
+        "launches_provider",
+        "closes_surface",
+        "model_calls",
+        "provider_probes",
+    ] {
         assert!(page.contains(&format!("\n  {effect}\n")), "{effect}");
     }
     assert!(page.contains("Full help: tabcli --help."));
