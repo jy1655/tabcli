@@ -254,6 +254,32 @@ fn constructor_function_values_cannot_bypass_the_policy() {
 }
 
 #[test]
+fn qualified_and_imported_constructors_cannot_bypass_the_policy() {
+    for source in [
+        r#"fn f() { <std::process::Command>::new("bad"); }"#,
+        "fn f() { let build = <Command>::new; }",
+    ] {
+        assert_eq!(inspect(source).found, ["f"], "{source}");
+    }
+    for source in [
+        "use crate::native::provider_process as pp; fn f() { pp::command(); }",
+        "use crate::native::provider_process::command; fn f() { command(); }",
+        "use super::provider_process::{self as pp}; fn f() { pp::version_command(); }",
+        "use crate::native::provider_process::{version_command as build}; fn f() { build(); }",
+        "use crate::native::provider_process::*; fn f() { command(); }",
+        "fn f() { use crate::native::{provider_process as pp}; pp::command(); }",
+    ] {
+        assert!(
+            !inspect(source).provider_constructors.is_empty(),
+            "{source}"
+        );
+    }
+    let other_items =
+        "use crate::native::provider_process::{ProviderProcessTree, configure_process_tree};";
+    assert!(inspect(other_items).provider_constructors.is_empty());
+}
+
+#[test]
 fn module_declarations_determine_test_exclusions_not_file_names() {
     let root = tempfile::tempdir().unwrap();
     let main = root.path().join("main.rs");

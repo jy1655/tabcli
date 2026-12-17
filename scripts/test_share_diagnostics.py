@@ -318,6 +318,13 @@ class ShareDiagnosticsTests(unittest.TestCase):
         self.assertEqual(self.parse(source)["summary"]["session_entries"]["items"],
                          source["session_entries"])
 
+    def test_launch_host_entries_keep_their_stage_and_source(self):
+        source = timeline()
+        source["session_entries"] = [{"stage": "launch_host", "source": "launch-host.json",
+                                      "record_state": "observed"}]
+        self.assertEqual(self.parse(source)["summary"]["session_entries"]["items"],
+                         source["session_entries"])
+
     def test_question_qualifiers_preserve_only_exact_request_and_session_categories(self):
         for render in (share.request, share.session):
             for value in ("incomplete", "unreadable"):

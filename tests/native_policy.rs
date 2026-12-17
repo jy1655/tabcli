@@ -293,10 +293,38 @@ fn release_publication_requires_repository_immutable_releases() {
         guard < publish,
         "immutable-release preflight runs after publish"
     );
-    assert!(guard_step.contains("repos/${GH_REPO}/immutable-releases"));
-    assert!(guard_step.contains(".enabled == true"));
-    assert!(guard_step.contains("GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}"));
-    assert!(!guard_step.contains("GH_TOKEN: ${{ github.token }}"));
+    assert!(immutable_release_gate(guard_step));
+    for fallback in GITHUB_TOKEN_FALLBACKS {
+        assert!(
+            !immutable_release_gate(&with_token_fallback(guard_step, fallback)),
+            "{fallback}"
+        );
+    }
+}
+
+/// The gate asks the API with the read token and can never fall back to `github.token`.
+fn immutable_release_gate(step: &str) -> bool {
+    step.contains("repos/${GH_REPO}/immutable-releases")
+        && step.contains(".enabled == true")
+        && step.contains("GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}")
+        && !step.contains("GH_TOKEN: ${{ github.token }}")
+}
+
+const GITHUB_TOKEN_FALLBACKS: [&str; 3] = [
+    "${{ github.token }}",
+    "${{github.token}}",
+    "${{ github['token'] }}",
+];
+
+/// The gate step with a second binding that holds `github.token` in the given spelling.
+fn with_token_fallback(step: &str, spelling: &str) -> String {
+    let binding = "GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}\n";
+    assert_eq!(step.matches(binding).count(), 1);
+    step.replacen(
+        binding,
+        &format!("{binding}          FALLBACK_TOKEN: {spelling}\n"),
+        1,
+    )
 }
 
 fn release_workflow_job<'a>(workflow: &'a str, job: &str) -> &'a str {
@@ -425,10 +453,13 @@ fn release_stops_before_building_when_immutable_releases_cannot_be_confirmed() {
         .expect("release validation has no early immutable-release gate");
     let gate_step = &validate[gate..];
 
-    assert!(gate_step.contains("repos/${GH_REPO}/immutable-releases"));
-    assert!(gate_step.contains(".enabled == true"));
-    assert!(gate_step.contains("GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}"));
-    assert!(!gate_step.contains("GH_TOKEN: ${{ github.token }}"));
+    assert!(immutable_release_gate(gate_step));
+    for fallback in GITHUB_TOKEN_FALLBACKS {
+        assert!(
+            !immutable_release_gate(&with_token_fallback(gate_step, fallback)),
+            "{fallback}"
+        );
+    }
     assert!(
         release_workflow_job(&workflow, "test").contains("\n    needs: validate\n"),
         "tests must not spend runners before the gate has passed"
@@ -966,6 +997,41 @@ fn release_checks_the_windows_text_members_before_publication() {
             "    needs: [validate, build, integrations]\n".to_owned(),
         ),
         ("publish", runs_on, format!("    if: always()\n{runs_on}")),
+        ("publish", runs_on, format!("    'if': always()\n{runs_on}")),
+        ("publish", runs_on, format!("    \"if\" : always()\n{runs_on}")),
+        ("publish", runs_on, format!("    if : always()\n{runs_on}")),
+        ("publish", runs_on, format!("    ? if\n    : always()\n{runs_on}")),
+        ("publish", runs_on, format!("    'continue-on-error': true\n{runs_on}")),
+        (
+            "publish",
+            "ref: ${{ needs.validate.outputs.commit }}",
+            "ref: ${{ github . sha }}".to_owned(),
+        ),
+        (
+            "publish",
+            "ref: ${{ needs.validate.outputs.commit }}",
+            "ref: ${{ github['sha'] }}".to_owned(),
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - run: git checkout \"$GITHUB_SHA\"\n".to_owned(),
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - uses: 'actions/checkout@fixture'\n".to_owned(),
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - uses:  actions/checkout@fixture\n".to_owned(),
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - run: python3 scripts/./verify_windows_archive_text.py\n".to_owned(),
+        ),
         (
             "publish",
             "    steps:\n",
@@ -981,30 +1047,61 @@ fn release_checks_the_windows_text_members_before_publication() {
     }
 }
 
-#[test]
-fn release_rehearsal_never_publishes() {
-    let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
-    assert!(workflow.contains("\n  workflow_dispatch:\n"));
-
+/// Whether a rehearsal (`workflow_dispatch`) of `workflow` can reach no release write.
+fn release_rehearsal_cannot_publish(workflow: &str) -> bool {
     let release_steps = workflow
         .split("\n      - ")
         .filter(|step| step.contains("gh release create") || step.contains("gh release edit"))
         .collect::<Vec<_>>();
-    assert_eq!(release_steps.len(), 2);
-    for step in release_steps {
-        assert!(
-            step.contains("\n        if: github.event_name == 'push'\n"),
-            "a rehearsal could reach: {step}"
-        );
-    }
-
     // Only a rehearsal may continue without the immutable-release token.
-    for tolerated in workflow.match_indices("exit 0") {
-        let before = &workflow[..tolerated.0];
-        let condition = before
+    let tolerated_only_in_rehearsal = workflow.match_indices("exit 0").all(|(index, _)| {
+        let before = &workflow[..index];
+        before
             .rfind("if [ \"$GITHUB_EVENT_NAME\" = \"workflow_dispatch\" ]; then")
-            .expect("a missing token is tolerated outside a rehearsal");
-        assert!(!before[condition..].contains("\n            fi\n"));
+            .is_some_and(|condition| !before[condition..].contains("\n            fi\n"))
+    });
+    release_steps.len() == 2
+        && release_steps
+            .iter()
+            .all(|step| step.contains("\n        if: github.event_name == 'push'\n"))
+        && tolerated_only_in_rehearsal
+}
+
+#[test]
+fn release_rehearsal_never_publishes() {
+    let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
+    assert!(workflow.contains("\n  workflow_dispatch:\n"));
+    assert!(release_rehearsal_cannot_publish(&workflow));
+
+    // A failed token check that ends with a bare `exit` passes with the status of `echo`.
+    let failed_check = "is not configured.\"\n            exit 1\n";
+    for (job, old, new) in [
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - run: gh  release create \"$RELEASE_TAG\" dist/*\n",
+        ),
+        (
+            "publish",
+            "    steps:\n",
+            "    steps:\n      - run: gh release upload \"$RELEASE_TAG\" dist/*\n",
+        ),
+        (
+            "publish",
+            failed_check,
+            "is not configured.\"\n            exit\n",
+        ),
+        (
+            "validate",
+            failed_check,
+            "is not configured.\"\n            exit\n",
+        ),
+    ] {
+        let mutated = mutate_release_job(&workflow, job, old, new);
+        assert!(
+            !release_rehearsal_cannot_publish(&mutated),
+            "{job}: {new:?}"
+        );
     }
 }
 
@@ -1018,9 +1115,30 @@ fn release_artifact_job_is_isolated_from_mutable_terminal_app_installs() {
         "artifact build must wait for the isolated release test job"
     );
     assert!(
-        !build_job.contains("brew install --cask"),
+        release_build_skips_mutable_installs(build_job),
         "mutable terminal app installers must not run in the artifact-producing job"
     );
+    let build = "      - shell: pwsh\n";
+    for install in [
+        "brew install iterm2 --cask",
+        "brew reinstall --cask iterm2",
+        "brew  install --cask iterm2",
+    ] {
+        let mutated = mutate_release_job(
+            &workflow,
+            "build",
+            build,
+            &format!("      - run: {install}\n{build}"),
+        );
+        assert!(
+            !release_build_skips_mutable_installs(release_workflow_job(&mutated, "build")),
+            "{install}"
+        );
+    }
+}
+
+fn release_build_skips_mutable_installs(build_job: &str) -> bool {
+    !build_job.contains("brew install --cask")
 }
 
 fn workflow_step_script(workflow: &str, marker: &str) -> String {

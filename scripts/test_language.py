@@ -51,6 +51,20 @@ class LanguageTest(unittest.TestCase):
                 self.assertIn(name + ":1:", self.run_lint().stderr)
                 path.unlink()
 
+    def test_text_after_a_form_feed_keeps_its_line(self):
+        self.write("notes.yaml", '# page\x0cbreak\n"c": "\ud55c"\n')
+        reported = self.run_lint().stderr
+        self.assertIn("notes.yaml:2:", reported)
+        self.assertNotIn("notes.yaml:3:", reported)
+        self.allow_path(subject.POLICY)
+        self.policy["allowed_lines"].append({"path": "notes.yaml",
+                                              "text": '"b": "\\uae00", "c": "\ud55c"',
+                                              "reason": "Unicode input fixture."})
+        self.save_policy()
+        self.write("notes.yaml", '# page\x0cbreak\n"b": "\\uae00", "c": "\ud55c"\n')
+        result = self.run_lint()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_ascii_prose_punctuation_and_emoji_pass(self):
         self.write("README.md", "English text \u2014 next \u2192 done \u2713 \U0001f642\ufe0f\n")
         result = self.run_lint()

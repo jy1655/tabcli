@@ -310,6 +310,17 @@ fn unicode_notices_require_both_nonempty_licence_texts() {
 }
 
 #[test]
+fn unicode_licence_text_follows_the_licence_used_not_the_crate_name() {
+    let lock = "[[package]]\nname = 'other-crate'\nversion = '1.0.0'\n";
+    let metadata = "## other-crate 1.0.0\nDeclared licence: (MIT OR Apache-2.0) AND Unicode-3.0\nLicence used: MIT AND Unicode-3.0\nRepository: https://example.com/other-crate\n";
+    let mit = "Text source: LICENSE-MIT\n```text\nMIT text\n```\n";
+    let unicode = "Text source: LICENSE-UNICODE\n```text\nUnicode text\n```\n";
+    assert!(check_notices(lock, &format!("{metadata}{mit}{unicode}")).is_ok());
+    assert!(check_notices(lock, &format!("{metadata}{mit}")).is_err());
+    assert!(check_notices(lock, &format!("{metadata}{unicode}")).is_err());
+}
+
+#[test]
 fn notice_updates_are_refused_in_ci() {
     assert!(!update_requested(false, false).unwrap());
     assert!(!update_requested(false, true).unwrap());
