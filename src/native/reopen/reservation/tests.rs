@@ -30,6 +30,7 @@ use crate::native::{
 };
 use agent_bridge::{FirstPartyCli, process_is_alive};
 use anyhow::bail;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
@@ -288,8 +289,9 @@ fn creation_binds_both_sessions_or_releases_the_source_reservation() {
             )?;
             created_directory = Some(created.directory.clone());
             if failure == Some("consent") {
-                // The consent record is written inside create, before the provenance and
-                // the marker; an unwritable record releases the reservation (#202 review).
+                // The consent record is written after the source is reserved and before
+                // provenance is recorded and the marker is finalized. A failed consent write
+                // releases the reservation.
                 fs::create_dir(created.directory.join("workspace-consent.json"))?;
                 let assessment = consent::assess(root.path(), root.path())?;
                 session_start::record_consent(&created, Some(&assessment))?;
@@ -615,6 +617,141 @@ fn reopen_marker_is_released_when_the_new_session_is_never_created() {
     let claim = Reservation::claim(&source, id, REOPEN_TEST_CONVERSATION).unwrap();
     claim.finalize("session-reopennew2").unwrap();
     assert!(source.join(REOPEN_MARKER_FILE).is_file());
+}
+
+#[test]
+fn a_marker_write_that_fails_after_creating_the_file_leaves_the_source_reopenable() {
+    use crate::native::session::primitives::with_fault_at;
+    for label in [
+        "writing a private record's permissions and content",
+        "syncing a private record",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let id = "session-unwritten-marker";
+        let directory = write_closed_reopen_source(
+            root.path(),
+            id,
+            "claude",
+            Some(REOPEN_TEST_CONVERSATION),
+            true,
+        );
+        let source = inspect_reopen_source(&directory, id).unwrap();
+        let before = snapshot_directory(&directory);
+        let Err(error) = with_fault_at(label, || {
+            create_reopened_session(&directory, id, &source, || bail!("creation started"))
+        }) else {
+            panic!("{label}: the reopen must fail");
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!("injected fault before {label}")),
+            "{text}"
+        );
+        assert!(!text.contains("creation started"), "{text}");
+        assert_eq!(snapshot_directory(&directory), before, "{label}");
+        let source = inspect_reopen_source(&directory, id).unwrap();
+        Reservation::claim(&directory, id, &source.provider_session_id)
+            .unwrap()
+            .finalize("session-retried-child")
+            .unwrap();
+        let marker: ReopenMarker = Reader::open_unchecked(&directory)
+            .record(CoreRecord::ReopenMarker)
+            .json()
+            .unwrap();
+        assert_eq!(marker.reopened_by.as_deref(), Some("session-retried-child"));
+    }
+}
+
+#[test]
+fn an_incomplete_marker_that_cannot_be_removed_is_reported_and_kept() {
+    use crate::native::session::primitives::{with_fault_budget, with_sync_failure};
+    let mut kept = 0;
+    for budget in 0.. {
+        let root = tempfile::tempdir().unwrap();
+        let id = "session-kept-marker";
+        let directory = write_closed_reopen_source(
+            root.path(),
+            id,
+            "claude",
+            Some(REOPEN_TEST_CONVERSATION),
+            true,
+        );
+        let source = inspect_reopen_source(&directory, id).unwrap();
+        // Every boundary after the budget fails, the marker's removal included.
+        let result = with_fault_budget(budget, || {
+            Reservation::claim(&directory, id, &source.provider_session_id)
+        });
+        let Err(error) = result else {
+            break;
+        };
+        let text = format!("{error:#}");
+        if directory.join(REOPEN_MARKER_FILE).exists() {
+            assert!(
+                text.contains("the incomplete reopen marker could not be removed"),
+                "{text}"
+            );
+            assert_eq!(
+                reopen_refusal_gate(&error),
+                Some(ReopenGate::AlreadyReopened)
+            );
+            kept += 1;
+        }
+    }
+    assert!(kept > 0);
+
+    // A directory that cannot be synced fails the marker's write and then its removal's sync.
+    let root = tempfile::tempdir().unwrap();
+    let id = "session-unsynced-marker";
+    let directory = write_closed_reopen_source(
+        root.path(),
+        id,
+        "claude",
+        Some(REOPEN_TEST_CONVERSATION),
+        true,
+    );
+    let source = inspect_reopen_source(&directory, id).unwrap();
+    let error = with_sync_failure(&directory, || {
+        Reservation::claim(&directory, id, &source.provider_session_id)
+    })
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(
+            "the incomplete reopen marker was removed, but its removal could not be made durable"
+        ),
+        "{error:#}"
+    );
+    assert!(!directory.join(REOPEN_MARKER_FILE).exists());
+}
+
+#[test]
+fn a_marker_that_another_writer_created_first_is_never_removed() {
+    use crate::native::session::primitives::with_step_at;
+    let root = tempfile::tempdir().unwrap();
+    let id = "session-competing-marker";
+    let directory = write_closed_reopen_source(
+        root.path(),
+        id,
+        "claude",
+        Some(REOPEN_TEST_CONVERSATION),
+        true,
+    );
+    let source = inspect_reopen_source(&directory, id).unwrap();
+    let path = directory.join(REOPEN_MARKER_FILE);
+    let competing =
+        b"{\"schema\":1,\"claim\":\"other\",\"provider_session_id\":\"p\",\"created_unix_ms\":1}";
+    let step_path = path.clone();
+    let Err(error) = with_step_at(
+        "creating a private record file",
+        move || fs::write(&step_path, competing).unwrap(),
+        || create_reopened_session(&directory, id, &source, || bail!("creation started")),
+    ) else {
+        panic!("the reopen must fail");
+    };
+    assert_eq!(
+        reopen_refusal_gate(&error),
+        Some(ReopenGate::AlreadyReopened)
+    );
+    assert_eq!(fs::read(&path).unwrap(), competing);
 }
 
 #[test]
@@ -1220,6 +1357,75 @@ fn resumed_session_launch_passes_the_official_resume_plan_and_no_policy_the_requ
     assert!(directory.join("initial-prompt.txt").is_file());
 }
 
+#[test]
+fn reopen_inspection_decodes_each_recorded_result_once() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "session-reopenreads";
+    let source = write_closed_reopen_source(
+        root.path(),
+        id,
+        "claude",
+        Some(REOPEN_TEST_CONVERSATION),
+        true,
+    );
+    let events = source.join("events");
+    let event = |name: &str, turn: &str| {
+        fs::write(
+            events.join(name),
+            serde_json::json!({
+                "provider": "claude",
+                "message": "earlier answer",
+                "provider_session_id": REOPEN_TEST_CONVERSATION,
+                "turn_id": turn,
+                "created_unix_ms": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    // Two receipts name one result, and a legacy result has no receipt.
+    event("event-1-1.json", "turn-0");
+    event("event-2-2.json", "turn-legacy");
+    fs::create_dir_all(source.join("requests")).unwrap();
+    for (claim, request) in [("1-1-1", "request-older"), ("1-1-2", "request-again")] {
+        write_json_atomic(
+            &source.join("requests").join(format!("{claim}.json")),
+            &requests::Receipt {
+                schema: 1,
+                request_id: request.to_owned(),
+                claim_token: claim.to_owned(),
+                event_file: "event-1-1.json".to_owned(),
+                created_unix_ms: Some(1),
+                source: None,
+                context_sources: Vec::new(),
+            },
+        )
+        .unwrap();
+    }
+    let decodes = || EVENT_DECODES.with(|decodes| std::mem::take(&mut *decodes.borrow_mut()));
+    decodes();
+    let resolved = inspect_reopen_source(&source, id).unwrap();
+    let mut decoded = decodes();
+    decoded.sort();
+    let recorded = Reader::open_unchecked(&source).events().unwrap();
+    let newest = recorded.last().unwrap().file_name().unwrap().to_owned();
+    let mut recorded = recorded;
+    recorded.sort();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(decoded, recorded);
+    assert_eq!(resolved.event_id, newest.to_str().unwrap());
+
+    // A damaged result that nothing names is still decoded, and refuses the reopen.
+    fs::write(events.join("event-9-9.json"), "").unwrap();
+    let error = inspect_reopen_source(&source, id).unwrap_err();
+    assert_eq!(
+        reopen_refusal_gate(&error),
+        Some(ReopenGate::RequestUnresolved),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("event-9-9.json"), "{error:#}");
+}
+
 // A receipt whose recorded result exists but cannot be read, or belongs to another provider,
 // resolves nothing, however healthy the latest identity-bearing event is.
 #[test]
@@ -1251,7 +1457,7 @@ fn reopen_refuses_receipts_whose_recorded_result_is_empty_malformed_or_foreign()
     )
     .unwrap();
     let (latest_event, latest_identity) =
-        latest_provider_event_identity(&source, FirstPartyCli::Claude, id)
+        latest_provider_event_identity(&source, FirstPartyCli::Claude, id, HashMap::new())
             .unwrap()
             .unwrap();
     assert_ne!(latest_event, older_event);
@@ -1361,7 +1567,9 @@ fn reopen_refuses_receipts_whose_recorded_result_is_empty_malformed_or_foreign()
             format!("{error:#}").contains("event-0-0.json"),
             "{label}: {error:#}"
         );
-        let error = latest_provider_event_identity(&source, FirstPartyCli::Claude, id).unwrap_err();
+        let error =
+            latest_provider_event_identity(&source, FirstPartyCli::Claude, id, HashMap::new())
+                .unwrap_err();
         assert_eq!(
             reopen_refusal_gate(&error),
             Some(ReopenGate::RequestUnresolved),

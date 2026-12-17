@@ -1,7 +1,9 @@
 //! Reopen's exclusive source reservation and launch-refusal settlement.
 //! A finalized marker is consumed until the refused provider is proven gone; queries only observe.
 use super::gate::{ReopenGate, reopen_refusal, reopen_refusal_gate};
-use crate::native::session::primitives::{unix_ms, valid_session_id};
+use crate::native::session::primitives::{
+    RemovalFailure, create_private, fill_private, remove_file_durably, unix_ms, valid_session_id,
+};
 use crate::native::session::schema::{ProviderProcessRecord, RecordedReopenRefusal, ReopenMarker};
 use crate::native::session::turn::TURN_CLAIM_SEQUENCE;
 use crate::native::session::{
@@ -723,15 +725,29 @@ impl Reservation {
             reopened_by: None,
             created_unix_ms: unix_ms(),
         };
+        let bytes = serde_json::to_vec_pretty(&marker)?;
         preparation_budget::before("writing the reopen marker")?;
-        session::RecordStore::at(&path)
-            .write_private(&serde_json::to_vec_pretty(&marker)?)
-            .map_err(|error| {
-                reopen_refusal(
-                    ReopenGate::AlreadyReopened,
-                    format!("could not claim session {id} for reopen: {error:#}"),
-                )
-            })?;
+        let refuse = |error: anyhow::Error| {
+            reopen_refusal(
+                ReopenGate::AlreadyReopened,
+                format!("could not claim session {id} for reopen: {error:#}"),
+            )
+        };
+        let created = create_private(&path).map_err(refuse)?;
+        if let Err(error) = fill_private(created, &path, &bytes) {
+            // This attempt created the file and still holds the source lock, so the
+            // incomplete marker is its own; left behind, it would consume the source.
+            let error = match remove_file_durably(&path) {
+                Ok(()) => error,
+                Err(RemovalFailure::NotRemoved(removal)) => error.context(format!(
+                    "the incomplete reopen marker could not be removed: {removal:#}"
+                )),
+                Err(RemovalFailure::NotDurable(removal)) => error.context(format!(
+                    "the incomplete reopen marker was removed, but its removal could not be made durable: {removal:#}"
+                )),
+            };
+            return Err(refuse(error));
+        }
         Ok(Reservation {
             path,
             claim,

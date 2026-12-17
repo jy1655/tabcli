@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -541,7 +542,11 @@ fn inspect_reopen_manifest(
     // Every receipt must resolve to a readable, well-formed event of this provider. A
     // receipt whose event is missing, empty, malformed, or from another provider cannot
     // prove what that request delivered, whatever the latest event says.
+    let mut decoded = HashMap::new();
     for receipt in &index.receipts {
+        if decoded.contains_key(&receipt.event_file) {
+            continue;
+        }
         let event = Reader::open_unchecked(directory).event(&receipt.event_file);
         if !event.is_regular_file()? {
             return Err(reopen_refusal(
@@ -552,7 +557,7 @@ fn inspect_reopen_manifest(
                 ),
             ));
         }
-        let event = event.json_with(session::record::event).map_err(|error| {
+        let event = decode_event(&event).map_err(|error| {
             reopen_refusal(
                 ReopenGate::RequestUnresolved,
                 format!(
@@ -573,9 +578,10 @@ fn inspect_reopen_manifest(
                 ),
             ));
         }
+        decoded.insert(receipt.event_file.clone(), event.provider_session_id);
     }
     let (event_id, provider_session_id) =
-        latest_provider_event_identity(directory, provider, id)?.ok_or_else(|| {
+        latest_provider_event_identity(directory, provider, id, decoded)?.ok_or_else(|| {
             reopen_refusal(
                 ReopenGate::SourceIdentityMissing,
                 format!(
@@ -593,31 +599,41 @@ fn inspect_reopen_manifest(
 }
 
 // Read every event, including legacy and older events: any unreadable outcome refuses
-// as request-unresolved even without a receipt pointing at it.
+// as request-unresolved even without a receipt pointing at it. `decoded` holds the provider
+// session ids of the events the receipt check already decoded, which are all of this
+// provider, by file name; this inspection decodes each event file once.
 fn latest_provider_event_identity(
     directory: &Path,
     provider: FirstPartyCli,
     id: &str,
+    mut decoded: HashMap<String, Option<String>>,
 ) -> Result<Option<(String, String)>> {
     let mut newest = None;
     for path in Reader::open_unchecked(directory).events()? {
-        let event: SessionEvent = session::CoreRecordReader::at(&path)
-            .json_with(session::record::event)
-            .map_err(|error| {
-                reopen_refusal(
-                    ReopenGate::RequestUnresolved,
-                    format!(
-                        "session {id} has a recorded result {} that cannot be read: {error:#}",
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or_default()
-                    ),
-                )
-            })?;
-        if event.provider != provider.as_str() {
-            continue;
-        }
-        if let Some(provider_session_id) = event.provider_session_id
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let provider_session_id = match decoded.remove(name) {
+            Some(provider_session_id) => provider_session_id,
+            None => {
+                let event = decode_event(&session::CoreRecordReader::at(&path)).map_err(
+                    |error| {
+                        reopen_refusal(
+                            ReopenGate::RequestUnresolved,
+                            format!(
+                                "session {id} has a recorded result {name} that cannot be read: {error:#}"
+                            ),
+                        )
+                    },
+                )?;
+                if event.provider != provider.as_str() {
+                    continue;
+                }
+                event.provider_session_id
+            }
+        };
+        if let Some(provider_session_id) = provider_session_id
             && !provider_session_id.trim().is_empty()
         {
             let event_id = path
@@ -629,6 +645,18 @@ fn latest_provider_event_identity(
         }
     }
     Ok(newest)
+}
+
+fn decode_event(event: &session::CoreRecordReader) -> Result<SessionEvent> {
+    #[cfg(test)]
+    EVENT_DECODES.with(|decodes| decodes.borrow_mut().push(event.path().to_owned()));
+    event.json_with(session::record::event)
+}
+
+#[cfg(test)]
+thread_local! {
+    // The event files this thread's reopen inspections decoded, in order.
+    static EVENT_DECODES: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) fn read_resumed_from(directory: &Path) -> Result<Option<ResumedFrom>> {
