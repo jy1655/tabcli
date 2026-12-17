@@ -47,21 +47,22 @@ impl CompletionWatcher for Watcher {
         let flag = stopping.clone();
         let handle = thread::Builder::new()
             .name("agent-bridge-codex-transcript".into())
-            .spawn(move || {
-                let mut observer = Observer::default();
-                loop {
-                    let drain = flag.load(Ordering::Acquire);
-                    observer.poll(&directory, drain);
-                    if drain {
-                        break;
-                    }
-                    thread::park_timeout(POLL_INTERVAL);
-                }
-            })?;
+            .spawn(move || run(&directory, &flag, || thread::park_timeout(POLL_INTERVAL)))?;
         Ok(Box::new(Active {
             stopping,
             handle: Some(handle),
         }))
+    }
+}
+fn run(directory: &Path, stopping: &AtomicBool, mut wait: impl FnMut()) {
+    let mut observer = Observer::default();
+    loop {
+        let drain = stopping.load(Ordering::Acquire);
+        observer.poll(directory, drain);
+        if drain {
+            break;
+        }
+        wait();
     }
 }
 impl Active {
