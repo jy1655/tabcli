@@ -83,8 +83,8 @@
   adapter's error only in the next round, once that round again found no result and no ended
   session and the Claim is still current and unbound; the Claim, the receipt and the status stay
   as they are. Without a lock, a result whose commit is under way between that round's event
-  read and its Claim read can still be reported as the sign-in error; with hooks injected a turn
-  binds before it completes, so that needs a turn run without a binding. A failed or refused
+  read and its Claim read can still be reported as the sign-in error; that needs a
+  turn that completed without a binding, whether or not its hooks were injected. A failed or refused
   read and any other screen change nothing. Nothing outlives the command. `--detach`, `wait`
   and `result --wait` read records only and do not run it.
 - `created_unix_ms` of a receipt and of an event is optional only when a record is read,

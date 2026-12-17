@@ -178,10 +178,13 @@ pub(super) fn run_with(
                 return Some(anyhow::Error::msg(message));
             }
             let now = Instant::now();
-            if now < due || now >= began + observation.until || !unbound() {
+            if now < due || now >= began + observation.until {
                 return None;
             }
             due = now + observation.every;
+            if !unbound() {
+                return None;
+            }
             let screen = checks.screen(&screen_context, timing.deadline.min(now + SCREEN_READ_LIMIT));
             seen = screen.ok().as_deref().and_then(observation.stalled);
             None

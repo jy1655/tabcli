@@ -1230,8 +1230,14 @@ fn wait_for_event_for_turn_until(
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         running_wait_owner(directory)?;
         // After the result and the session's end were looked for in this round.
+        let asked = Instant::now();
         if let Some(error) = early_end() {
             return Err(error);
+        }
+        // The question took the rest of the time: look at the records once more before the
+        // deadline decides.
+        if asked < deadline && Instant::now() >= deadline {
+            continue;
         }
         let remaining = deadline
             .checked_duration_since(Instant::now())

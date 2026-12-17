@@ -669,6 +669,8 @@ const SIGN_IN_HERDR: &str =
 const COMPOSER: &str = "› Ask Codex to do anything\n\n  gpt-6.2-astra high · ~/ws\n";
 // Longer than the wait's 200 ms between rounds, so that the interval decides when a look is due.
 const LOOK: Duration = Duration::from_millis(250);
+// Not the first delay, so that a test tells the two apart.
+const EVERY: Duration = Duration::from_millis(500);
 
 /// Each read's directory, session id, surface, deadline and start.
 type Reads = std::rc::Rc<
@@ -683,7 +685,7 @@ type Reads = std::rc::Rc<
     >,
 >;
 
-/// A Codex session on a `kind` surface whose looks are due every `LOOK` from `LOOK` until
+/// A Codex session on a `kind` surface whose looks are due every `EVERY` from `LOOK` until
 /// `until`, whose screen is `screen`, and the reads that reached it.
 fn signed_out_fixture(
     kind: &str,
@@ -698,7 +700,7 @@ fn signed_out_fixture(
     let seen = reads.clone();
     *f.checks.initial_wait.borrow_mut() =
         Some(crate::native::delivery::test_support::InitialWaitFake {
-            times: (LOOK, LOOK, until),
+            times: (LOOK, EVERY, until),
             screen: Box::new(move |context, deadline| {
                 seen.borrow_mut().push((
                     context.directory.to_owned(),
@@ -838,7 +840,7 @@ fn a_waiting_ask_ends_when_codex_shows_its_sign_in_menu_and_the_request_stays_pe
             assert!(read_deadline <= deadline.min(at + Duration::from_secs(2)));
             assert!(read_deadline >= at + Duration::from_millis(1500));
             assert!(at >= earliest, "{kind}: {:?}", earliest - at);
-            earliest = at + LOOK;
+            earliest = at + EVERY;
         }
         // Not failed and not released: Codex goes on with the prompt after a sign-in.
         assert_eq!(claim_token(f.store.directory()), token);
@@ -882,13 +884,17 @@ fn a_waiting_ask_reads_no_screen_once_codex_bound_the_turn() {
 #[test]
 fn looks_stop_at_the_declared_end_of_looking() {
     // An ordinary request that runs longer reads nothing more.
-    let until = LOOK * 4;
+    let until = LOOK * 8;
     let (f, reads) = signed_out_fixture("tmux", until, |_| Ok(COMPOSER.to_owned()));
     let claim = launched_claim(&f);
     let extra = ResultExtra::new();
     let started = Instant::now();
-    let error = run_launch_argument(&f, claim, &codex_run(&f, started + LOOK * 8, false, &extra))
-        .unwrap_err();
+    let error = run_launch_argument(
+        &f,
+        claim,
+        &codex_run(&f, started + LOOK * 14, false, &extra),
+    )
+    .unwrap_err();
     assert!(format!("{error:#}").contains("timed out"), "{error:#}");
     let reads = reads.borrow();
     assert!(reads.len() >= 2, "{}", reads.len());
@@ -922,6 +928,28 @@ fn a_result_published_while_codex_shows_the_menu_is_the_answer() {
         &codex_run(&f, Instant::now() + Duration::from_secs(20), false, &extra),
     )
     .unwrap();
+    assert_eq!(reads.borrow().len(), 1);
+}
+
+#[test]
+fn a_result_published_during_a_read_that_lasts_past_the_deadline_is_returned() {
+    let extra = ResultExtra::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), move |directory| {
+        let token = claim_token(directory);
+        turn::Report::for_claim(
+            &Store::open_unchecked(directory),
+            FirstPartyCli::Codex,
+            Some(&token),
+        )
+        .complete("answer", None, None)
+        .unwrap();
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        std::thread::sleep(Duration::from_millis(20));
+        anyhow::bail!("the terminal did not answer")
+    });
+    let claim = launched_claim(&f);
+    run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap();
     assert_eq!(reads.borrow().len(), 1);
 }
 
