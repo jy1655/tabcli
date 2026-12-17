@@ -5,9 +5,6 @@ use anyhow::Result;
 use super::{CloseOutcome, TerminalKind, TerminalSession};
 use crate::native::failure_kind::Unsupported;
 
-#[cfg(target_os = "linux")]
-const REFUSAL: &str = "visible terminal sessions are not yet supported on Linux";
-#[cfg(not(target_os = "linux"))]
 const REFUSAL: &str = "visible terminal sessions are not supported on this operating system";
 
 // A real platform capability gate, so the refusal carries the unsupported hint.
@@ -48,8 +45,8 @@ mod tests {
     use super::*;
     use crate::native::failure_kind::{FailureKind, classify};
 
-    // Compiled into every test build: Windows and macOS exercise the other-OS text,
-    // Linux its own; no CI target selects this module for another operating system.
+    // Compiled into every test build, so the text of another operating system is tested on
+    // every CI target, although none of them selects this module.
     #[test]
     fn every_refusal_keeps_its_text_and_is_unsupported() {
         let session = TerminalSession::new(TerminalKind::Iterm2, String::new());
