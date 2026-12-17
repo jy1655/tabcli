@@ -280,7 +280,7 @@ fn terminal_output_renders_controls_as_visible_text() {
 
 #[test]
 fn release_publication_requires_repository_immutable_releases() {
-    let workflow = include_str!("../.github/workflows/release.yml");
+    let workflow = include_str!("../.github/workflows/release.yml").replace("\r\n", "\n");
     let guard = workflow
         .find("- name: Require immutable releases before publication")
         .expect("release workflow has no immutable-release preflight");
@@ -307,12 +307,14 @@ fn immutable_release_gate(step: &str) -> bool {
     step.contains("repos/${GH_REPO}/immutable-releases")
         && step.contains(".enabled == true")
         && step.contains("GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}")
-        && !workflow_identifiers(&step.to_ascii_lowercase())
-            .any(|(name, after)| name == "github" && workflow_github_reads_token(after))
+        && !workflow_identifiers(&step.to_ascii_lowercase()).any(|(name, after)| {
+            name == "github_token" || name == "github" && workflow_github_reads_token(after)
+        })
 }
 
-const GITHUB_TOKEN_FALLBACKS: [&str; 3] = [
+const GITHUB_TOKEN_FALLBACKS: [&str; 4] = [
     "${{ github.token }}",
+    "${{ secrets.GITHUB_TOKEN }}",
     "${{github.token}}",
     "${{ github['token'] }}",
 ];

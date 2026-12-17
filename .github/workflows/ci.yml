@@ -9,10 +9,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request cancels the run of the older commit. Every other run has a
-# group of its own, so no run on main waits or is cancelled.
+# A newer push to a pull request cancels the first run of the older commit. Every other run,
+# including a rerun, has a group of its own, so no run on main and no rerun waits, is cancelled
+# or cancels the newest commit's run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -73,7 +74,8 @@ jobs:
       - name: Run serial tests with timing
         if: runner.os != 'Windows'
         # A hang fails here instead of at the 6-hour job limit; macOS took 7-11 minutes in
-        # December 2026. The recorder exits with Cargo's status.
+        # December 2026. The recorder keeps a failing Cargo status, and a capture failure after a
+        # passing run fails the step.
         timeout-minutes: 30
         env:
           TEST_TIMING_DIR: ${{ runner.temp }}/ci-test-timing

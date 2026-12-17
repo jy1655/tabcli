@@ -318,7 +318,8 @@ The formatting command in CI is `cargo fmt --all -- --check`; Clippy uses
 `cargo clippy --all-targets --all-features -- -D warnings`. Tests use the serial command above
 with `--no-fail-fast`, here and in the Release workflow, and a failing stable Rust runner does not
 cancel the others, so one run reports every failing test target on every runner. A newer push to
-a pull request cancels the CI run of its older commit; runs on the main branch are never cancelled.
+a pull request cancels the first CI run of its older commit; runs on the main branch and reruns
+are never cancelled and cancel nothing.
 On Windows a release rehearsal of `v0.4.27` to `v0.4.51` runs that tag's recorder and still stops
 at the first failing target; an earlier tag has no recorder and takes the workflow's command.
 Each serial test step has a `timeout-minutes` bound so that a hang fails in bounded time: 20

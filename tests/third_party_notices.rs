@@ -126,14 +126,13 @@ fn check_section(name: &str, lines: &[&str]) -> Result<()> {
     );
     ensure!(!sources.is_empty(), "missing licence text for {name}");
     if licence_used
-        .split(" AND ")
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
         .any(|licence| licence == "Unicode-3.0")
     {
+        // The generator writes the MIT text of such a section under one of these two names.
         ensure!(
             sources.contains("LICENSE-UNICODE")
-                && sources
-                    .iter()
-                    .any(|source| source.to_ascii_lowercase().contains("mit")),
+                && (sources.contains("LICENSE-MIT") || sources.contains("license-mit")),
             "{name} uses Unicode-3.0 and requires the LICENSE-UNICODE text beside its MIT text"
         );
     }
@@ -330,6 +329,20 @@ fn unicode_licence_text_follows_the_licence_used_not_the_crate_name() {
     assert!(check_notices(lock, &format!("{metadata}{unicode}")).is_err());
     let authors = "Text source: AUTHORS\n```text\nAuthor names\n```\n";
     assert!(check_notices(lock, &format!("{metadata}{authors}{unicode}")).is_err());
+    let limitations = "Text source: LIMITATIONS\n```text\nOther text\n```\n";
+    assert!(check_notices(lock, &format!("{metadata}{limitations}{unicode}")).is_err());
+    for name in ["other-crate 1.0.0", "unicode-ident 1.0.24"] {
+        let (crate_name, version) = name.split_once(' ').unwrap();
+        let lock = format!("[[package]]\nname = '{crate_name}'\nversion = '{version}'\n");
+        let section = metadata.replace("other-crate 1.0.0", name);
+        for used in ["MIT AND  Unicode-3.0", "(MIT AND Unicode-3.0)"] {
+            let section = section.replace("MIT AND Unicode-3.0", used);
+            assert!(
+                check_notices(&lock, &format!("{section}{mit}")).is_err(),
+                "{name}: {used}"
+            );
+        }
+    }
 }
 
 #[test]
