@@ -52,7 +52,6 @@
     "provider-process.json": 1
   },
   "src/native/provider/agy/mod.rs": {
-    "const AGY_MODEL_LABEL_PREFIXES: [&str; 3] = [\"Gemini \", \"Claude \", \"GPT-\"];": 1,
     "const AGY_LOG_FILE: &str = \"agy.log\";": 1,
     "agy.log": 1,
     "const APPLIED_MARKER: &str = \"agy-settings-override\";": 1,
@@ -61,12 +60,6 @@
     "transcript.jsonl": 1,
     "transcript_full.jsonl": 1,
     "const HOOKS_LOADED_SOURCE: &str = \"hooks_manager.go\";": 1,
-    "Accessing workspace:": 1,
-    "Do you trust the contents of this project?": 1,
-    "Antigravity CLI requires permission to read, edit, and execute files here.": 1,
-    "> Yes, I trust this folder": 1,
-    "No, exit": 1,
-    "↑/↓ Navigate · enter Confirm": 1,
     "settings.json": 1,
     ".gemini/antigravity-cli/settings.json": 1
   },

@@ -74,85 +74,6 @@ fn launch_environment_removals() -> &'static [&'static str] {
 const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 const FULL_TRANSCRIPT_FILE: &str = "transcript_full.jsonl";
 
-// Accept only the known model-family footer after the exact trust dialog; other trailing text
-// leaves it to the user. See docs/verification/2026-10-01-bug-triage.md.
-const AGY_MODEL_LABEL_PREFIXES: [&str; 3] = ["Gemini ", "Claude ", "GPT-"];
-
-// The dialog answer is the fallback for an Agy older than `SESSION_SETTINGS_FLOOR` launched with
-// exact consent: answer only the exact managed dialog and verify the saved decision. A launch
-// that applied the session-only settings, or whose consent is inherited, takes no key. Remove
-// this fallback once the supported Agy versions all take the settings.
-fn agy_trust_prompt_key(screen: &str, workspace: &Path) -> Option<terminal::DialogKey> {
-    let lines: Vec<_> = screen
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let start = lines.iter().rposition(|s| *s == "Accessing workspace:")?;
-    let lines = &lines[start..];
-    let key = super::super::consent::native_key(workspace).ok()?;
-    if lines.len() < 7
-        || lines[1] != key
-        || lines[2] != "Do you trust the contents of this project?"
-        || lines[3] != "Antigravity CLI requires permission to read, edit, and execute files here."
-        || lines[4] != "> Yes, I trust this folder"
-        || lines[5] != "No, exit"
-        || lines[6] != "↑/↓ Navigate · enter Confirm"
-        || lines[7..].iter().any(|line| {
-            !AGY_MODEL_LABEL_PREFIXES
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-        })
-    {
-        return None;
-    }
-    Some(terminal::DialogKey::Enter)
-}
-
-// Agy's launch-dialog policy: Agy answers its exact workspace trust prompt. The bypass option
-// does not decide whether Agy shows that prompt and Agy reports no start of its own, so a
-// launch under `--yolo` checks the prompt as one without, answering at its first observation.
-struct AgyLaunchDialog;
-
-impl crate::native::consent::LaunchDialogAnswerer for AgyLaunchDialog {
-    // The policy reads only the screen and the launch workspace at the dialog: nothing to record
-    // before spawn.
-    fn before_spawn(&self, _launch: crate::native::consent::LaunchFacts<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    fn policy<'a>(
-        &'a self,
-        launch: crate::native::consent::LaunchFacts<'a>,
-    ) -> Box<dyn crate::native::consent::LaunchDialogPolicy + 'a> {
-        Box::new(AgyDialogPolicy {
-            workspace: launch.workspace,
-        })
-    }
-}
-
-struct AgyDialogPolicy<'a> {
-    workspace: &'a Path,
-}
-
-impl crate::native::consent::LaunchDialogPolicy for AgyDialogPolicy<'_> {
-    fn dialog_key(&self, screen: &str) -> Option<terminal::DialogKey> {
-        agy_trust_prompt_key(screen, self.workspace)
-    }
-
-    fn repository_is_trusted(&self, _env: &crate::native::consent::Environment) -> bool {
-        false
-    }
-
-    fn bypass_start(&self) -> Option<&dyn crate::native::consent::BypassStart> {
-        None
-    }
-
-    fn settle(&self) -> Duration {
-        Duration::ZERO
-    }
-}
-
 // Agy 1.2.10 writes a presence lock for every conversation but no running process holds it,
 // so presence cannot prove ownership, and the transcript monitor binds only to a newly
 // created conversation. Replace this refusal when Agy exposes a live-session registry or
@@ -336,7 +257,7 @@ impl NativeProviderAdapter for AgyAdapter {
     }
 
     fn launch_dialog(&self) -> crate::native::consent::LaunchDialogSupport<'static> {
-        crate::native::consent::LaunchDialogSupport::Answered(&AgyLaunchDialog)
+        crate::native::consent::LaunchDialogSupport::NotAnswered
     }
 
     fn applied_marker(&self) -> Option<&'static str> {
@@ -592,58 +513,35 @@ const APPLIED_MARKER: &str = "agy-settings-override";
 // for that process only and never saved. TAB passes a private file in the session directory, one
 // per granted plan (`agy-session-trust-<random>.json`):
 // the workspace path then needs no quoting through a Windows command shim, and the argument is
-// a path like the log file's. Measured only with Agy 1.5.17 on macOS (2026-11-26): standalone,
+// a path like the log file's. Measured with Agy 1.5.17 on macOS (2026-11-26): standalone,
 // with the exact canonical folder in `trustedWorkspaces`, inline or as a file, it showed no
 // trust dialog, logged the workspace customization load off the main goroutine and left its
 // own trust store unchanged, also across a settings change (`/thinking`) that rewrote that
-// store; through TAB on Herdr the same for a new worktree. The 1.5.8 changelog already names
-// `--settings`, but earlier releases were not measured with `trustedWorkspaces`, and an Agy
-// without the option fails on it, so an earlier version launches as before. Lower this floor
-// only with a measurement, and delete the file when Agy offers a trust option of its own.
+// store; through TAB on Herdr the same for a new worktree. That version is Agy's minimum
+// launch version. Delete the file when Agy offers a trust option of its own.
 const SESSION_SETTINGS_PREFIX: &str = "agy-session-trust-";
-const SESSION_SETTINGS_FLOOR: semver::Version = semver::Version::new(1, 5, 17);
 
-// What the version text of this launch's wrapper probe says about the session-only setting.
-// Agy prints its version alone; any other text, such as a banner naming more than one version,
-// identifies nothing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SettingSupport {
-    Supported,
-    // Positively identified as older than the setting: the only launch that keeps the guarded
-    // dialog answer for exact consent.
-    Older,
-    Unknown,
-}
-
-fn setting_support(version: &str) -> SettingSupport {
+// Whether the version text of this launch's wrapper probe identifies an Agy that takes the
+// session-only setting. Agy prints its version alone; any other text, such as a banner naming
+// more than one version, identifies nothing.
+fn takes_session_settings(version: &str) -> bool {
     let version = version.trim();
-    match semver::Version::parse(version.strip_prefix('v').unwrap_or(version)) {
-        Ok(version) if version >= SESSION_SETTINGS_FLOOR => SettingSupport::Supported,
-        Ok(_) => SettingSupport::Older,
-        Err(_) => SettingSupport::Unknown,
-    }
+    semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
+        .is_ok_and(|version| version >= FirstPartyCli::Agy.minimum_version())
 }
 
 // When the Agy the wrapper probed takes the setting and consent holds for the workspace now
 // (exact trust from another provider's store, or inherited by a verified worktree; owner's
 // decisions, 2026-11-26), the session-only settings file that trusts the workspace, written
-// before the applied marker. The version is judged first, so an older Agy does no consent work
-// here; it records only that the option is unavailable, which alone keeps the guarded dialog
-// answer for it. A version that identifies nothing, a refusal or any other inconclusive
-// check writes nothing, so no key is sent either.
+// before the applied marker. The version is judged first, so a version that identifies nothing
+// does no consent work here. It, a refusal or any other inconclusive check writes nothing, and
+// Agy's own trust dialog stays for the user.
 fn session_trust_settings(
     context: &LaunchContext<'_>,
     authority: &mut dyn FnMut(&Path) -> Result<super::super::consent::Authority>,
 ) -> Result<Option<(PathBuf, super::super::consent::LaunchGrant)>> {
-    match setting_support(context.provider_version) {
-        SettingSupport::Supported => {}
-        SettingSupport::Older => {
-            // An older launch keeps running as before even if this record cannot be written;
-            // without it the dialog step only withholds its key.
-            let _ = super::super::consent::option_unavailable(context.directory);
-            return Ok(None);
-        }
-        SettingSupport::Unknown => return Ok(None),
+    if !takes_session_settings(context.provider_version) {
+        return Ok(None);
     }
     if authority(context.directory)?.verdict.is_err() {
         return Ok(None);

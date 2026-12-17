@@ -17,7 +17,7 @@ impl ProviderAdapter for AgyAdapter {
     }
 
     fn minimum_version(&self) -> Version {
-        Version::new(1, 1, 12)
+        Version::new(1, 5, 17)
     }
 
     fn yolo_args(&self) -> &'static [&'static str] {

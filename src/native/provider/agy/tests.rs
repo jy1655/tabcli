@@ -50,7 +50,7 @@ fn declared_transports_preserve_framing_and_pending_cleanup() {
 }
 
 #[test]
-fn workspace_trust_and_dialog_are_exact_and_do_not_accept_permission_prompts() {
+fn workspace_trust_is_exact() {
     use super::super::super::consent::{self, Trust};
     let tmp = tempfile::tempdir().unwrap();
     let workspace = tmp.path().canonicalize().unwrap();
@@ -91,47 +91,6 @@ fn workspace_trust_and_dialog_are_exact_and_do_not_accept_permission_prompts() {
             .workspace_trust(&workspace.join("child"), &env, None)
             .unwrap(),
         Trust::Absent
-    );
-    let screen = format!(
-        "Accessing workspace:\n{key}\nDo you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.\n> Yes, I trust this folder\nNo, exit\n↑/↓ Navigate · enter Confirm\nGemini 3.8 Flash · high"
-    );
-    assert_eq!(
-        agy_trust_prompt_key(&screen, &workspace),
-        Some(terminal::DialogKey::Enter)
-    );
-    // The footer names the saved model, which need not be a Gemini one, and it
-    // is absent in the first second (session-a1QguW and session-n3tsmp).
-    for footer in ["Claude Opus 4.6 (Thinking)", "GPT-OSS 120B (Medium)"] {
-        assert_eq!(
-            agy_trust_prompt_key(
-                &screen.replace("Gemini 3.8 Flash · high", footer),
-                &workspace
-            ),
-            Some(terminal::DialogKey::Enter),
-            "{footer}"
-        );
-    }
-    assert_eq!(
-        agy_trust_prompt_key(
-            screen.trim_end_matches("\nGemini 3.8 Flash · high"),
-            &workspace
-        ),
-        Some(terminal::DialogKey::Enter)
-    );
-    assert_eq!(
-        agy_trust_prompt_key(&screen, &workspace.join("child")),
-        None
-    );
-    assert_eq!(
-        agy_trust_prompt_key(&(screen.clone() + "\nAllow terminal command?"), &workspace),
-        None
-    );
-    assert_eq!(
-        agy_trust_prompt_key(
-            &screen.replace("> Yes, I trust this folder", "Yes, I trust this folder"),
-            &workspace
-        ),
-        None
     );
     std::fs::write(&store, b"{\"trustedWorkspaces\":true}").unwrap();
     assert!(ADAPTER.workspace_trust(&workspace, &env, None).is_err());
@@ -481,9 +440,8 @@ fn launch_context<'a>(
 // session-only settings gets the exact workspace in a private settings file of the session,
 // named by `--settings` before the log file, on both platforms and whatever the bypass; the
 // applied marker follows the file. The version is the wrapper's own probe of this launch (the
-// manifest's is never read), judged before any consent work: an older one records only that
-// the option is unavailable, and one that identifies nothing writes nothing; neither asks
-// consent anything.
+// manifest's is never read), judged before any consent work: one that does not identify an Agy
+// at or above the minimum launch version writes nothing and asks consent nothing.
 #[test]
 fn consented_launch_hands_agy_the_exact_workspace_in_session_only_settings() {
     use crate::native::consent::Consented;
@@ -492,9 +450,9 @@ fn consented_launch_hands_agy_the_exact_workspace_in_session_only_settings() {
         ("1.6.0", "supported"),
         ("v1.5.17", "supported"),
         (" 1.5.18\n", "supported"),
-        ("1.5.16", "older"),
-        ("1.5.17-rc.1", "older"),
-        ("1.1.12", "older"),
+        ("1.5.16", "unknown"),
+        ("1.5.17-rc.1", "unknown"),
+        ("1.1.12", "unknown"),
         ("agy 2.0.1 (go 1.25.0)", "unknown"),
         ("unknown", "unknown"),
         ("", "unknown"),
@@ -580,11 +538,7 @@ fn consented_launch_hands_agy_the_exact_workspace_in_session_only_settings() {
                         );
                     } else {
                         assert!(plan.trust_grant.is_none(), "{label}");
-                        assert_eq!(
-                            observed.applied_marker(),
-                            (support == "older").then_some("launch-option-unavailable"),
-                            "{label}"
-                        );
+                        assert_eq!(observed.applied_marker(), None, "{label}");
                     }
                     // No provider store was created or written under this home.
                     assert!(!root.join(".gemini").exists(), "{label}");
@@ -594,8 +548,7 @@ fn consented_launch_hands_agy_the_exact_workspace_in_session_only_settings() {
     }
 }
 
-// A refused or failing authority writes nothing; a refusal records nothing either, so the
-// dialog step sends no key for such a launch.
+// A refused or failing authority writes nothing; a refusal records nothing either.
 #[test]
 fn the_authority_decides_the_setting_and_an_inconclusive_one_writes_nothing() {
     let home = tempfile::tempdir().unwrap();
@@ -623,20 +576,25 @@ fn the_authority_decides_the_setting_and_an_inconclusive_one_writes_nothing() {
     );
 }
 
+// The session-only setting was measured at Agy 1.5.17, which is Agy's minimum launch version.
 #[test]
-fn the_session_settings_floor_is_the_measured_version() {
-    assert_eq!(SESSION_SETTINGS_FLOOR, semver::Version::new(1, 5, 17));
+fn the_session_settings_floor_is_the_minimum_launch_version() {
+    assert_eq!(
+        FirstPartyCli::Agy.minimum_version(),
+        semver::Version::new(1, 5, 17)
+    );
     assert_eq!(ADAPTER.applied_marker(), Some("agy-settings-override"));
-    for (version, support) in [
-        ("1.5.17", SettingSupport::Supported),
-        ("v1.5.17", SettingSupport::Supported),
-        ("1.5.18\n", SettingSupport::Supported),
-        ("1.5.16", SettingSupport::Older),
-        ("1.1.12", SettingSupport::Older),
-        ("antigravity 1.5.18\n", SettingSupport::Unknown),
-        ("", SettingSupport::Unknown),
+    for (version, takes) in [
+        ("1.5.17", true),
+        ("v1.5.17", true),
+        ("1.5.18\n", true),
+        ("1.5.16", false),
+        ("1.5.17-rc.1", false),
+        ("1.1.12", false),
+        ("antigravity 1.5.18\n", false),
+        ("", false),
     ] {
-        assert_eq!(setting_support(version), support, "{version:?}");
+        assert_eq!(takes_session_settings(version), takes, "{version:?}");
     }
 }
 

@@ -786,6 +786,8 @@ fn command_workspace(assessment: &Assessment, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
+// A test's way to put an applied value into the session record.
+#[cfg(test)]
 pub(in crate::native) fn applied(directory: &Path, method: &str) -> Result<()> {
     with_session_record(directory, None, |path, mut assessment| {
         assessment.applied = Some(method.to_owned());
@@ -806,28 +808,13 @@ impl std::fmt::Display for RecordDeadlinePassed {
 
 impl std::error::Error for RecordDeadlinePassed {}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DialogResponseBase {
-    Absent,
-    OptionUnavailable,
-}
-
-impl DialogResponseBase {
-    fn marker(self) -> Option<&'static str> {
-        match self {
-            Self::Absent => None,
-            Self::OptionUnavailable => Some(LAUNCH_OPTION_UNAVAILABLE),
-        }
-    }
-}
-
+// The response starts only from a record that holds no applied value.
 pub(super) fn begin_dialog_response(
     directory: &Path,
-    base: DialogResponseBase,
     deadline: Instant,
     now: impl FnMut() -> Instant,
 ) -> Result<bool> {
-    transition(directory, base.marker(), RESPONSE_PENDING, deadline, now)
+    transition(directory, None, RESPONSE_PENDING, deadline, now)
 }
 
 pub(super) fn confirm_dialog_response(
@@ -873,47 +860,30 @@ fn transition(
 /// What a restore found in the session record's applied value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Restore {
-    /// It held `pending`, and now holds the assessed value.
+    /// It held `pending`, and now holds no applied value.
     Restored,
-    /// It already held the assessed value.
+    /// It already held no applied value.
     Assessed,
     /// Another writer changed it; its value is kept.
     ChangedBy(Option<String>),
 }
 
-/// Returns the pending response to the marker for `base`, under the record's lock taken by
+/// Returns the pending response to no applied value, under the record's lock taken by
 /// `deadline` (at least one attempt, also after the deadline: a cleanup, not a commit), and says
 /// what it found.
-pub(super) fn restore_dialog_response(
-    directory: &Path,
-    base: DialogResponseBase,
-    deadline: Instant,
-) -> Result<Restore> {
-    let assessed = base.marker();
+pub(super) fn restore_dialog_response(directory: &Path, deadline: Instant) -> Result<Restore> {
     with_session_record(directory, Some(deadline), |path, mut assessment| {
         let found = assessment.applied.clone();
-        if found.as_deref() == assessed {
+        if found.is_none() {
             return Ok(Restore::Assessed);
         }
         if found.as_deref() != Some(RESPONSE_PENDING) {
             return Ok(Restore::ChangedBy(found));
         }
-        assessment.applied = assessed.map(str::to_owned);
+        assessment.applied = None;
         RecordStore::at(path).write_json(&assessment)?;
         Ok(Restore::Restored)
     })
-}
-
-/// Records the positive identification of a provider older than its launch option.
-pub(in crate::native) fn option_unavailable(directory: &Path) -> Result<()> {
-    let path = Reader::open_unchecked(directory)
-        .private(SESSION_FILE)
-        .path()
-        .to_owned();
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => applied(directory, LAUNCH_OPTION_UNAVAILABLE),
-    }
 }
 
 /// A missing Record is absent. A read or decode failure is an error.

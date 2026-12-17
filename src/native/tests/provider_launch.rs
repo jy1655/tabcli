@@ -439,17 +439,17 @@ fn provider_version_text_selects_trimmed_lossy_stdout_before_stderr() {
             &b"different"[..],
             "codex-cli 0.147.0",
         ),
-        (b"", b" \tagy 1.1.12\r\n", "agy 1.1.12"),
-        (b" \t\r\n", b" agy 1.1.12 \n", "agy 1.1.12"),
-        ("\u{2003}\u{00a0}\n".as_bytes(), b"agy 1.1.12", "agy 1.1.12"),
+        (b"", b" \tagy 1.5.17\r\n", "agy 1.5.17"),
+        (b" \t\r\n", b" agy 1.5.17 \n", "agy 1.5.17"),
+        ("\u{2003}\u{00a0}\n".as_bytes(), b"agy 1.5.17", "agy 1.5.17"),
         (b" \t\n", b" \r\n", ""),
-        (b"development build", b"agy 1.1.12", "development build"),
-        (b"\xff", b"agy 1.1.12", "\u{fffd}"),
+        (b"development build", b"agy 1.5.17", "development build"),
+        (b"\xff", b"agy 1.5.17", "\u{fffd}"),
         (b" \t\n", b" \xff \n", "\u{fffd}"),
         (
-            b"  banner\nagy 1.1.12\nextra  \n",
+            b"  banner\nagy 1.5.17\nextra  \n",
             b"ignored",
-            "banner\nagy 1.1.12\nextra",
+            "banner\nagy 1.5.17\nextra",
         ),
     ] {
         assert_eq!(provider_version_text(stdout, stderr), expected);
@@ -468,18 +468,18 @@ fn provider_version_check_preserves_output_selection_and_failures() {
         executable.display()
     );
     for (status, stdout, stderr, expected) in [
-        (0, "agy 1.1.12", "agy 1.1.11", Ok("agy 1.1.12")),
-        (0, " \t\n", "agy 1.1.12", Ok("agy 1.1.12")),
+        (0, "agy 1.5.17", "agy 1.5.16", Ok("agy 1.5.17")),
+        (0, " \t\n", "agy 1.5.17", Ok("agy 1.5.17")),
         (
             0,
-            "agy 1.1.11",
-            "agy 1.1.12",
-            Err("agy is too old: found \"agy 1.1.11\", require >= 1.1.12"),
+            "agy 1.5.16",
+            "agy 1.5.17",
+            Err("agy is too old: found \"agy 1.5.16\", require >= 1.5.17"),
         ),
         (
             0,
             "development build",
-            "agy 1.1.12",
+            "agy 1.5.17",
             Err("could not parse a semantic version from \"development build\""),
         ),
         (
@@ -488,7 +488,7 @@ fn provider_version_check_preserves_output_selection_and_failures() {
             " \r\n",
             Err("could not parse a semantic version from \"\""),
         ),
-        (7, "agy 1.1.12", "failed", Err(nonzero.as_str())),
+        (7, "agy 1.5.17", "failed", Err(nonzero.as_str())),
     ] {
         fs::write(&executable, format!(
             "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = '--version' ] || exit 99\nprintf '%s' '{stdout}'\nprintf '%s' '{stderr}' >&2\nexit {status}\n"

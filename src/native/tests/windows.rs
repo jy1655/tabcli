@@ -49,10 +49,10 @@ fn windows_provider_resolution_prefers_powershell_npm_shims_over_batch() {
 fn windows_provider_version_check_runs_cmd_shims() {
     let directory = tempfile::tempdir().unwrap();
     let shim = directory.path().join("agy.cmd");
-    fs::write(&shim, "@echo off\r\necho agy 1.1.12\r\n").unwrap();
+    fs::write(&shim, "@echo off\r\necho agy 1.5.17\r\n").unwrap();
     assert_eq!(
         check_provider_version(FirstPartyCli::Agy, &shim).unwrap(),
-        "agy 1.1.12"
+        "agy 1.5.17"
     );
 }
 

@@ -135,16 +135,16 @@ fn version_rows_follow_the_probe_outcome() {
     };
     for ((check, version), availability, reason, text) in [
         (
-            read("agy 1.1.12", VersionSupport::Supported),
+            read("agy 1.5.17", VersionSupport::Supported),
             "available",
             "version_supported",
-            "agy 1.1.12",
+            "agy 1.5.17",
         ),
         (
-            read("agy 1.1.11", VersionSupport::TooOld),
+            read("agy 1.5.16", VersionSupport::TooOld),
             "unavailable",
             "version_unsupported",
-            "agy 1.1.11",
+            "agy 1.5.16",
         ),
         (
             read(
@@ -168,7 +168,7 @@ fn version_rows_follow_the_probe_outcome() {
                 "provider_version",
                 availability,
                 reason,
-                "Current CLI version; required minimum 1.1.12",
+                "Current CLI version; required minimum 1.5.17",
                 "CLI version is only one gate; inspect the provider-specific checks.",
                 json!({"current_version": text}),
             ),

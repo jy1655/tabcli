@@ -87,7 +87,7 @@ macOS와 Linux에서는 `--terminal herdr`로 실행 중인 Herdr Core(`hc`) 안
 | --- | --- |
 | Codex (`codex`) | 0.147.0 |
 | Claude Code (`claude`) | 2.1.302 안정 버전 |
-| Agy (`agy`) | 1.1.12 |
+| Agy (`agy`) | 1.5.17 |
 | Pi (`pi`) | 0.84.1 |
 
 Codex 후속 요청에는 0.149.0 이상이 필요하며 공유 데몬은 필요하지 않습니다. Claude는 최소 버전을 충족하고, 사용하는 백엔드와 설정에서 세션 간 메시지 전달도 지원해야 합니다. macOS, Linux, Windows의 새 Claude 실행 및 Windows 재열기에는 안정 버전 2.1.302 이상과 실제 준비 신호를 보낸 TAB 완료 모듈이 필요합니다. 전달 경로와 오류 처리는 [에이전트 CLI 요구 사항](docs/providers.md)을 따릅니다.

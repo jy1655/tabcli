@@ -228,13 +228,6 @@ fn claude_dialog(workspace: &Path, notice: &str) -> String {
     )
 }
 
-fn agy_dialog(workspace: &Path) -> String {
-    format!(
-        "Accessing workspace:\n{}\nDo you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.\n> Yes, I trust this folder\nNo, exit\n↑/↓ Navigate · enter Confirm",
-        native_key(workspace).unwrap()
-    )
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn unsupported_dialog_response_preserves_consent_without_pending_input() {
@@ -255,7 +248,6 @@ fn unsupported_dialog_response_preserves_consent_without_pending_input() {
                 session: &session,
             }
             .guarded_key(),
-            DialogResponseBase::Absent,
             Instant::now() + Duration::from_secs(3),
             &terminal::GuardedDialogInput {
                 expected_claim: None,
@@ -399,14 +391,13 @@ fn macos_dialog_step_hands_its_claim_and_deadline_to_the_local_gate() {
 // The refusal names the surface, sends no key and records no pending response.
 #[test]
 fn the_unguarded_refusal_names_the_surface_and_records_nothing() {
-    let c = consented(FirstPartyCli::Agy, false);
+    let c = consented(FirstPartyCli::Claude, false);
     let consent = c.directory.join(SESSION_FILE);
     let before = fs::read(&consent).unwrap();
     for (kind, name) in [("wezterm", "WezTerm"), ("ghostty", "Ghostty")] {
         let error = respond_to_workspace_dialog(
             &c.directory,
             guarded_key_of(kind),
-            DialogResponseBase::Absent,
             Instant::now() + Duration::from_secs(3),
             &terminal::GuardedDialogInput {
                 expected_claim: None,
@@ -451,7 +442,7 @@ fn an_adapter_that_does_not_answer_reads_nothing() {
         &mut Untouched,
     )
     .unwrap();
-    for target in [FirstPartyCli::Codex, FirstPartyCli::Pi] {
+    for target in [FirstPartyCli::Codex, FirstPartyCli::Pi, FirstPartyCli::Agy] {
         c.launch_complete(target).unwrap();
     }
 }
@@ -460,50 +451,48 @@ fn an_adapter_that_does_not_answer_reads_nothing() {
 // with no response sent, whatever the consent record holds.
 #[test]
 fn complete_launch_checks_the_session_before_consent() {
-    for target in [FirstPartyCli::Claude, FirstPartyCli::Agy] {
-        let c = consented(target, true);
-        replace_private(&c.directory.join("manifest.json"), b"{");
-        replace_private(&c.directory.join(SESSION_FILE), b"{");
-        crate::native::session::update_status(
-            &c.directory,
-            crate::native::session::SessionState::Closed,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            format!("{:#}", c.launch_complete(target).unwrap_err()),
-            "the session is closed before the workspace trust response; no response sent",
-            "{target:?}"
-        );
-        replace_private(&c.directory.join("status.json"), b"{");
-        let status = Reader::open_unchecked(&c.directory).status().unwrap_err();
-        assert_eq!(
-            format!("{:#}", c.launch_complete(target).unwrap_err()),
-            format!("{status:#}; no response sent"),
-            "{target:?}"
-        );
-    }
+    let target = FirstPartyCli::Claude;
+    let c = consented(target, true);
+    replace_private(&c.directory.join("manifest.json"), b"{");
+    replace_private(&c.directory.join(SESSION_FILE), b"{");
+    crate::native::session::update_status(
+        &c.directory,
+        crate::native::session::SessionState::Closed,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        format!("{:#}", c.launch_complete(target).unwrap_err()),
+        "the session is closed before the workspace trust response; no response sent",
+        "{target:?}"
+    );
+    replace_private(&c.directory.join("status.json"), b"{");
+    let status = Reader::open_unchecked(&c.directory).status().unwrap_err();
+    assert_eq!(
+        format!("{:#}", c.launch_complete(target).unwrap_err()),
+        format!("{status:#}; no response sent"),
+        "{target:?}"
+    );
 }
 
 // Without verified consent the step ends before the manifest; a consent record that
 // cannot be read is the launch's error as it is, before the manifest too.
 #[test]
 fn complete_launch_reads_the_manifest_only_after_verified_consent() {
-    for target in [FirstPartyCli::Claude, FirstPartyCli::Agy] {
-        let c = consented(target, true);
-        replace_private(&c.directory.join("manifest.json"), b"{");
-        let consent = c.directory.join(SESSION_FILE);
-        fs::remove_file(&consent).unwrap();
-        c.launch_complete(target).unwrap();
-        replace_private(&consent, b"{");
-        let expected = crate::native::consent::authorized(&c.directory, target).unwrap_err();
-        assert_eq!(
-            format!("{:#}", c.launch_complete(target).unwrap_err()),
-            format!("{expected:#}"),
-            "{target:?}"
-        );
-    }
+    let target = FirstPartyCli::Claude;
+    let c = consented(target, true);
+    replace_private(&c.directory.join("manifest.json"), b"{");
+    let consent = c.directory.join(SESSION_FILE);
+    fs::remove_file(&consent).unwrap();
+    c.launch_complete(target).unwrap();
+    replace_private(&consent, b"{");
+    let expected = crate::native::consent::authorized(&c.directory, target).unwrap_err();
+    assert_eq!(
+        format!("{:#}", c.launch_complete(target).unwrap_err()),
+        format!("{expected:#}"),
+        "{target:?}"
+    );
 }
 
 // The same order through the entry: an authorization error is the launch's error as it
@@ -779,11 +768,9 @@ fn inherited(provider: FirstPartyCli, yolo: bool) -> Consented {
     }
 }
 
-// Consent that the launch already applied through the target's own option, and consent
-// inherited from a repository's main working tree, take no key on any surface: neither the
-// policy, the provider's store nor the surface is consulted. Before, a verified Agy launch
-// on a surface without a guarded key (Herdr, tmux, WezTerm) failed with the unguarded refusal,
-// and on one whose screen cannot be read (Ghostty) at the screen read.
+// Consent that a launch applied through a launch option, which no answering adapter declares,
+// refuses the step, and consent inherited from a repository's main working tree takes no key, on
+// any surface: neither the policy, the provider's store nor the surface is consulted.
 #[test]
 fn applied_or_inherited_consent_takes_no_key() {
     for target in [FirstPartyCli::Claude, FirstPartyCli::Agy] {
@@ -799,17 +786,11 @@ fn applied_or_inherited_consent_takes_no_key() {
                 &mut clock,
                 &mut Untouched,
             );
-            // The target's own launch option skips the dialog; another adapter's option in
-            // this session's record is neither a reason to skip nor to answer.
-            if target == FirstPartyCli::Agy {
-                result.unwrap();
-            } else {
-                assert_eq!(
-                    format!("{:#}", result.unwrap_err()),
-                    "the session's consent record names another provider's launch option (agy-settings-override); no response sent",
-                    "{label}"
-                );
-            }
+            assert_eq!(
+                format!("{:#}", result.unwrap_err()),
+                "the session's consent record names another provider's launch option (agy-settings-override); no response sent",
+                "{label}"
+            );
             assert!(policy.received.borrow().is_empty(), "{label}");
             assert_eq!(policy.start_reads.get(), 0, "{label}");
             assert_eq!(clock.slept, Duration::ZERO, "{label}");
@@ -848,17 +829,9 @@ fn applied_or_inherited_consent_takes_no_key() {
     }
 }
 
-// A launch of an Agy positively identified as older than its session-only setting: the one
-// Agy launch that keeps the guarded dialog answer for exact consent.
-fn older_agy(yolo: bool) -> Consented {
-    let c = consented(FirstPartyCli::Agy, yolo);
-    super::super::record::option_unavailable(&c.directory).unwrap();
-    c
-}
-
 #[test]
 fn agy_session_consent_applied_states_keep_the_schema_one_bytes() {
-    use super::super::record::{apply_option, option_unavailable};
+    use super::super::record::apply_option;
     use super::super::store::identity;
     use serde::Serialize;
     use serde_json::{Value, json};
@@ -947,58 +920,6 @@ fn agy_session_consent_applied_states_keep_the_schema_one_bytes() {
     )
     .unwrap();
     assert_record(&c, Some("agy-settings-override"));
-
-    for sent in [true, false] {
-        let c = consented(target, false);
-        option_unavailable(&c.directory).unwrap();
-        assert_record(&c, Some("launch-option-unavailable"));
-        let outcome = c.complete(
-            target,
-            provider::launch_dialog(target),
-            &mut FakeClock::new(Instant::now()),
-            &mut scripted(
-                GuardedKey::Taken,
-                || Ok(agy_dialog(&c.workspace)),
-                || {
-                    assert_record(&c, Some("workspace-dialog-response-pending"));
-                    if sent {
-                        write_json_atomic(
-                            &c.stores.agy,
-                            &json!({"trustedWorkspaces": [native_key(&c.workspace).unwrap()]}),
-                        )?;
-                        Ok(true)
-                    } else {
-                        Err(anyhow::Error::new(terminal::StaleDialogClaim))
-                    }
-                },
-            ),
-        );
-        if sent {
-            outcome.unwrap();
-            assert_record(&c, Some("provider-workspace-dialog"));
-        } else {
-            assert!(format!("{:#}", outcome.unwrap_err()).ends_with("no response sent"));
-            assert_record(&c, Some("launch-option-unavailable"));
-        }
-    }
-}
-
-// An Agy launch that did not apply its setting and did not record
-// it as unavailable (an inconclusive version, a refused or unreadable check) never falls back
-// to the guarded key, on any surface. Only a positively older Agy takes it.
-#[test]
-fn an_inconclusive_agy_launch_never_falls_back_to_the_key() {
-    for yolo in [false, true] {
-        let c = consented(FirstPartyCli::Agy, yolo);
-        c.complete(
-            FirstPartyCli::Agy,
-            provider::launch_dialog(FirstPartyCli::Agy),
-            &mut FakeClock::new(Instant::now()),
-            &mut Untouched,
-        )
-        .unwrap();
-        assert_eq!(observe(&c.directory).applied_marker(), None);
-    }
 }
 
 // A value the step does not know refuses the step.
@@ -1006,7 +927,6 @@ fn an_inconclusive_agy_launch_never_falls_back_to_the_key() {
 fn an_unknown_launch_value_refuses_the_step() {
     for (target, marker) in [
         (FirstPartyCli::Claude, "some-future-option"),
-        (FirstPartyCli::Agy, "some-future-option"),
         (FirstPartyCli::Claude, "launch-option-unavailable"),
     ] {
         let c = consented(target, false);
@@ -1064,7 +984,8 @@ fn the_authority_is_consumed_inside_the_dispatch_after_the_pending_write() {
     // Readings after the screen: 1 when it was observed, 2 at the deadline check right before
     // the pending write, 3 at the deadline check inside the dispatch callback.
     for (at, change) in [(2, "launch option"), (3, "withdrawn")] {
-        let c = older_agy(false);
+        let c = consented(FirstPartyCli::Claude, false);
+        let policy = FakePolicy::default();
         let armed = Cell::new(false);
         let directory = c.directory.clone();
         let pi = c.stores.pi.clone();
@@ -1084,19 +1005,19 @@ fn the_authority_is_consumed_inside_the_dispatch_after_the_pending_write() {
         let deadline = clock.clock.now() + Duration::from_secs(3);
         let error = LaunchDialog {
             directory: &c.directory,
-            target: FirstPartyCli::Agy,
+            target: FirstPartyCli::Claude,
             expected_claim: "1-2-3",
             deadline,
         }
         .complete(
-            provider::launch_dialog(FirstPartyCli::Agy),
+            LaunchDialogSupport::Answered(&policy),
             &c.stores.env,
             &mut clock,
             &mut scripted(
                 GuardedKey::Taken,
                 || {
                     armed.set(true);
-                    Ok(agy_dialog(&c.workspace))
+                    Ok(DIALOG.to_owned())
                 },
                 || panic!("{change}: no key"),
             ),
@@ -1109,28 +1030,25 @@ fn the_authority_is_consumed_inside_the_dispatch_after_the_pending_write() {
         );
         assert_eq!(
             observe(&c.directory).applied_marker(),
-            Some(if change == "withdrawn" {
-                "launch-option-unavailable"
-            } else {
-                "agy-settings-override"
-            }),
+            (change != "withdrawn").then_some("agy-settings-override"),
             "{change}"
         );
     }
 }
 
 // The step asks the one authority again before the screen read and
-// immediately before the one dispatch. Consent withdrawn, or a launch option recorded, after
+// immediately before the one dispatch. Consent withdrawn, or another answer confirmed, after
 // the screen was read sends no key.
 #[test]
 fn consent_is_asked_again_immediately_before_the_dispatch() {
-    for change in ["withdrawn", "applied"] {
-        let c = older_agy(false);
+    for change in ["withdrawn", "confirmed"] {
+        let c = consented(FirstPartyCli::Claude, false);
+        let policy = FakePolicy::default();
         let reads = Cell::new(0);
         let error = c
             .complete(
-                FirstPartyCli::Agy,
-                provider::launch_dialog(FirstPartyCli::Agy),
+                FirstPartyCli::Claude,
+                LaunchDialogSupport::Answered(&policy),
                 &mut FakeClock::new(Instant::now()),
                 &mut scripted(
                     GuardedKey::Taken,
@@ -1139,10 +1057,10 @@ fn consent_is_asked_again_immediately_before_the_dispatch() {
                         if change == "withdrawn" {
                             let _ = fs::remove_file(&c.stores.pi);
                         } else {
-                            super::super::record::applied(&c.directory, "agy-settings-override")
+                            super::super::record::applied(&c.directory, RESPONSE_CONFIRMED)
                                 .unwrap();
                         }
-                        Ok(agy_dialog(&c.workspace))
+                        Ok(DIALOG.to_owned())
                     },
                     || panic!("{change}: no key after consent changed"),
                 ),
@@ -1157,25 +1075,26 @@ fn consent_is_asked_again_immediately_before_the_dispatch() {
     }
 }
 
-// Agy's own policy has no start signal: under `--yolo` its dialog is checked and answered
-// as without bypass, and a surface without a guarded key refuses it in the loop.
+// A policy without a start signal: under `--yolo` its dialog is checked and answered as
+// without bypass, and a surface without a guarded key refuses it in the loop.
 #[test]
-fn agy_under_bypass_still_checks_the_dialog() {
+fn a_policy_without_a_start_signal_checks_the_dialog_under_bypass() {
     for yolo in [false, true] {
-        let c = older_agy(yolo);
+        let c = consented(FirstPartyCli::Claude, yolo);
+        let policy = FakePolicy::default();
         let answers = Cell::new(0);
         c.complete(
-            FirstPartyCli::Agy,
-            provider::launch_dialog(FirstPartyCli::Agy),
+            FirstPartyCli::Claude,
+            LaunchDialogSupport::Answered(&policy),
             &mut FakeClock::new(Instant::now()),
             &mut scripted(
                 GuardedKey::Taken,
-                || Ok(agy_dialog(&c.workspace)),
+                || Ok(DIALOG.to_owned()),
                 || {
                     answers.set(answers.get() + 1);
                     write_json_atomic(
-                        &c.stores.agy,
-                        &serde_json::json!({"trustedWorkspaces":[native_key(&c.workspace).unwrap()]}),
+                        &c.stores.claude,
+                        &serde_json::json!({"projects": {native_key(&c.workspace).unwrap(): {"hasTrustDialogAccepted": true}}}),
                     )
                     .unwrap();
                     Ok(true)
@@ -1196,18 +1115,19 @@ fn agy_under_bypass_still_checks_the_dialog() {
 #[test]
 fn a_surface_without_a_guarded_key_refuses_the_dialog_in_the_loop() {
     for yolo in [false, true] {
-        let c = older_agy(yolo);
+        let c = consented(FirstPartyCli::Claude, yolo);
+        let policy = FakePolicy::default();
         let reads = Cell::new(0);
         let error = c
             .complete(
-                FirstPartyCli::Agy,
-                provider::launch_dialog(FirstPartyCli::Agy),
+                FirstPartyCli::Claude,
+                LaunchDialogSupport::Answered(&policy),
                 &mut FakeClock::new(Instant::now()),
                 &mut scripted(
                     guarded_key_of("wezterm"),
                     || {
                         reads.set(reads.get() + 1);
-                        Ok(agy_dialog(&c.workspace))
+                        Ok(DIALOG.to_owned())
                     },
                     || panic!("answer"),
                 ),
@@ -1219,10 +1139,7 @@ fn a_surface_without_a_guarded_key_refuses_the_dialog_in_the_loop() {
         );
         assert_eq!(reads.get(), 1);
         // The record still holds what the launch recorded: no pending response.
-        assert_eq!(
-            observe(&c.directory).applied_marker(),
-            Some("launch-option-unavailable")
-        );
+        assert_eq!(observe(&c.directory).applied_marker(), None);
     }
 }
 
@@ -1476,40 +1393,29 @@ fn windows_claude_under_bypass_reaches_only_an_authorized_dialog() {
     }
 }
 
-// A pending response in the session record is neither evidence of an older
-// Agy nor permission for another attempt. A step that finds one it did not write sends no key
-// and leaves the record as it found it.
+// A pending response in the session record is no permission for another attempt. A step that
+// finds one it did not write sends no key and leaves the record as it found it.
 #[test]
 fn an_unowned_pending_response_refuses_the_step() {
-    for (target, older) in [
-        (FirstPartyCli::Claude, false),
-        (FirstPartyCli::Agy, false),
-        (FirstPartyCli::Agy, true),
-    ] {
-        let c = if older {
-            older_agy(false)
-        } else {
-            consented(target, false)
-        };
-        super::super::record::applied(&c.directory, RESPONSE_PENDING).unwrap();
-        let error = c
-            .complete(
-                target,
-                provider::launch_dialog(target),
-                &mut FakeClock::new(Instant::now()),
-                &mut Untouched,
-            )
-            .unwrap_err();
-        assert_eq!(
-            format!("{error:#}"),
-            "a trust dialog response is already pending for this session (another attempt owns it, or its key may have been sent); no response sent",
-            "{target:?} older: {older}"
-        );
-        assert_eq!(
-            observe(&c.directory).applied_marker(),
-            Some(RESPONSE_PENDING)
-        );
-    }
+    let target = FirstPartyCli::Claude;
+    let c = consented(target, false);
+    super::super::record::applied(&c.directory, RESPONSE_PENDING).unwrap();
+    let error = c
+        .complete(
+            target,
+            provider::launch_dialog(target),
+            &mut FakeClock::new(Instant::now()),
+            &mut Untouched,
+        )
+        .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "a trust dialog response is already pending for this session (another attempt owns it, or its key may have been sent); no response sent"
+    );
+    assert_eq!(
+        observe(&c.directory).applied_marker(),
+        Some(RESPONSE_PENDING)
+    );
 }
 
 // A clock that returns a reading past every deadline at one chosen reading after the screen
@@ -1541,9 +1447,9 @@ impl Clock for Jumping<'_> {
     }
 }
 
-// Every path that proves the key unsent after the pending write returns the
-// record to what the step assessed: the deadline passing at either check in the dispatch callback, the
-// authority failing to read there, the surface reporting a changed screen (`Ok(false)`) and a
+// Every path that proves the key unsent after the pending write returns the record to no
+// applied value, as the step assessed: the deadline passing at either check in the dispatch
+// callback, the authority failing to read there, the surface reporting a changed screen (`Ok(false)`) and a
 // stale claim. Only a dispatch that may have sent the key keeps the pending value.
 #[test]
 fn every_proven_unsent_path_restores_the_assessed_record() {
@@ -1554,86 +1460,65 @@ fn every_proven_unsent_path_restores_the_assessed_record() {
         "screen changed",
         "stale claim",
     ] {
-        for older in [false, true] {
-            let (c, target, assessed) = if older {
-                (
-                    older_agy(false),
-                    FirstPartyCli::Agy,
-                    Some("launch-option-unavailable"),
-                )
+        let target = FirstPartyCli::Claude;
+        let c = consented(target, false);
+        let armed = Cell::new(false);
+        let manifest = c.directory.join("manifest.json");
+        // The dispatch callback reads the clock before and after rechecking consent.
+        let mut clock = Jumping {
+            clock: FakeClock::new(Instant::now()),
+            armed: &armed,
+            readings: 0,
+            at: match path {
+                "expired" | "authority error" => 3,
+                "expired after recheck" => 4,
+                _ => usize::MAX,
+            },
+            jump: if path.starts_with("expired") {
+                Duration::from_secs(3600)
             } else {
-                (
-                    consented(FirstPartyCli::Claude, false),
-                    FirstPartyCli::Claude,
-                    None,
-                )
-            };
-            let armed = Cell::new(false);
-            let manifest = c.directory.join("manifest.json");
-            // The dispatch callback reads the clock before and after rechecking consent.
-            let mut clock = Jumping {
-                clock: FakeClock::new(Instant::now()),
-                armed: &armed,
-                readings: 0,
-                at: match path {
-                    "expired" | "authority error" => 3,
-                    "expired after recheck" => 4,
-                    _ => usize::MAX,
+                Duration::ZERO
+            },
+            hook: (path == "authority error").then(|| {
+                Box::new(move || fs::write(&manifest, b"{").unwrap()) as Box<dyn FnOnce()>
+            }),
+        };
+        let deadline = clock.clock.now() + Duration::from_secs(3);
+        let dispatched = Cell::new(0);
+        let screen = DIALOG.to_owned();
+        let support = LaunchDialogSupport::Answered(&FakePolicy::default());
+        let result = LaunchDialog {
+            directory: &c.directory,
+            target,
+            expected_claim: "1-2-3",
+            deadline,
+        }
+        .complete(
+            support,
+            &c.stores.env,
+            &mut clock,
+            &mut scripted(
+                GuardedKey::Taken,
+                || {
+                    armed.set(true);
+                    Ok(screen.clone())
                 },
-                jump: if path.starts_with("expired") {
-                    Duration::from_secs(3600)
-                } else {
-                    Duration::ZERO
+                || {
+                    dispatched.set(dispatched.get() + 1);
+                    match path {
+                        "screen changed" => Ok(false),
+                        "stale claim" => Err(anyhow::Error::new(terminal::StaleDialogClaim)),
+                        other => panic!("{other}: no dispatch"),
+                    }
                 },
-                hook: (path == "authority error").then(|| {
-                    Box::new(move || fs::write(&manifest, b"{").unwrap()) as Box<dyn FnOnce()>
-                }),
-            };
-            let deadline = clock.clock.now() + Duration::from_secs(3);
-            let dispatched = Cell::new(0);
-            let screen = if older {
-                agy_dialog(&c.workspace)
-            } else {
-                DIALOG.to_owned()
-            };
-            let support = if older {
-                provider::launch_dialog(FirstPartyCli::Agy)
-            } else {
-                LaunchDialogSupport::Answered(&FakePolicy::default())
-            };
-            let result = LaunchDialog {
-                directory: &c.directory,
-                target,
-                expected_claim: "1-2-3",
-                deadline,
-            }
-            .complete(
-                support,
-                &c.stores.env,
-                &mut clock,
-                &mut scripted(
-                    GuardedKey::Taken,
-                    || {
-                        armed.set(true);
-                        Ok(screen.clone())
-                    },
-                    || {
-                        dispatched.set(dispatched.get() + 1);
-                        match path {
-                            "screen changed" => Ok(false),
-                            "stale claim" => Err(anyhow::Error::new(terminal::StaleDialogClaim)),
-                            other => panic!("{other}: no dispatch"),
-                        }
-                    },
-                ),
-            );
-            let label = format!("{path}, older Agy: {older}");
-            let error = format!("{:#}", result.unwrap_err());
-            assert!(error.ends_with("no response sent"), "{label}: {error}");
-            assert_eq!(observe(&c.directory).applied_marker(), assessed, "{label}");
-            if matches!(path, "screen changed" | "stale claim") {
-                assert!(dispatched.get() >= 1, "{label}");
-            }
+            ),
+        );
+        let label = path;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.ends_with("no response sent"), "{label}: {error}");
+        assert_eq!(observe(&c.directory).applied_marker(), None, "{label}");
+        if matches!(path, "screen changed" | "stale claim") {
+            assert!(dispatched.get() >= 1, "{label}");
         }
     }
 }
@@ -2418,8 +2303,8 @@ fn claude_sends_no_key_if_the_worktree_git_file_disappears_after_launch() {
 }
 
 // The step before spawn reads no record and no consent: it takes the launch's facts from the
-// manifest the launcher holds. Codex and Pi answer no dialog and Agy fixes nothing before spawn,
-// so only Claude's step adds a record; a test's own answerer receives the facts.
+// manifest the launcher holds. Codex, Pi and Agy answer no dialog, so only Claude's step adds a
+// record; a test's own answerer receives the facts.
 #[test]
 fn the_pre_spawn_step_reads_no_record_and_records_only_for_an_answering_policy() {
     for yolo in [false, true] {

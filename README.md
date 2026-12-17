@@ -111,7 +111,7 @@ there that nobody closed. The refusal also applies to a launch you start there y
 | --- | --- |
 | Codex (`codex`) | 0.147.0 |
 | Claude Code (`claude`) | 2.1.302 stable |
-| Agy (`agy`) | 1.1.12 |
+| Agy (`agy`) | 1.5.17 |
 | Pi (`pi`) | 0.84.1 |
 
 Codex follow-ups require 0.149.0 or newer; no shared daemon is required. Claude needs working
