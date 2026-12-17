@@ -547,6 +547,34 @@ fn receipt_rejects_other_events_and_a_second_executed_send() {
 }
 
 #[test]
+fn messenger_refuses_a_non_unicode_tab_executable_before_writing_hooks() {
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"/opt/agent-bridge-\xff".to_vec())
+    };
+    #[cfg(windows)]
+    let executable = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xD800])
+    };
+    let root = tempfile::tempdir().unwrap();
+    let directory = managed_session_directory(root.path());
+    let files = test_files(&directory);
+    let error = install_message_guard(
+        Path::new(&executable),
+        TEST_REQUEST,
+        &test_guard("exact body"),
+        &files,
+    )
+    .err()
+    .expect("a non-Unicode executable is refused");
+    assert_eq!(error.to_string(), "TAB executable path is not Unicode text");
+    assert!(!files.guard.exists());
+    assert!(!files.settings.exists());
+}
+
+#[test]
 fn messenger_installs_scoped_send_message_hooks_and_cleans_them_up() {
     let root = tempfile::tempdir().unwrap();
     let directory = managed_session_directory(root.path());

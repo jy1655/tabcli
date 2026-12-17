@@ -169,8 +169,9 @@ The detached example returns the session and request ids without waiting for a r
 the same command, omit `--detach`.
 
 `--workspace` defaults to the current directory and must resolve to an existing directory.
-On every platform, the workspace, state root, TAB executable, `--prompt-file` path, selected
-Herdr endpoint and values of `--prompt`, `--title`, `--model` and `--effort` must be Unicode text.
+On every platform, the workspace, state root, TAB executable, provider executable found on
+`PATH`, `--prompt-file` path, selected Herdr endpoint and values of `--prompt`, `--title`,
+`--model` and `--effort` must be Unicode text.
 TAB refuses an unrepresentable value before creating a session and names the field, option or
 endpoint source in its error.
 
@@ -522,7 +523,8 @@ tabcli sessions [--workspace PATH] [--provider PROVIDER] [--state STATE]
     [--sort id|updated] [--json]
 ```
 
-The `sessions --workspace` path must be Unicode text.
+The `sessions --workspace` path, the directory it resolves to and the `--state` value must be
+Unicode text.
 
 ```sh
 tabcli sessions --workspace /path/to/project --state ready --json
@@ -571,7 +573,8 @@ Use `status` to list session observations without changing records.
 tabcli status [--workspace PATH | --all-workspaces] [--provider PROVIDER] [--all] [--json]
 ```
 
-The `status --workspace` path must be Unicode text.
+The `status --workspace` path must be Unicode text. The workspace it resolves to, or the
+current directory without `--workspace`, must be Unicode text too; TAB refuses it as `ask` does.
 
 ```sh
 tabcli status --workspace /path/to/project --json
@@ -1257,7 +1260,9 @@ tabcli search QUERY [--workspace PATH | --all-workspaces] [--provider PROVIDER]
     [--limit N] [--json]
 ```
 
-The `search --workspace` path must be Unicode text.
+The query and the `search --workspace` path must be Unicode text. The workspace it resolves to,
+or the current directory without `--workspace`, must be Unicode text too; TAB refuses it as `ask`
+does.
 
 ```sh
 tabcli search "entry point" --workspace /path/to/project --json
@@ -1355,7 +1360,9 @@ The report starts human output with `scope`, describing the inputs used by these
 - `model` and `effort` are the manifest's launch overrides, not effective runtime settings;
   both are null in provider-only mode.
 - `workspace` is the manifest workspace or the current directory, or null if the scope-only
-  current-directory lookup fails. The provider's `--version` probe runs in a scratch
+  current-directory lookup fails or finds a path that is not Unicode text. When doctor diagnoses
+  a provider and no session manifest names the workspace, it refuses a current directory that is
+  not Unicode text, as `ask` does. The provider's `--version` probe runs in a scratch
   directory, except the one that decides `terminal_selection` inside an hc terminal (below),
   which runs as `ask`'s does, in the directory you run `doctor` from; some provider checks
   run in this workspace. This field does not name every probe's working directory.
@@ -1651,7 +1658,9 @@ even though the launch failed.
 ## consent
 
 Use `consent` to inspect or stop TAB's reuse of workspace trust for a directory. The `PATH`
-operand must be Unicode text. TAB names `consent PATH` in the refusal.
+operand must be Unicode text. TAB names `consent PATH` in the refusal. The directory it resolves
+to must be Unicode text too; TAB refuses it as `workspace` before it reads or writes the state
+root.
 
 ```text
 tabcli consent inspect|revoke|reset PATH [--json]
@@ -1705,6 +1714,9 @@ tabcli settings codex-lifecycle-hooks on|off [--json] # default: on
 tabcli settings claude-question-deflection on|off [--json] # default: on
 tabcli settings codex-question-notice on|off [--json] # default: off
 ```
+
+The report names the settings file beneath the state root, so a state root that is not Unicode
+text is refused before anything is written.
 
 `codex-lifecycle-hooks` controls hook injection for new Codex launches only. It writes TAB's
 setting, never Codex configuration. Existing sessions retain their recorded launch mode and
@@ -2419,6 +2431,8 @@ Fields: `schema_version`, `ok`, `session`, `provider`, `probe`, `scope`, `starte
 `finished_unix_ms`, `configured`, `observations`, and `checks`. Each check has `id`, `availability`,
 `reason_code`, `observed_unix_ms`, `detail`, `next_action`, `evidence`, and optionally
 `next_command` as an argument array. Availability is `available`, `unavailable`, or `unknown`.
+The `tmux` row's evidence `path` and the Agy rows' evidence `store` and `log` are null when that
+path is not Unicode text.
 
 The session `hold` check has reason `not_held`, `session_held`, or `hold_unreadable`; its
 availability is respectively `available`, `unavailable`, or `unknown`.

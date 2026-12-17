@@ -50,15 +50,16 @@ impl Policy {
         if self.parse_order.is_none() {
             return Ok(());
         }
-        // Search's first argument is a query even when its exact text is "--json".
+        // Search's first argument is a query even when its exact text is "--json". A query
+        // that is not Unicode text is refused and not echoed.
         let (options, query) = match self.fields {
             Fields::Search => (
                 args.get(1..).unwrap_or_default(),
-                args.first().map(|query| query.to_string_lossy()),
+                args.first().and_then(|query| query.to_str()),
             ),
             _ => (args, None),
         };
-        let query = query.as_deref().filter(|query| !query.trim().is_empty());
+        let query = query.filter(|query| !query.trim().is_empty());
         envelope::parse_failure(options, error, self.fields(query))
     }
 }

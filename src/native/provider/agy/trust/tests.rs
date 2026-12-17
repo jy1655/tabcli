@@ -706,3 +706,27 @@ fn the_doctor_row_lists_the_sessions_settings_files_or_says_the_listing_failed()
         }
     }
 }
+
+// Agy's settings file is evidence the doctor row names; under a home whose path is not Unicode
+// text the row carries a null `store` instead of a panic.
+#[test]
+fn the_doctor_row_carries_no_store_path_under_a_non_unicode_home() {
+    use super::super::super::super::consent;
+    #[cfg(unix)]
+    let home = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"/home/agy-\xff".to_vec())
+    };
+    #[cfg(windows)]
+    let home = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xD800])
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (workspace, directory) = consented_session(&root);
+    let env = consent::Environment::at_home(Path::new(&home));
+    let row = serde_json::to_value(workspace_trust_check(&workspace, &env, &directory)).unwrap();
+    assert_eq!(row["evidence"]["store"], serde_json::Value::Null, "{row}");
+    assert_eq!(row["evidence"]["workspace"], serde_json::json!(workspace));
+}

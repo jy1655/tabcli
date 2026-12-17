@@ -1,6 +1,7 @@
 //! The `sessions` listing over a state root.
 use super::args::{
-    resolve_explicit_workspace, set_flag_once, set_once, text_option_value, workspace_option_value,
+    resolve_explicit_workspace, set_flag_once, set_once, text_option_value, unicode_option_value,
+    workspace_option_value,
 };
 use crate::native::clock::SystemClock;
 use crate::native::reopen::read_resumed_from;
@@ -44,7 +45,7 @@ pub(super) fn parse(args: &[impl AsRef<OsStr>]) -> Result<NativeCommand> {
             )?,
             "--state" => set_once(
                 &mut state,
-                text_option_value(args, &mut index, "--state")?.into_owned(),
+                unicode_option_value(args, &mut index, "--state")?,
                 "--state",
             )?,
             "--sort" => {

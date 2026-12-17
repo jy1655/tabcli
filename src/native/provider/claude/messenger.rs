@@ -775,6 +775,9 @@ fn install_message_guard(
     guard: &MessageGuard,
     files: &MessengerFiles,
 ) -> Result<MessageGuardFiles> {
+    // The hook command is written as JSON text, which holds only a Unicode path.
+    let bridge_executable =
+        crate::native::session_start::launch_path_text(bridge_executable, "TAB executable")?;
     // Evidence left by an interrupted attempt at this request must not speak for this one.
     for evidence in files.evidence() {
         RecordStore::at(evidence).remove()?;

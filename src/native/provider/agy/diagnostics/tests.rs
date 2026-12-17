@@ -35,6 +35,27 @@ fn diagnostics_describe_agy_owned_fallback_without_claiming_live_delivery() {
     assert_eq!(checks[0].availability, Availability::Unknown);
 }
 
+// A session directory whose path is not Unicode text gives a null `log` in the row's evidence.
+#[test]
+fn the_input_receipt_row_carries_no_log_path_that_is_not_unicode_text() {
+    #[cfg(unix)]
+    let directory = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"/nonexistent/session-\xff".to_vec())
+    };
+    #[cfg(windows)]
+    let directory = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xD800])
+    };
+    let check = input_receipt_check(Some(std::path::Path::new(&directory)));
+    assert_eq!(check.reason_code, "agy_log_missing");
+    assert_eq!(
+        serde_json::to_value(check).unwrap()["evidence"],
+        serde_json::json!({"log": null})
+    );
+}
+
 #[test]
 fn doctor_reports_startup_readiness_and_the_pending_receipt_without_recovery() {
     use super::super::super::super::diagnostics::Availability;

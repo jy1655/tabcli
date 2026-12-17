@@ -940,6 +940,9 @@ pub(in crate::native) fn run(args: &[OsString]) -> Result<()> {
     crate::native::args::unicode_text(workspace, "consent PATH")?;
     let workspace = Path::new(workspace);
     let identity = identity(workspace)?;
+    // The record and the report name the canonical directory, which a Unicode operand can
+    // reach through a link without being Unicode text itself.
+    crate::native::session_start::launch_path_text(&identity.path, "workspace")?;
     let root = Reader::state_root()?;
     if action == "inspect" {
         let path = record_path(&root, &identity.path);

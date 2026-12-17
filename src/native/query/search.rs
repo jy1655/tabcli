@@ -84,7 +84,7 @@ fn search_error_value(query: Option<&String>, error: &anyhow::Error) -> Value {
 
 fn parse_search_options(args: &[impl AsRef<OsStr>]) -> Result<NativeCommand> {
     let (query, options) = args.split_first().context("search requires a query")?;
-    let query = query.as_ref().to_string_lossy();
+    let query = crate::native::args::unicode_text(query.as_ref(), "search QUERY")?;
     if query.trim().is_empty() {
         bail!("search requires a non-empty query");
     }
@@ -142,7 +142,7 @@ fn parse_search_options(args: &[impl AsRef<OsStr>]) -> Result<NativeCommand> {
     // Same canonical form that `sessions --workspace` compares against the manifest.
     let scope = SearchScope::from(workspace_scope("search", workspace, all_workspaces)?);
     Ok(NativeCommand::Search(SearchRequest {
-        query: query.into_owned(),
+        query: query.to_owned(),
         scope,
         provider,
         limit: limit.unwrap_or(SEARCH_DEFAULT_LIMIT),

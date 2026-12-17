@@ -107,8 +107,7 @@ pub(super) fn workspace_trust_check(
     // The session-only settings files are listed only for a session whose launch configured the
     // setting, so the row of any other session keeps the evidence it always had. A listing that
     // could not be completed says so, never an empty list.
-    let mut evidence =
-        serde_json::json!({ "workspace": workspace, "store": home.settings, "log": log_path });
+    let mut evidence = serde_json::json!({ "workspace": workspace, "store": home.settings.to_str(), "log": log_path.to_str() });
     if configured {
         evidence["session_settings"] = match super::session_settings_files(directory) {
             Ok(files) => serde_json::json!({ "complete": true, "files": files }),
@@ -167,7 +166,7 @@ fn input_receipt_check_for_platform(
                 "The session has no agy.log yet; startup readiness and input receipts are unobserved.",
                 NEXT_ACTION,
             )
-            .evidence(serde_json::json!({ "log": log_path }));
+            .evidence(serde_json::json!({ "log": log_path.to_str() }));
         }
         Err(error) => {
             return Check::new(
@@ -177,7 +176,7 @@ fn input_receipt_check_for_platform(
                 format!("{error:#}"),
                 NEXT_ACTION,
             )
-            .evidence(serde_json::json!({ "log": log_path }));
+            .evidence(serde_json::json!({ "log": log_path.to_str() }));
         }
     };
     let startup = observe_startup(&log);
@@ -213,7 +212,7 @@ fn input_receipt_check_for_platform(
         ),
     };
     Check::new(CHECK_ID, Unknown, reason, detail, NEXT_ACTION).evidence(serde_json::json!({
-        "log": log_path,
+        "log": log_path.to_str(),
         "startup_completed": startup.startup_completed(),
         "redraw_required": redraw_required,
         "redraw_after_startup_observed": startup.redraw_after_startup.is_some(),
@@ -244,7 +243,7 @@ pub(super) fn tool_confirmation_check(
             format!(
                 "This session's {AGY_LOG_FILE} shows the pending turn waiting for user approval of {tool} in the terminal. TAB does not answer it. This is the last observed confirmation, not proof that the dialog is still open."
             ),
-            serde_json::json!({"log": directory.join(AGY_LOG_FILE), "tool": tool, "request_id": request_id}),
+            serde_json::json!({"log": directory.join(AGY_LOG_FILE).to_str(), "tool": tool, "request_id": request_id}),
         ),
         Ok(None) => (
             Reason::AGY_TOOL_CONFIRMATION_UNOBSERVED,
