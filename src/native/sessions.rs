@@ -93,7 +93,8 @@ pub(super) fn run(request: SessionsRequest) -> Result<()> {
 }
 
 /// The `sessions` listing over one state root. Listing is also a lifecycle-lock holder: it
-/// converges interrupted completions and closes and repairs dead owners before it reads.
+/// converges interrupted completions and closes and repairs dead owners before it reads,
+/// without waiting for a lifecycle lock another process holds.
 pub(super) fn sessions_in(
     root: &Path,
     request: &SessionsRequest,
@@ -136,9 +137,14 @@ fn sessions_query(
             }
             // Repair runs completion recovery first itself, unconditionally and under the
             // same lifecycle lock, so a listing publishes every finished turn before it
-            // decides on the owner without a separate recovery pass.
-            if repair {
-                let _ = session::close::repair_dead_owner(&Store::open_unchecked(&directory));
+            // decides on the owner without a separate recovery pass. A settled close leaves
+            // Repair nothing to do, and a lifecycle lock another process holds leaves the
+            // session to that holder: the row is read from the records as they are.
+            let store = Store::open_unchecked(&directory);
+            if repair && !session::close::close_settled(&store) {
+                let _ = session::primitives::without_lifecycle_wait(|| {
+                    session::close::repair_dead_owner(&store)
+                });
             }
             let status = Reader::open_unchecked(&directory).status().ok();
             let state = status
@@ -211,7 +217,7 @@ mod tests {
     use crate::native::session::primitives::close_io_test::{self, Point};
     use crate::native::session::test_support::lifecycle::write_test_manifest;
     use crate::native::session::{CoreRecord, SessionState, SessionStatus};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::fs::{self, File};
     use std::rc::Rc;
 
@@ -370,5 +376,76 @@ mod tests {
             status_before
         );
         drop(held);
+    }
+
+    // A listing that finds the recovery lock held stops Repair there: it does not go on to
+    // close a dead owner's session whose completion the holder may still publish.
+    #[test]
+    fn a_busy_recovery_lock_ends_repair_before_the_owner_is_judged() {
+        use crate::native::process_identity::{Gone, ProcessObservation};
+        use crate::native::session::owner::{ControlAttestation, OwnerAttestation};
+        use crate::native::terminal::ownership::NativeSessionOwner;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("session-dead");
+        fs::create_dir_all(directory.join("events")).unwrap();
+        write_test_manifest(&directory);
+        let store = Store::open_unchecked(&directory);
+        store
+            .write_status(&status(SessionState::Working, None))
+            .unwrap();
+        store
+            .write_owner(&NativeSessionOwner {
+                pid: 4242,
+                ..Default::default()
+            })
+            .unwrap();
+        // The holder has the lock during recovery and releases it before the next attempt.
+        let holder: Rc<RefCell<Option<File>>> = Rc::default();
+        let attempts = Rc::new(Cell::new(0));
+        let (hook_holder, hook_attempts, lock_path) = (
+            Rc::clone(&holder),
+            Rc::clone(&attempts),
+            directory.join("turn.claim.lock"),
+        );
+        let judged = Cell::new(false);
+        let result = close_io_test::during(
+            move |point| {
+                if point != LIFECYCLE {
+                    return;
+                }
+                hook_attempts.set(hook_attempts.get() + 1);
+                let mut slot = hook_holder.borrow_mut();
+                match slot.take() {
+                    Some(file) => drop(file),
+                    None if hook_attempts.get() == 1 => {
+                        let file = File::open(&lock_path).unwrap();
+                        file.lock().unwrap();
+                        *slot = Some(file);
+                    }
+                    None => (),
+                }
+            },
+            || {
+                session::primitives::without_lifecycle_wait(|| {
+                    session::close::repair_dead_owner_attested_with(&store, |_| {
+                        judged.set(true);
+                        OwnerAttestation {
+                            process: ProcessObservation::Gone(Gone::Exited),
+                            control: ControlAttestation::NotRecorded,
+                            pid_alive: Some(false),
+                        }
+                    })
+                })
+            },
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .is::<session::primitives::LifecycleBusy>()
+        );
+        assert!(!judged.get());
+        assert!(store.closed_if_present().unwrap().is_none());
+        assert_eq!(attempts.get(), 1);
+        drop(holder);
     }
 }
