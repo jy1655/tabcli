@@ -167,8 +167,11 @@ struct Fake {
     bind_at: Option<Instant>,
     // From this moment every read shows this screen.
     later: Option<(Instant, String)>,
-    // A read that starts from this moment takes this long.
+    // A read that starts from this moment takes this long, or ends refused at its limit when
+    // the helper keeps to it.
     read_takes: Option<(Instant, Duration)>,
+    helper_keeps_limit: bool,
+    read_times: Vec<Instant>,
     changed: bool,
     fail_text: Option<usize>,
     texts: usize,
@@ -223,6 +226,8 @@ impl Fake {
                 bind_at: None,
                 later: None,
                 read_takes: None,
+                helper_keeps_limit: false,
+                read_times: vec![],
                 changed: false,
                 fail_text: None,
                 texts: 0,
@@ -295,8 +300,9 @@ impl Input for Fake {
         }
         Ok(())
     }
-    fn screen(&mut self) -> Result<String> {
+    fn screen(&mut self, until: Instant) -> Result<String> {
         self.calls.push("screen");
+        self.read_times.push(self.now);
         if self.fault == Some("read")
             || (self.fault == Some("final_read") && self.screens.is_empty())
         {
@@ -309,6 +315,10 @@ impl Input for Fake {
             && self.now >= from
         {
             self.now += takes;
+            if self.helper_keeps_limit && self.now > until {
+                self.now = until;
+                bail!("the screen helper timed out");
+            }
         }
         if let Some((from, screen)) = &self.later
             && self.now >= *from
@@ -1839,11 +1849,17 @@ fn a_return_that_started_no_turn_is_reported_before_the_request_deadline() {
         move |token: &str, _: &str| unsent(&json, token).absorbed
     };
     type Screen = Box<dyn Fn(&str, &str) -> String>;
-    let cases: [(Screen, &str, &str); 5] = [
+    let cases: [(Screen, &str, &str); 6] = [
         (Box::new(saved(UNSENT[0])), UNSENT_WORKSPACE, "populated"),
         (Box::new(saved(UNSENT[1])), UNSENT_WORKSPACE, "populated"),
         (
             Box::new(|token, _| saved_screen(REFUSED, token)),
+            UNSENT_WORKSPACE,
+            "populated",
+        ),
+        // Without the notice, the status row that names the workspace is the evidence.
+        (
+            Box::new(|token, _| saved_screen(REFUSED, token).replace(NOTICE, "")),
             UNSENT_WORKSPACE,
             "populated",
         ),
@@ -1868,6 +1884,10 @@ fn a_return_that_started_no_turn_is_reported_before_the_request_deadline() {
         assert!(elapsed >= Duration::from_secs(61), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(63), "{elapsed:?}");
         assert_eq!((io.texts, io.returns.len()), (2, 1));
+        // The screen that decided is the last one read, and the binding was read after it: no
+        // later read can hide a binding that arrives meanwhile.
+        assert_eq!(io.calls[io.calls.len() - 2..], ["screen", "binding"]);
+        assert_eq!(io.read_times.len(), 3);
         settle(claim, Err(error));
         // The claim stays, so a turn that starts later still settles this request.
         assert_eq!(
@@ -1881,11 +1901,44 @@ fn a_return_that_started_no_turn_is_reported_before_the_request_deadline() {
 
 #[test]
 fn an_overdue_binding_is_awaited_while_the_screen_shows_no_unsent_draft() {
-    for case in ["running", "empty", "blank", "unreadable"] {
+    for case in [
+        "running",
+        "form",
+        "bare form",
+        "no composer",
+        "empty",
+        "blank",
+        "unreadable",
+        "stalled",
+    ] {
         for arrives in [false, true] {
             let (mut io, claim, prompt) = Fake::new();
             match case {
                 "running" => io.fallback = saved_screen(RUNNING, &io.token),
+                // A form in place of the composer, with and without the working indicator: the
+                // last column-zero prompt row is then the one in the history.
+                "form" | "bare form" => {
+                    let running = saved_screen(RUNNING, &io.token);
+                    let composer = running.rfind("› Ask Codex").unwrap();
+                    let mut above = running[..composer].to_owned();
+                    if case == "bare form" {
+                        above.truncate(above.find("• Working").unwrap());
+                    }
+                    io.fallback = format!(
+                        "{above}  Field 1/1\n  Which region?\n\n  › Type your answer\n\n  enter to submit | esc to cancel\n"
+                    );
+                }
+                // The history and the status rows, with no composer between them.
+                "no composer" => {
+                    let running = saved_screen(RUNNING, &io.token);
+                    assert!(running.contains("› Ask Codex to do anything"));
+                    io.fallback = running.replace("› Ask Codex to do anything", "");
+                }
+                "stalled" => {
+                    let overdue = PASTE_SPLIT_GAP + SUBMIT_SETTLE + Duration::from_secs(60);
+                    io.read_takes = Some((io.now + overdue, REQUEST));
+                    io.helper_keeps_limit = true;
+                }
                 "empty" => {}
                 "blank" => io.fallback = String::new(),
                 "unreadable" => io.fault = Some("final_read"),
@@ -1896,10 +1949,19 @@ fn an_overdue_binding_is_awaited_while_the_screen_shows_no_unsent_draft() {
             let (result, elapsed) = run_long(&mut io, &prompt, WORKSPACE);
             if arrives {
                 assert!(result.is_ok(), "{case}");
-                assert!(elapsed >= Duration::from_secs(300) && elapsed < Duration::from_secs(301));
-                // One look at the screen every five seconds, not at every binding poll.
-                let reads = io.calls.iter().filter(|call| **call == "screen").count();
-                assert!((40..=52).contains(&reads), "{case}: {reads}");
+                // A stalled look holds back the next binding read for up to its five seconds.
+                let lag = Duration::from_secs(if case == "stalled" { 5 } else { 1 });
+                let arrival = Duration::from_secs(300);
+                assert!(elapsed >= arrival && elapsed < arrival + lag, "{case}");
+                // One look at the screen every five seconds, not at every binding poll, and
+                // a stalled look gives the binding its turn after five.
+                let looks = &io.read_times[2..];
+                assert_eq!(looks.len(), 48, "{case}");
+                let poll = Duration::from_secs(5);
+                assert!(
+                    looks.windows(2).all(|two| two[1] - two[0] == poll),
+                    "{case}"
+                );
             } else {
                 let error = result.as_ref().unwrap_err();
                 assert!(error.delivery_may_have_occurred());
@@ -1957,6 +2019,40 @@ fn a_draft_that_never_completes_is_reported_before_the_request_deadline() {
         assert!(elapsed < settled + Duration::from_secs(1), "{elapsed:?}");
         assert!(!io.calls.contains(&"submit"));
         settle(claim, Err(error));
+    }
+}
+
+#[test]
+fn a_screen_read_that_outlasts_the_draft_limit_authorizes_no_return() {
+    for during_settle in [false, true] {
+        for helper_keeps_limit in [false, true] {
+            let (mut io, claim, prompt) = Fake::new();
+            let observed = io.now
+                + PASTE_SPLIT_GAP
+                + if during_settle {
+                    SUBMIT_SETTLE
+                } else {
+                    Duration::ZERO
+                };
+            io.screens = if during_settle {
+                [frame(&prompt)].into()
+            } else {
+                Default::default()
+            };
+            io.fallback = frame("bo");
+            // The read that starts in the 59th second shows the complete draft, too late.
+            let late = observed + Duration::from_secs(59);
+            io.later = Some((late, frame(&prompt)));
+            io.read_takes = Some((late, Duration::from_secs(3)));
+            io.helper_keeps_limit = helper_keeps_limit;
+            let (result, elapsed) = run_long(&mut io, &prompt, WORKSPACE);
+            let error = result.unwrap_err();
+            assert!(error.delivery_may_have_occurred());
+            let limit = observed + Duration::from_secs(60) - (io.now - elapsed);
+            assert!(elapsed <= limit + Duration::from_secs(if helper_keeps_limit { 0 } else { 2 }));
+            assert!(!io.calls.contains(&"submit"));
+            settle(claim, Err(error));
+        }
     }
 }
 
