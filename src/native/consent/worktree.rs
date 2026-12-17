@@ -3,7 +3,7 @@
 //! worktree, and that worktree is then trusted. It establishes nothing else about Git: it runs
 //! no `git`, does not read or evaluate Git configuration (a repository with `core.worktree` or
 //! unusual extensions is judged by its registration alone), and does not inspect `HEAD`,
-//! objects or refs. See AGENTS.md, Trust Store Boundary.
+//! objects or refs. See docs/agents/trust.md.
 //!
 //! The steps, for a canonical workspace `W`:
 //! 1. `W/.git` is a regular file, reached without a link, holding `gitdir: <path>` and only line

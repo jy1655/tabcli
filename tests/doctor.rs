@@ -1714,7 +1714,7 @@ fn hold_check_reports_each_part_without_changing_other_checks() {
 fn agy_workspace_trust_rows_are_observed_from_the_callers_home() {
     const OBSERVATION: &str =
         "Observation only: doctor never answers the dialog or edits Agy's settings.";
-    const WITHHELD: &str = "Every paste (the Windows initial prompt and every follow-up) is withheld meanwhile, because a paste onto the dialog is lost and its Enter would approve the folder; an argument-delivered initial prompt still runs behind the dialog.";
+    const WITHHELD: &str = "Every paste (the Windows initial prompt and every follow-up) is withheld meanwhile, because a paste onto the dialog is lost and its Enter would approve the folder. On macOS and Linux, TAB passes the initial prompt as a launch argument. Before 1.5.32 Agy runs it behind the trust dialog. From 1.5.32 Agy waits for the answer and exits without running the prompt on a decline.";
     const RECOVERY: &str = "If the managed terminal shows the trust dialog, approve it there and send the prompt again; if it shows the composer or the prompt is still withheld afterwards, close this session and start a new one";
     let fixture = Fixture::new("agy");
     let home = tempfile::tempdir().unwrap();

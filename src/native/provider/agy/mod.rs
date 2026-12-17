@@ -200,8 +200,8 @@ fn send_terminal_follow_up<R: Runtime>(
         // receipt offset and pastes.
         deliver_terminal_turn(turn, prompt_path, None, runtime)
     } else {
-        // Argument prompts run behind the trust dialog; each macOS follow-up needs trust, readiness
-        // and a receipt before it can count as delivered. See AGENTS.md, Current Agy Boundary.
+        // An argument prompt takes no paste evidence; each macOS follow-up needs trust, readiness
+        // and a receipt before it can count as delivered. See docs/agents/agy.md.
         deliver_terminal_turn(
             turn,
             prompt_path,
@@ -315,7 +315,8 @@ impl NativeProviderAdapter for AgyAdapter {
     }
 
     fn initial_wait_observation(&self) -> Option<super::InitialWaitObservation> {
-        // No Agy screen is known to show that an argument-delivered request cannot start.
+        // Agy 1.5.32 or newer holds an argument-delivered request behind the trust dialog, but
+        // no screen of that state has been measured. See docs/agents/agy.md.
         None
     }
 
@@ -453,7 +454,7 @@ impl NativeProviderAdapter for AgyAdapter {
                 CheckId::AGY_FOLLOW_UP,
                 Unknown,
                 Reason::AGY_TERMINAL_FALLBACK,
-                "Agy owns terminal-paste follow-up and transcript result monitoring. No verified first-party input path into a running interactive session is integrated. The Windows initial prompt and every macOS and Linux follow-up wait for Agy's own log to show startup readiness; a Windows follow-up skips that wait. Every paste requires a HandleUserInput receipt and waits until Agy's own trust store lists the exact workspace, or the session's launch configured Agy's session-only setting that trusts it while its consent still holds, and the session's own log shows that it loaded the workspace customizations; the trust is checked again immediately before the paste. The macOS and Linux initial prompt is a launch argument and never waits.",
+                "Agy owns terminal-paste follow-up and transcript result monitoring. No verified first-party input path into a running interactive session is integrated. The Windows initial prompt and every macOS and Linux follow-up wait for Agy's own log to show startup readiness; a Windows follow-up skips that wait. Every paste requires a HandleUserInput receipt and waits until Agy's own trust store lists the exact workspace, or the session's launch configured Agy's session-only setting that trusts it while its consent still holds, and the session's own log shows that it loaded the workspace customizations; the trust is checked again immediately before the paste. On macOS and Linux, TAB passes the initial prompt as a launch argument. Before 1.5.32 Agy runs it behind the trust dialog. From 1.5.32 Agy waits for the answer and exits without running the prompt on a decline.",
                 "Inspect the managed owner and terminal; retain this fallback until Agy offers a verified native path.",
             ),
             input_receipt_check(context.directory),
@@ -770,7 +771,7 @@ const HOOKS_LOADED_SOURCE: &str = "hooks_manager.go";
 const STARTUP_QUIET_PERIOD: Duration = Duration::from_millis(3500);
 
 // After workspace trust, require startup, a Windows console redraw, and the quiet
-// period. See AGENTS.md's Current Agy Boundary for the trust and readiness evidence.
+// period. See docs/agents/agy.md for the trust and readiness evidence.
 const WINDOWS_STARTUP_READINESS_TIMING: ReadinessTiming = ReadinessTiming {
     quiet_period: STARTUP_QUIET_PERIOD,
     redraw_required: true,
