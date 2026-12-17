@@ -691,8 +691,9 @@ keeps the claim installed and fails the release.
 Under the lifecycle lock, an accepted completion is written as a completion journal. Recovery
 validates it, publishes its event, updates status, releases the matching claim, and removes the
 journal. Publication requires `created_unix_ms`, validates the journal's identity and status,
-and checks the event bytes and size limit. It does not impose a timestamp range or elapsed-time
-bound. A damaged receipt does not suppress an independently verified provider completion, but
+and checks the event bytes and size limit. Every non-null field whose name ends in `_unix_ms`
+must be an unsigned integer that fits in 64 bits; within that range there is no plausibility or
+elapsed-time bound. A damaged receipt does not suppress an independently verified provider completion, but
 request lookup remains explicitly unresolved rather than guessing another result.
 
 Readers apply the same publication predicate without completing these writes. Thus a timeline
