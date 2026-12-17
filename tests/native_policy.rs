@@ -307,7 +307,8 @@ fn immutable_release_gate(step: &str) -> bool {
     step.contains("repos/${GH_REPO}/immutable-releases")
         && step.contains(".enabled == true")
         && step.contains("GH_TOKEN: ${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}")
-        && !step.contains("GH_TOKEN: ${{ github.token }}")
+        && !workflow_identifiers(&step.to_ascii_lowercase())
+            .any(|(name, after)| name == "github" && workflow_github_reads_token(after))
 }
 
 const GITHUB_TOKEN_FALLBACKS: [&str; 3] = [
@@ -598,6 +599,8 @@ fn release_job_needs(job: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+// The release-workflow checks below catch an ordinary edit made by mistake, not one written to
+// get past them: they read plain text through these helpers rather than parse YAML.
 fn workflow_identifier_part(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
@@ -633,18 +636,23 @@ fn workflow_text_may_read_credentials(text: &str) -> bool {
     alias
         || workflow_identifiers(&text).any(|(name, after)| match name {
             "secrets" => true,
-            "github" => after
-                .trim_start()
-                .strip_prefix('.')
-                .map(str::trim_start)
-                .is_none_or(|property| {
-                    let length = property
-                        .find(|c| !workflow_identifier_part(c))
-                        .unwrap_or(property.len());
-                    matches!(&property[..length], "" | "token")
-                }),
+            "github" => workflow_github_reads_token(after),
             _ => false,
         })
+}
+
+/// The property after a `github` identifier (`github.sha` gives `sha`); None without a `.`, as
+/// in an index (`github['sha']`) or the whole object.
+fn workflow_github_property(after: &str) -> Option<&str> {
+    let property = after.trim_start().strip_prefix('.')?.trim_start();
+    let length = property
+        .find(|c| !workflow_identifier_part(c))
+        .unwrap_or(property.len());
+    Some(&property[..length])
+}
+
+fn workflow_github_reads_token(after: &str) -> bool {
+    workflow_github_property(after).is_none_or(|property| matches!(property, "" | "token"))
 }
 
 /// Whether `text` has an `if` key, however it is quoted or spaced, or an explicit key (`? if`),
@@ -723,13 +731,30 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
         && !workflow_text_may_read_credentials(&header);
     let unconditional = !job.contains("continue-on-error") && !workflow_text_has_if_key(job);
     // Publication runs only after the check succeeded, and never runs the candidate itself.
+    let publish_keys = publish
+        .lines()
+        .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let publish_text = publish.to_ascii_lowercase();
+    let checkouts = workflow_identifiers(&publish_text)
+        .filter(|(name, after)| {
+            *name == "actions"
+                && after
+                    .strip_prefix("/checkout")
+                    .is_some_and(|rest| !rest.starts_with(workflow_identifier_part))
+        })
+        .count();
+    let candidate = workflow_identifiers(&publish_text).any(|(name, after)| match name {
+        "github" => workflow_github_property(after).is_none_or(|property| property == "sha"),
+        "github_sha" | "verify_windows_archive_text" => true,
+        _ => false,
+    });
     let publication_waits = release_job_needs(publish).contains(&WINDOWS_TEXT_JOB)
-        && !publish
-            .lines()
-            .any(|line| line.starts_with("    if:") || line.starts_with("    continue-on-error:"))
-        && publish.matches("uses: actions/checkout@").count() == 1
-        && !publish.contains("github.sha")
-        && !publish.contains(verifier);
+        && !workflow_text_has_if_key(&publish_keys)
+        && !publish_keys.contains("continue-on-error")
+        && checkouts == 1
+        && !candidate;
     release_job_needs(job) == ["validate", "build"]
         && inputs
         && check_runs
@@ -1049,17 +1074,34 @@ fn release_checks_the_windows_text_members_before_publication() {
 
 /// Whether a rehearsal (`workflow_dispatch`) of `workflow` can reach no release write.
 fn release_rehearsal_cannot_publish(workflow: &str) -> bool {
+    // Any `gh release` subcommand, however spaced.
     let release_steps = workflow
         .split("\n      - ")
-        .filter(|step| step.contains("gh release create") || step.contains("gh release edit"))
+        .filter(|step| {
+            workflow_identifiers(step).any(|(name, after)| {
+                name == "gh"
+                    && after
+                        .trim_start_matches(' ')
+                        .strip_prefix("release")
+                        .is_some_and(|rest| !rest.starts_with(workflow_identifier_part))
+            })
+        })
         .collect::<Vec<_>>();
-    // Only a rehearsal may continue without the immutable-release token.
-    let tolerated_only_in_rehearsal = workflow.match_indices("exit 0").all(|(index, _)| {
-        let before = &workflow[..index];
-        before
-            .rfind("if [ \"$GITHUB_EVENT_NAME\" = \"workflow_dispatch\" ]; then")
-            .is_some_and(|condition| !before[condition..].contains("\n            fi\n"))
-    });
+    // Only a rehearsal may continue without the immutable-release token: every `exit` without a
+    // failure status, `exit 0` or a bare `exit`, sits in the rehearsal branch.
+    let tolerated_only_in_rehearsal = workflow_identifiers(workflow)
+        .filter(|(name, after)| {
+            *name == "exit"
+                && !after
+                    .trim_start_matches(' ')
+                    .starts_with(|c: char| ('1'..='9').contains(&c))
+        })
+        .all(|(name, after)| {
+            let before = &workflow[..workflow.len() - after.len() - name.len()];
+            before
+                .rfind("if [ \"$GITHUB_EVENT_NAME\" = \"workflow_dispatch\" ]; then")
+                .is_some_and(|condition| !before[condition..].contains("\n            fi\n"))
+        });
     release_steps.len() == 2
         && release_steps
             .iter()
@@ -1138,7 +1180,7 @@ fn release_artifact_job_is_isolated_from_mutable_terminal_app_installs() {
 }
 
 fn release_build_skips_mutable_installs(build_job: &str) -> bool {
-    !build_job.contains("brew install --cask")
+    !workflow_identifiers(build_job).any(|(name, _)| name == "brew")
 }
 
 fn workflow_step_script(workflow: &str, marker: &str) -> String {

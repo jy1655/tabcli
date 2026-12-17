@@ -101,7 +101,9 @@ def check(root):
             errors.append(f"{name}: cannot inspect non-UTF-8 content")
             continue
         checked += 1
-        lines = text.splitlines()
+        # Only "\n" ends a line, as for the escaped strings below; splitlines() also breaks at
+        # form feeds and Unicode line separators.
+        lines = text.split("\n")
         findings = {number: set(non_english_letters(line))
                     for number, line in enumerate(lines, 1)}
         if path.suffix.lower() in {".json", ".jsonl", ".yaml", ".yml"}:

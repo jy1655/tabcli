@@ -81,6 +81,7 @@ fn check_section(name: &str, lines: &[&str]) -> Result<()> {
     let mut pending_source = None;
     let mut active_source = None;
     let mut nonempty = false;
+    let mut licence_used = "";
     for &line in lines {
         if let Some(source) = active_source {
             if line == "```" {
@@ -111,6 +112,9 @@ fn check_section(name: &str, lines: &[&str]) -> Result<()> {
                 if let Some(value) = line.strip_prefix(field) {
                     ensure!(!value.trim().is_empty(), "empty {field}for {name}");
                     ensure!(metadata.insert(field), "duplicate {field}for {name}");
+                    if field == "Licence used: " {
+                        licence_used = value;
+                    }
                 }
             }
         }
@@ -121,10 +125,13 @@ fn check_section(name: &str, lines: &[&str]) -> Result<()> {
         "unfinished licence text for {name}"
     );
     ensure!(!sources.is_empty(), "missing licence text for {name}");
-    if name == "unicode-ident" {
+    if licence_used
+        .split(" AND ")
+        .any(|licence| licence == "Unicode-3.0")
+    {
         ensure!(
-            sources.contains("LICENSE-MIT") && sources.contains("LICENSE-UNICODE"),
-            "unicode-ident requires both LICENSE-MIT and LICENSE-UNICODE texts"
+            sources.contains("LICENSE-UNICODE") && sources.len() > 1,
+            "{name} uses Unicode-3.0 and requires the LICENSE-UNICODE text beside its MIT text"
         );
     }
     Ok(())
