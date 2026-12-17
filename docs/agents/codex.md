@@ -112,9 +112,10 @@
   live verification. No Codex configuration file or daemon is changed.
 - On native Windows the adapter refuses a Herdr terminal in `surface_support` before any
   resolution, probe, or session exists, and `prepare_launch` applies the same decision to
-  a recorded handle as a backstop: the initial prompt there is the injected console paste
-  below (text without Return, then one Return against the exact accepted screen), which
-  `terminal.send` cannot do, and the launch-argument route above would put the multi-line
+  a recorded handle as a backstop, at every version: with injected lifecycle hooks the initial
+  prompt there is the injected console paste below (text without Return, then one Return
+  against the exact accepted screen), which `terminal.send` cannot do, without them it is the
+  legacy console route, and the launch-argument route above would put the multi-line
   framed prompt on a Windows command line (32,767 characters; 8,191 and no line break
   through an npm `codex.cmd`).
   Inside an hc terminal the automatic choice for Codex is therefore the managed console, the

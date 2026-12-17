@@ -607,10 +607,12 @@ fn release_checks_windows_text_before_publication(workflow: &str) -> bool {
         .split_once("\nenv:\n")
         .map(|(_, rest)| {
             // Indented bindings, blank lines and comments, which may start in column zero.
+            // Only the bindings can bind a secret, so comment-only lines are left out.
             rest.lines()
                 .take_while(|line| {
                     line.is_empty() || line.starts_with(' ') || line.starts_with('#')
                 })
+                .filter(|line| !line.trim_start().starts_with('#'))
                 .collect::<Vec<_>>()
                 .join("\n")
         })
@@ -648,26 +650,49 @@ fn release_checks_the_windows_text_members_before_publication() {
         &without_job
     ));
     assert_eq!(workflow.matches("\nenv:\n").count(), 1);
-    // Insert after the first workflow-level binding, so the comment sits between two bindings.
-    let bindings = workflow.find("\nenv:\n").unwrap() + "\nenv:\n".len();
-    assert!(workflow[bindings..].starts_with("  RELEASE_TAG: "));
-    let after_first = bindings + workflow[bindings..].find('\n').unwrap() + 1;
-    for (comment, inherited) in [
-        (
-            "# A comment in column zero.\n",
-            "${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}",
-        ),
-        ("", "${{ github.token }}"),
+    let env = workflow.find("\nenv:\n").unwrap() + "\nenv:\n".len();
+    // Insert after the workflow-level RELEASE_TAG binding, found by name.
+    let after_release_tag = |workflow: &str, text: &str| {
+        let binding = workflow.find("\n  RELEASE_TAG: ").unwrap() + 1;
+        let end = binding + workflow[binding..].find('\n').unwrap() + 1;
+        format!("{}{text}{}", &workflow[..end], &workflow[end..])
+    };
+    let token_comment = "  # Bind no secret or github.token here.\n";
+    // Comments are not bindings, wherever they sit in the block.
+    let comment_below_env = format!(
+        "{}  # A comment directly below env.\n{}",
+        &workflow[..env],
+        &workflow[env..]
+    );
+    let comment_between_bindings = after_release_tag(
+        &workflow,
+        &format!("{token_comment}  RELEASE_NOTE: fixture\n"),
+    );
+    for (harmless, workflow) in [
+        ("comment below env", &comment_below_env),
+        ("comment between bindings", &comment_between_bindings),
     ] {
-        let mutated = format!(
-            "{}{comment}  INHERITED_TOKEN: {inherited}\n{}",
-            &workflow[..after_first],
-            &workflow[after_first..]
-        );
         assert!(
-            !release_checks_windows_text_before_publication(&mutated),
-            "workflow-level {inherited}"
+            release_checks_windows_text_before_publication(workflow),
+            "{harmless}"
         );
+    }
+    for base in [&workflow, &comment_below_env] {
+        for (comment, inherited) in [
+            (
+                "# A comment in column zero.\n",
+                "${{ secrets.IMMUTABLE_RELEASES_READ_TOKEN }}",
+            ),
+            ("", "${{ github.token }}"),
+            (token_comment, "${{ github.token }}"),
+        ] {
+            let mutated =
+                after_release_tag(base, &format!("{comment}  INHERITED_TOKEN: {inherited}\n"));
+            assert!(
+                !release_checks_windows_text_before_publication(&mutated),
+                "workflow-level {inherited}"
+            );
+        }
     }
     let check = release_step(job, WINDOWS_TEXT_STEP).unwrap();
     let download = release_step(job, "      - uses: actions/download-artifact@").unwrap();

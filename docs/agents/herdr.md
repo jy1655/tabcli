@@ -351,8 +351,10 @@
   before resolution and probing,
   and again with the probed version right after the CLI version probe, handing the
   admitted `Transport` straight into initial delivery. On Windows Herdr, Codex
-  refuses immediately: its initial prompt is the injected console paste (#124), text without Return and one
-  Return against the exact accepted screen, which `terminal.send` cannot do, and the
+  refuses immediately at every version: on a launch with injected lifecycle hooks its initial
+  prompt is the injected console paste (#124), text without Return and one Return against the
+  exact accepted screen, which `terminal.send` cannot do (a supported Codex below 0.163.0 or a
+  launch with lifecycle hooks off takes the legacy console route instead), and the
   launch-argument route used elsewhere would put the multi-line prompt on a Windows command
   line (32,767 characters; 8,191 and no line break through `codex.cmd`). Off Windows, Codex
   admits Herdr pre-probe and enforces stable 0.169.0 or newer once the version is known,
