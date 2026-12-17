@@ -35,8 +35,8 @@ through its test harness. Without Node.js, that test fails with an explicit prer
 On native Windows, the unit tests require PowerShell 7 (`pwsh.exe`) on an absolute `PATH`
 entry, as managed sessions do.
 
-Use macOS or native Windows to develop and exercise managed sessions. Linux can run the
-platform-independent checks; Linux managed sessions are not supported.
+Use macOS, native Windows or Linux to develop and exercise managed sessions. Linux runs them
+through tmux or Herdr Core; Linux processes in WSL are not verified.
 For live work, install and authenticate the provider CLI and install the terminal application
 being tested. On macOS, install Ghostty and iTerm2 for the AppleScript compile test; see
 [Testing](docs/testing.md). Native Windows sessions use PowerShell 7.

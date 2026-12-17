@@ -36,6 +36,8 @@ request: request-1791285060000000000-4281-0
 parse_args_from parses the command-line arguments.
 ```
 
+`tabcli hold SESSION`을 실행하면 `tabcli hold SESSION --release`를 실행할 때까지 후속 요청을 거부합니다. 진행 중인 턴은 계속됩니다.
+
 작업을 마치면 세션을 닫습니다. 기록된 결과는 닫은 뒤에도 남습니다.
 
 ```sh
@@ -78,6 +80,8 @@ Linux는 기본적으로 tmux 3.2 이상을 사용하며 GUI 창을 열지 않�
 `tmux -S '<socket>' attach` 명령(JSON의 `attach_command`)으로 접속합니다.
 [Linux / tmux](docs/terminals.md#linux--tmux)를 참고합니다.
 
+`ask`, `reopen`, `self-test`는 기본적으로 Codex 메모리 작업 공간(`$CODEX_HOME/memories`, 기본값 `~/.codex/memories`)이나 그 안의 디렉터리에서는 세션이나 터미널을 만들기 전에 모든 에이전트 CLI의 실행을 거부합니다. Codex의 백그라운드 메모리 정리가 그곳에서 TAB 세션을 시작하고 아무도 닫지 않은 일이 있었기 때문입니다. 사용자가 그곳에서 직접 시작한 실행도 거부하며, `tabcli settings codex-memory-workspace allow`로 허용합니다. [`ask`](docs/cli.md#ask)를 참고합니다.
+
 macOS와 Linux에서는 `--terminal herdr`로 실행 중인 Herdr Core(`hc`) 안에 세션을 엽니다. Herdr 터미널 내부에서는 자동 감지합니다. [Herdr 지원](docs/terminals.md#herdr-core-on-macos-and-linux)을 참고하세요. Windows에서도 Claude, Agy, Pi는 [로컬 Herdr Core](docs/terminals.md#herdr-core-on-native-windows)를 사용할 수 있습니다.
 
 Warp는 접근이 허용된 공식 Control 연결과 탭·창 생성 기능이 있어야 사용할 수 있습니다. 터미널 입력을 제출하지 못하므로 Agy와 Pi의 후속 요청은 지원하지 않습니다. 로그인한 CLI로 요청·결과·후속 요청·종료를 거치는 경로도 미검증입니다. 이 두 CLI에는 다른 터미널을 사용합니다.
@@ -94,8 +98,11 @@ Codex 후속 요청에는 0.149.0 이상이 필요하며 공유 데몬은 필요
 - [2026-10-28 Ghostty 1.4.0, 배포된 0.4.29](docs/verification/2026-10-28-macos-104-ghostty-1.4.0.md):
   잠금 해제 상태의 Codex cold/warm 시작, 네 CLI의 요청·후속 요청·종료와 다른 탭·분할 화면 보존을 확인했습니다.
   기존 신뢰·승인과 명시적 `--yolo`를 사용했습니다. 1.4.0의 잠금 화면 동작은 미검증입니다.
+- [2026-10-23 macOS, Claude에 설정한 Stop 훅 검증](docs/verification/2026-10-23-macos-249-claude-completion.md): 설정한 훅이 초안을 이어 가게 한 뒤에도 `ask`와 `tell`이 최종 답을 게시했습니다. 준비 신호를 끈 경우, 일반 권한 모드와 백그라운드 이어짐도 이 기록에 포함됩니다.
 - [2026-10-22 Windows, Claude 네이티브 완료 재검증](docs/verification/2026-10-22-windows-260-reverification.md): `fa50fb8`의 첫 재검증은 백그라운드 이어짐 사례에서 실패했습니다. 수정한 `49bb9d1` 실행 파일은 Claude Code 2.1.308에서 백그라운드 `ask`와 `tell`의 표식 없는 중간 답을 후보로만 두고, 표식이 붙은 최종 답을 원래 TAB id로 게시했습니다. 표식 없는 실제 최종 답은 호출자 제한 시간이 지난 뒤에도 대기 상태로 남았습니다. 이 검증은 표식 프로토콜을 확인한 것이며 provider가 보장하는 부모 관계를 확인한 것은 아닙니다.
-- [2026-10-19 Windows, Claude 네이티브 완료 소유자 확인](docs/verification/2026-10-19-windows-249-claude-native-completion.md): `ask`와 `tell`은 차단된 Stop 초안을 게시하지 않고 이후 최종 답을 게시했으며, 보호 태그 인용도 확인했습니다. 훅을 끄면 준비 신호가 나오지 않았습니다. 표식 누락 결과는 2026-10-22 수정으로 대체되었습니다. 지금은 표식 없는 바인딩 답을 게시하지 않고 후보로 보관합니다.
+- [2026-10-19 Windows, Claude 네이티브 완료 소유자 확인](docs/verification/2026-10-19-windows-249-claude-native-completion.md): `ask`와 `tell`은 차단된 Stop 초안을 게시하지 않고 이후 최종 답을 게시했으며, 보호 태그 인용도 확인했습니다. 훅을 끄면 준비 신호가 나오지 않았습니다. 표식 누락 결과는 2026-10-22 수정으로 대체되었습니다. 지금은 표식 없는 바인딩 답을 게시하지 않고 후보로 보관합니다. 이 기록은 소유자가 진단 모듈로 확인한 결과와 검증하지 않은 사용자 설정 명령 훅을 구분합니다.
+- [2026-10-18 Windows, Codex 초기 붙여넣기 증거(0.4.18)](docs/verification/2026-10-18-windows-124-paste-evidence.md): 주입 방식의 Codex 실행은 본문과 요청 표식을 따로 쓰고, 화면에 표식이 나타난 것을 확인한 뒤 보호된 Return을 한 번 보내며, 요청 바인딩을 근거로 Sent를 확정합니다. 롤아웃 텍스트가 프레임된 프롬프트와 바이트 단위로 같았던 세 번의 실제 실행, 대체 화면, 기존 경로와 선택 화면 거부를 확인했습니다. 문서화된 거부 조건은 [Codex](docs/providers.md#codex)를 참고합니다.
+- [2026-10-18 Windows, Codex 수명 주기 훅(0.4.17)](docs/verification/2026-10-18-windows-127-codex-lifecycle-hooks.md): stdin 훅이 턴을 바인딩하고, transcript 이벤트가 바인딩된 요청을 확정하며, Windows에서는 입력창이 빈 것을 확인한 뒤 붙여넣습니다. #127의 긴 페이로드 재현, 턴 조정, 사용자 Stop 훅, 선택 화면 차단과 notify 대체 경로를 codex-cli 0.163.0으로 실제 실행했습니다. notify 대체 경로, 훅 신뢰 진단과 `settings codex-lifecycle-hooks off`는 [Codex](docs/providers.md#codex)를 참고합니다.
 - [2026-10-15 macOS, 배포된 0.4.9](docs/verification/2026-10-15-macos-0.4.9.md): 배포 후 iTerm2에서 네 provider의 self-test를 모두 확인했습니다. Codex·Claude는 기본값, Pi는 명시한 모델, Agy는 `--yolo`를 사용했습니다. 별도 Ghostty 검사는 설치된 실행 파일과 이미 실행 중인 앱을 사용했습니다.
 - [2026-10-07 Windows, 0.2.6](docs/verification/2026-10-07-windows-0.2.6.md): 기본 권한 모드에서 Codex·Claude·Pi의 두 요청과 종료를 확인했습니다. Agy는 도구 승인 대기가 기록된 상태로 초기 결과 제한 시간을 넘겼으며 세션은 종료했습니다.
 - [2026-10-07 macOS, 0.2.5](docs/verification/2026-10-07-macos-0.2.5.md): iTerm2에서 Codex·Claude·Agy·Pi의 초기 요청·후속 요청·종료를 모두 확인했습니다.
@@ -206,6 +213,10 @@ pi install "$(pwd)/integrations/pi"
 ```sh
 tabcli result session-K7m2Qx --request request-1791285000000000000-4217-0 --wait
 ```
+
+여러 요청을 함께 기다리려면 `tabcli wait SESSION/REQUEST SESSION/REQUEST --json`을 실행합니다. `--questions`를 붙이면 완료 전에 보관된 Codex 또는 Claude의 질문이 나타날 때 반환합니다. 이미 본 질문을 건너뛰려면 반환된 커서를 `--after-question`에 넣어 다시 기다립니다. 이 옵션은 질문을 관찰할 뿐 답하지 않습니다. 대기는 처음 관찰한 종료 결과를 반환하고 선택되지 않은 주소는 `remaining`에 나열하며, 나머지 요청을 취소하거나 다시 보내지 않습니다. [wait](docs/cli.md#wait)를 참고합니다.
+
+`tabcli status`는 기록을 바꾸지 않고 현재 작업 디렉터리의 세션 상태를 보여 줍니다. 닫힌 세션까지 포함하려면 `--all`, 작업 디렉터리 필터를 없애려면 `--all-workspaces`를 붙입니다.
 
 `tabcli sessions --sort updated`로 기록된 세션을 찾습니다. 이 명령은 도중에 중단된 상태 전이를 마무리하고, 소유 프로세스가 종료된 세션의 상태도 갱신하므로 읽기 전용이 아닙니다.
 

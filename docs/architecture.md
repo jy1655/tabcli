@@ -543,9 +543,10 @@ A record is durable evidence of an operation, not a disposable cache. Use the te
   including unrecognized applied values. Unknown or damaged diagnostic records are not authorization; the
   strict consent record and current-source revalidation remain separate. Doctor retains its
   later normal-path consent reread.
-- `src/native/settings.rs` owns user preferences for surface creation and one launch admission
-  preference, `codex-memory-workspace`. A preference cannot grant or remove close authority over
-  an existing session or surface.
+- `src/native/settings.rs` owns user preferences for surface creation, one launch admission
+  preference, `codex-memory-workspace`, and the provider launch choices `codex-lifecycle-hooks`,
+  `claude-question-deflection` and `codex-question-notice`. A preference cannot grant or remove
+  close authority over an existing session or surface.
 - `src/native/session_start/admission.rs` applies that admission preference to a resolved
   workspace for `ask`, `reopen`, and `self-test`, before any session record, consent record,
   provider check, or surface exists. It reads the caller's environment through the same

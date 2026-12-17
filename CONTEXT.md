@@ -67,9 +67,9 @@ _Avoid_: state, repository, manager
 A record whose name and schema one provider or terminal adapter owns. It lives in the session
 directory and is written with the Store's primitives, but no other module reads it.
 A component installed inside a provider by its adapter may read that adapter's private
-records, and core records only through a contract declared in `AGENTS.md` (currently the
-Pi extension that a session launched before startup schema 3 keeps: `turn.claim`, and for
-schema 2 also `cancel.json`).
+records, and core records only through a contract declared in its boundary file (currently
+`docs/agents/pi.md`, for the Pi extension that a session launched before startup schema 3
+keeps: `turn.claim`, and for schema 2 also `cancel.json`).
 _Avoid_: scratch file, side file
 
 ### Turns
