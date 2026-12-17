@@ -5,7 +5,7 @@ use crate::native::session::close as session_close;
 use crate::native::session::names::{TURN_CLAIM_FILE, TURN_COMPLETION_FILE};
 use crate::native::session::primitives::{
     injected_fault, injected_sync_failure, lock_turn_claim, read_json, with_fault_at,
-    with_fault_budget, with_sync_failure, write_json_atomic, write_private,
+    with_fault_budget, with_step_at, with_sync_failure, write_json_atomic, write_private,
 };
 use crate::native::session::state::{ResidualSurface, update_status_with_residual};
 use crate::native::session::test_support::write_test_manifest;
@@ -3317,4 +3317,89 @@ fn a_claim_creation_that_fails_after_its_file_exists_leaves_no_claim() {
         current_claim_token(&store).unwrap().as_deref(),
         Some("1-2-3")
     );
+}
+
+// The follow-up's Claimed write fails after its replacement or before it, a sync fault lasts
+// through its undoing, or the status cannot be read; each way the session is Ready without the
+// claim, and the next follow-up claims it.
+#[test]
+fn a_claimed_status_write_that_fails_leaves_ready_without_a_claim() {
+    for label in [
+        "syncing a renamed record",
+        "renaming a temporary record over its final path",
+        "every sync of the session directory",
+        "status unreadable",
+    ] {
+        let (_directory, store) = fixture(SessionState::Ready);
+        let directory = store.directory().to_owned();
+        let status = store.record(CoreRecord::Status).path().to_owned();
+        // The sync fault lasts through the write, the restored `Ready` and the release. The
+        // status cannot be read for the write and the read after it, and then can again.
+        CLAIMED_WRITE_HOOK.set(Some(Box::new(move |publish| match label {
+            "every sync of the session directory" => with_sync_failure(&directory, publish),
+            "status unreadable" => {
+                let bytes = fs::read(&status).unwrap();
+                fs::remove_file(&status).unwrap();
+                fs::create_dir(&status).unwrap();
+                let published = publish();
+                fs::remove_dir(&status).unwrap();
+                fs::write(&status, bytes).unwrap();
+                published
+            }
+            _ => with_fault_at(label, publish),
+        })));
+        let error = claim_ready(&store, "session-test", &[]).err().unwrap();
+        assert!(
+            injected_fault(&error)
+                || injected_sync_failure(&error)
+                || format!("{error:#}")
+                    .contains("failed to read the status after the Claimed write"),
+            "{label}: {error:#}"
+        );
+        assert!(CLAIMED_WRITE_HOOK.with_borrow(Option::is_none));
+        assert!(current_claim_token(&store).unwrap().is_none(), "{label}");
+        assert_eq!(
+            store.status().unwrap().state,
+            SessionState::Ready,
+            "{label}"
+        );
+        let (retry, _) = claim_ready(&store, "session-test", &[]).unwrap();
+        assert_eq!(
+            store.status().unwrap().state,
+            SessionState::Claimed,
+            "{label}"
+        );
+        drop(retry);
+        assert_eq!(
+            store.status().unwrap().state,
+            SessionState::Ready,
+            "{label}"
+        );
+    }
+}
+
+// When `Ready` cannot be restored after `Claimed` became visible, the claim stays with it.
+#[test]
+fn a_claimed_status_that_cannot_be_undone_keeps_its_claim() {
+    let (_directory, store) = fixture(SessionState::Ready);
+    // Three boundaries pass: the write's last one, after its replacement, fails, and so does
+    // every later one, the restore's first included. A removal of the claim file, if one
+    // were attempted, would clear the fault first and succeed.
+    CLAIMED_WRITE_HOOK.set(Some(Box::new(|publish| {
+        with_fault_budget(3, || {
+            with_step_at(
+                "removing a record file",
+                || with_fault_budget(0, || {}),
+                publish,
+            )
+        })
+    })));
+    let error = claim_ready(&store, "session-test", &[]).err().unwrap();
+    assert!(injected_fault(&error), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("failed to restore the ready state"),
+        "{error:#}"
+    );
+    assert_eq!(store.status().unwrap().state, SessionState::Claimed);
+    assert!(current_claim_token(&store).unwrap().is_some());
 }

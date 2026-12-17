@@ -633,6 +633,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+// Test builds only: runs the follow-up's `Claimed` status publication (the write and, when
+// it fails, its undoing) in place of the plain call, so a test can fail its steps.
+#[cfg(test)]
+pub(in crate::native) type ClaimedWriteHook =
+    Option<Box<dyn FnOnce(&dyn Fn() -> Result<()>) -> Result<()>>>;
+#[cfg(test)]
+thread_local! {
+    pub(in crate::native) static CLAIMED_WRITE_HOOK: std::cell::RefCell<ClaimedWriteHook> =
+        const { std::cell::RefCell::new(None) };
+}
+
 // The lifecycle lock, polled while the deadline has not passed; `None` when it was not taken
 // before `deadline`. The deadline is read before each attempt and once the lock is held.
 fn lock_before(store: &Store, deadline: Instant) -> Result<Option<session::TurnClaimLock>> {
@@ -924,8 +935,56 @@ where
     session::hold::follow_up_admission(&Reader::open_unchecked(directory), session_id)?;
     let baseline = Reader::open_unchecked(directory).events()?.len();
     before_publish();
-    if let Err(error) = update_status(directory, SessionState::Claimed, None, None) {
-        let _ = release_turn_claim_token_locked(&path, &claim.token);
+    // A write can fail after its replacement made `Claimed` visible. `Ready` is then restored
+    // before the claim is released; only a status that still reads `Claimed` after a failed
+    // restore keeps the claim. Every other case releases it, as before.
+    let publish = || {
+        let Err(error) = update_status(directory, SessionState::Claimed, None, None) else {
+            return Ok(());
+        };
+        let reader = Reader::open_unchecked(directory);
+        let mut failures = Vec::new();
+        let keep = match reader.status() {
+            Ok(status) if status.state == SessionState::Claimed => {
+                match update_status(directory, SessionState::Ready, None, None) {
+                    Ok(()) => false,
+                    Err(restore) => {
+                        failures.push(restore.context("failed to restore the ready state"));
+                        reader
+                            .status()
+                            .is_ok_and(|status| status.state == SessionState::Claimed)
+                    }
+                }
+            }
+            Ok(_) => false,
+            Err(read) => {
+                failures.push(read.context("failed to read the status after the Claimed write"));
+                false
+            }
+        };
+        if !keep && let Err(release) = release_turn_claim_token_locked(&path, &claim.token) {
+            failures.push(release);
+        }
+        if failures.is_empty() {
+            return Err(error);
+        }
+        let failures: Vec<_> = failures
+            .iter()
+            .map(|failure| format!("{failure:#}"))
+            .collect();
+        Err(anyhow::anyhow!(
+            "{error:#}; undoing the claim also failed: {}",
+            failures.join("; ")
+        ))
+    };
+    #[cfg(test)]
+    let published = match CLAIMED_WRITE_HOOK.with_borrow_mut(Option::take) {
+        Some(hook) => hook(&publish),
+        None => publish(),
+    };
+    #[cfg(not(test))]
+    let published = publish();
+    if let Err(error) = published {
         claim.retain();
         return Err(error);
     }
