@@ -1110,13 +1110,10 @@ pub(in crate::native) fn converge_interrupted(
 ) -> Result<bool> {
     let directory = store.directory();
     let mut changed = false;
-    let status_matches = store.status_if_present()?.is_some_and(|status| {
-        status.state == tombstone.state
-            && status.generation == tombstone.generation
-            && status.error == tombstone.error
-            && status.residual_surface == tombstone.residual_surface
-    });
-    if !status_matches {
+    if !store
+        .status_if_present()?
+        .is_some_and(|status| status_matches_tombstone(&status, tombstone))
+    {
         update_status(
             directory,
             SessionState::Closed,
@@ -1146,6 +1143,48 @@ pub(in crate::native) fn converge_interrupted(
         }
     }
     Ok(changed)
+}
+
+fn status_matches_tombstone(status: &SessionStatus, tombstone: &SessionStatus) -> bool {
+    status.state == tombstone.state
+        && status.generation == tombstone.generation
+        && status.error == tombstone.error
+        && status.residual_surface == tombstone.residual_surface
+}
+
+/// Whether a close is settled and its cleanup done, read without the lifecycle lock: a
+/// tombstone that says closed, a status that matches it, and none of the records that
+/// `converge_interrupted` settles. Once the tombstone and a matching status are written,
+/// nothing writes the completion journal, the turn claim or the legacy resume records again;
+/// a close or Repair only removes them. So a reading that finds all of them absent after the
+/// tombstone and status cannot find a close settled early, whatever the order of the reads.
+/// Repair changes nothing in such a session, a copy included. A record that cannot be read
+/// counts as not settled.
+pub(in crate::native) fn close_settled(store: &Store) -> bool {
+    (|| -> Result<bool> {
+        let Some(tombstone) = store.closed_if_present()? else {
+            return Ok(false);
+        };
+        if tombstone.state != SessionState::Closed
+            || !store
+                .status_if_present()?
+                .is_some_and(|status| status_matches_tombstone(&status, &tombstone))
+        {
+            return Ok(false);
+        }
+        for record in [
+            CoreRecord::Completion,
+            CoreRecord::TurnClaim,
+            CoreRecord::LegacyResumePending,
+            CoreRecord::LegacyResumeRunning,
+        ] {
+            if store.record(record).present()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })()
+    .unwrap_or(false)
 }
 
 /// The first settlement step of a close that finds a completion journal in place. The
@@ -1541,7 +1580,7 @@ fn repair_owner_from(
     // and the damage is reported in the close error. Under a live owner, or when the
     // owner cannot be shown dead, the damage is the result.
     let claim = store.record(CoreRecord::TurnClaim);
-    let recovery_damage = if let Some(marker) = locked.as_deref_mut() {
+    let mut recovery_damage = if let Some(marker) = locked.as_deref_mut() {
         match initial {
             Some(records) => records,
             None => CloseRecords::acquire(store, marker)?,
@@ -1554,9 +1593,15 @@ fn repair_owner_from(
         recover_pending_completion(directory)
     }
     .err();
-    // A bounded wait is not journal damage and grants no repair authority.
+    // A bounded wait, or a lock left to its holder, is not journal damage and grants no
+    // repair authority.
     if let Err(expired) = budget::check() {
         return Err(recovery_damage.unwrap_or(expired));
+    }
+    if let Some(busy) = recovery_damage
+        .take_if(|damage| damage.is::<crate::native::session::primitives::LifecycleBusy>())
+    {
+        return Err(busy);
     }
     let untouched = |damage: Option<anyhow::Error>| match damage {
         Some(error) => Err(error),
