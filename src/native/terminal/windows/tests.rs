@@ -1952,6 +1952,13 @@ fn explicit_close_settles_a_conflicting_owner_record_once_owner_and_root_are_gon
             SessionState::Closed,
             "{case}"
         );
+        let reason = store.closed_if_present().unwrap().unwrap().error.unwrap();
+        for fragment in [
+            "owner record contains fields for another platform".to_owned(),
+            crate::native::session::close::gone_owner_reason(owner.pid),
+        ] {
+            assert!(reason.contains(&fragment), "{case}: {reason}");
+        }
         let closed = store.record(CoreRecord::Closed).bytes().unwrap();
         close().unwrap();
         assert_eq!(
