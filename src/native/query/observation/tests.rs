@@ -520,39 +520,57 @@ fn surface_presence_is_judged_once_per_observation() {
 fn inspect_holds_the_lifecycle_lock_through_its_historical_elapsed_reads() {
     let fixture = seed_close_fixture(JournaledEventState::Committed);
     let directory = &fixture.directory;
-    // A second, historical request beside the active one.
+    // Two historical requests beside the active one.
+    for (claim, event) in [("1-1-1", "event-000.json"), ("1-1-2", "event-001.json")] {
+        crate::native::session::primitives::write_json_atomic(
+            &directory.join("events").join(event),
+            &json!({"provider":"codex","message":"earlier result","error":null,
+                "provider_session_id":null,"turn_id":null,"created_unix_ms":1}),
+        )
+        .unwrap();
+        crate::native::session::primitives::write_json_atomic(
+            &directory.join(format!("requests/{claim}.json")),
+            &json!({"schema":1,"request_id":format!("request-earlier{}", &claim[4..]),
+                "claim_token":claim,"event_file":event,"created_unix_ms":0}),
+        )
+        .unwrap();
+    }
+    // A cancel of the first historical request: its event is decoded for the cancel, and
+    // the second one only for its elapsed time.
     crate::native::session::primitives::write_json_atomic(
-        &directory.join("events/event-000.json"),
-        &json!({"provider":"codex","message":"earlier result","error":null,
-            "provider_session_id":null,"turn_id":null,"created_unix_ms":1}),
-    )
-    .unwrap();
-    crate::native::session::primitives::write_json_atomic(
-        &directory.join("requests/1-1-1.json"),
-        &json!({"schema":1,"request_id":"request-earlier","claim_token":"1-1-1",
-            "event_file":"event-000.json","created_unix_ms":0}),
+        &directory.join("cancel.json"),
+        &json!({"schema":1,"request_id":"request-earlier1","claim_token":"1-1-1",
+            "created_unix_ms":0}),
     )
     .unwrap();
     let reader = Reader::open_unchecked(directory);
     let receipts = observe_snapshot(&reader).unwrap().receipts.len();
-    assert_eq!(receipts, 2);
+    assert_eq!(receipts, 3);
     let lock_path = directory.join("turn.claim.lock");
     let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = held.clone();
     let inspect = with_event_read_hook(
-        move |_| {
+        move |path| {
             let writer = File::open(&lock_path).unwrap();
-            seen.lock().unwrap().push(matches!(
-                writer.try_lock(),
-                Err(std::fs::TryLockError::WouldBlock)
+            seen.lock().unwrap().push((
+                path.file_name().unwrap().to_owned(),
+                matches!(writer.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
             ));
         },
         || super::super::inspect_value(&reader, "session-fault").unwrap(),
     );
-    // The active Request's state, the latest Result and one historical elapsed read per
-    // receipt, every decode under the lock.
-    assert_eq!(*held.lock().unwrap(), vec![true; receipts + 2]);
+    // The active Request's state, the cancel, the latest Result and the elapsed time of
+    // each receipt read three distinct events: each is decoded once, under the lock, and
+    // the uncancelled historical one last, by the elapsed reads.
+    let held = held.lock().unwrap();
+    assert!(held.iter().all(|(_, locked)| *locked), "{held:?}");
+    let mut names: Vec<_> = held.iter().map(|(name, _)| name.clone()).collect();
+    assert_eq!(names.last().unwrap(), "event-001.json");
+    names.sort();
+    names.dedup();
+    assert_eq!((names.len(), held.len()), (receipts, receipts), "{held:?}");
     assert_eq!(inspect["requests"].as_array().unwrap().len(), receipts);
+    assert_eq!(inspect["cancel"]["state"], "not_applied");
     File::open(directory.join("turn.claim.lock"))
         .unwrap()
         .try_lock()
@@ -799,6 +817,88 @@ fn a_copied_ready_session_refuses_predicted_and_actual_delivery_on_a_native_kind
         Some(crate::native::failure_kind::FailureKind::Unsupported)
     );
     assert_eq!(entries(&fixture.directory), before);
+}
+
+// inspect offers the attach command of this session's own handle only: not of a handle
+// bound to another session, and not of a Copy's.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn inspect_offers_an_attach_command_only_for_its_own_handle() {
+    let (socket, birth) = if cfg!(windows) {
+        (
+            r"\\.\pipe\herdr-core-tester-default.sock",
+            json!({"host_creation_time": 1}),
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "/state/herdr-core/default/default.sock",
+            json!({"host_start_seconds": 1, "host_start_microseconds": 0}),
+        )
+    } else {
+        (
+            "/state/herdr-core/default/default.sock",
+            json!({"linux_birth": {"boot_id": "00112233-4455-6677-8899-aabbccddeeff",
+                "starttime_ticks": 1}}),
+        )
+    };
+    let id = "session-fault";
+    let herdr = |binding: &str| {
+        let mut handle = json!({"terminal": "herdr", "session_id": "t7",
+            "managed_session_id": binding,
+            "herdr_core": {"socket": socket, "core_id": "core-a", "created_ms": 1, "host_pid": 4}});
+        for (field, value) in birth.as_object().unwrap() {
+            handle["herdr_core"][field] = value.clone();
+        }
+        handle
+    };
+    let mut rows = vec![
+        ("own handle", herdr(id), false, true),
+        (
+            "another session's handle",
+            herdr("session-other"),
+            false,
+            false,
+        ),
+        ("a copy's handle", herdr(id), true, false),
+    ];
+    // tmux formats a command from the socket alone, so only the binding judgment withholds
+    // it for a handle without a pane id.
+    if cfg!(target_os = "linux") {
+        let tmux = |pane: &str| {
+            json!({"terminal": "tmux", "session_id": pane, "managed_session_id": id,
+                "tmux_socket": "/state/tmux/default"})
+        };
+        rows.push(("own tmux handle", tmux("%1"), false, true));
+        rows.push(("a tmux handle without a pane id", tmux(""), false, false));
+    }
+    for (name, handle, copied, offered) in rows {
+        let fixture = seed_close_fixture(JournaledEventState::Committed);
+        let store = Store::open_unchecked(&fixture.directory);
+        crate::native::session::primitives::write_json_atomic(
+            &fixture.directory.join("terminal.json"),
+            &handle,
+        )
+        .unwrap();
+        let owner = if copied {
+            session::test_support::copied_owner(id)
+        } else {
+            terminal::ownership::NativeSessionOwner {
+                pid: std::process::id(),
+                managed_session_id: Some(id.into()),
+                ..Default::default()
+            }
+        };
+        store.write_owner(&owner).unwrap();
+        let value = super::super::inspect_value(&store, id).unwrap();
+        assert_eq!(
+            value["attach_command"]
+                .as_str()
+                .is_some_and(|attach| attach.contains(" attach")),
+            offered,
+            "{name}: {value}"
+        );
+        assert_eq!(value.get("attach_command").is_some(), offered, "{name}");
+    }
 }
 
 // status, inspect and the waits render the Observation's one owner Judgment of a copy,

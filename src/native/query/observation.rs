@@ -7,7 +7,8 @@ use crate::native::session::origin;
 use crate::native::session::schema::{EVENT_READ_LIMIT, SessionEvent, SessionManifest};
 use judgment::{Cancel, CancelState, Hold, Judgments, OwnerJudgment, Surface, SurfacePresence};
 use serde::Serialize;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::fs::File;
 
 pub(in crate::native) mod judgment;
@@ -214,6 +215,20 @@ impl CancelObservation {
         read_event: impl FnOnce(&str) -> Result<Option<SessionEvent>>,
     ) -> Self {
         let selector = Selector::Request(record.request_id.clone());
+        Self::resolve(record, records, || {
+            records
+                .observe_result_with(&selector, read_event)
+                .map(|observed| RequestOutcome::of(&observed))
+        })
+    }
+
+    /// Judges `record` from its request's outcome, which `outcome` observes once the
+    /// receipt and the claim agree with the record.
+    fn resolve(
+        record: &session::cancel::Cancel,
+        records: &Snapshot,
+        outcome: impl FnOnce() -> Result<RequestOutcome>,
+    ) -> Self {
         let outcome = (|| {
             let receipt = records
                 .receipts
@@ -223,7 +238,7 @@ impl CancelObservation {
             if receipt.claim_token != record.claim_token {
                 bail!("cancel record claim does not match its request receipt");
             }
-            records.observe_result_with(&selector, read_event)
+            outcome()
         })();
         let (state, error, judgment) = match outcome {
             Ok(result) if result.state == RequestState::Cancelled => (
@@ -231,7 +246,7 @@ impl CancelObservation {
                 None,
                 Cancel::Recorded(Some(CancelState::Applied)),
             ),
-            Ok(result) if result.event.is_some() => (
+            Ok(result) if result.published => (
                 "not_applied",
                 None,
                 Cancel::Recorded(Some(CancelState::NotApplied)),
@@ -265,11 +280,35 @@ impl CancelObservation {
         }
     }
 
-    pub(in crate::native) fn read(reader: &Reader, records: &Snapshot) -> Option<Self> {
+    /// A cancel of the current Claim names the active request, so it is judged from the
+    /// active outcome already observed, without another decode. A cancel of another Claim
+    /// decodes its request's event, except for status (`EventReads::Status`), which renders
+    /// only a cancel of the current Claim and leaves it unresolved (`Recorded(None)`).
+    fn read(
+        reader: &Reader,
+        records: &Snapshot,
+        active: Option<&Result<RequestOutcome>>,
+        reads: EventReads<'_>,
+    ) -> Option<Self> {
         match session::cancel::observe(reader, records._lock.is_some()) {
             Ok(None) => None,
+            Ok(Some(record)) if records.claim.as_deref() == Some(&record.claim_token) => {
+                Some(Self::resolve(&record, records, || {
+                    match active.context("cancel request has no active outcome")? {
+                        Ok(outcome) => Ok(*outcome),
+                        Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                    }
+                }))
+            }
+            Ok(Some(record)) if matches!(reads, EventReads::Status) => Some(Self {
+                request_id: Some(record.request_id),
+                requested_unix_ms: Some(record.created_unix_ms),
+                state: "unresolved",
+                error: None,
+                judgment: Cancel::Recorded(None),
+            }),
             Ok(Some(record)) => Some(Self::from_record(&record, records, |name| {
-                records.event(reader, name)
+                reads.decode(records, reader, name)
             })),
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -304,13 +343,104 @@ pub(in crate::native) struct Observation {
     pub(in crate::native) launch_host: launch::host::HostObservation,
 }
 
+/// What a Request's Result shows a cancel: its state and whether an event is published.
+#[derive(Clone, Copy)]
+struct RequestOutcome {
+    state: RequestState,
+    published: bool,
+}
+
+impl RequestOutcome {
+    fn of(observed: &RequestObservation<'_>) -> Self {
+        Self {
+            state: observed.state,
+            published: observed.event.is_some(),
+        }
+    }
+}
+
+/// How an Observation decodes the events it reads.
+#[derive(Clone, Copy)]
+pub(in crate::native) enum EventReads<'a> {
+    /// Each read decodes, and nothing is kept.
+    Fresh,
+    /// inspect: the decodes of the active, the cancel and the latest event are kept.
+    Kept(&'a DecodedEvents),
+    /// status: nothing beyond its latest and active reads is decoded.
+    Status,
+}
+
+impl EventReads<'_> {
+    fn decode(
+        self,
+        records: &Snapshot,
+        reader: &Reader,
+        name: &str,
+    ) -> Result<Option<SessionEvent>> {
+        match self {
+            Self::Kept(events) => events.read(records, reader, name),
+            Self::Fresh | Self::Status => records.event(reader, name),
+        }
+    }
+}
+
+/// inspect's decodes of the active, the cancel and the latest event: the three share one
+/// decode of an event they all name, and a receipt's elapsed read reuses it when the receipt
+/// names one of them and otherwise decodes its own event without keeping it. A failed
+/// decode is not kept and may be tried again, and two receipts that name the same other
+/// event each decode it. It is made for one inspect and ends with it.
+#[derive(Default)]
+pub(in crate::native) struct DecodedEvents(RefCell<HashMap<String, Option<SessionEvent>>>);
+
+impl DecodedEvents {
+    /// The kept decode of `name`, or a new decode that is kept.
+    fn read(
+        &self,
+        records: &Snapshot,
+        reader: &Reader,
+        name: &str,
+    ) -> Result<Option<SessionEvent>> {
+        if let Some(event) = self.0.borrow().get(name) {
+            return Ok(event.clone());
+        }
+        let event = records.event(reader, name)?;
+        self.0.borrow_mut().insert(name.to_owned(), event.clone());
+        Ok(event)
+    }
+
+    /// Runs `use_event` on the kept decode of `name`, or on a new decode that is not kept.
+    pub(super) fn with_event<T>(
+        &self,
+        records: &Snapshot,
+        reader: &Reader,
+        name: &str,
+        use_event: impl FnOnce(Result<Option<&SessionEvent>, &anyhow::Error>) -> T,
+    ) -> T {
+        if let Some(event) = self.0.borrow().get(name) {
+            return use_event(Ok(event.as_ref()));
+        }
+        use_event(records.event(reader, name).as_ref().map(Option::as_ref))
+    }
+}
+
 /// A Result reference rendered by the same builder as `result`, without its body.
 /// Construct it only when requested, while the caller retains its Snapshot lock.
 pub(in crate::native) struct ResultReference(Value);
 
 impl ResultReference {
+    #[cfg(test)]
     pub(in crate::native) fn latest(records: &Snapshot, reader: &Reader) -> Result<Self> {
-        let mut value = records.observe_result(reader, &Selector::Latest)?.value();
+        Self::latest_in(records, reader, &DecodedEvents::default())
+    }
+
+    pub(in crate::native) fn latest_in(
+        records: &Snapshot,
+        reader: &Reader,
+        events: &DecodedEvents,
+    ) -> Result<Self> {
+        let mut value = records
+            .observe_result_with(&Selector::Latest, |name| events.read(records, reader, name))?
+            .value();
         if let Value::Object(fields) = &mut value {
             fields.remove("result");
         }
@@ -339,19 +469,27 @@ impl Observation {
     }
 
     pub(super) fn read_locked(reader: &Reader) -> Result<Self> {
+        Self::read_locked_in(reader, EventReads::Fresh)
+    }
+
+    /// Reads under the retained lock; `reads` says whether its decodes are kept for the caller.
+    pub(super) fn read_locked_in(reader: &Reader, reads: EventReads<'_>) -> Result<Self> {
         let records = observe_snapshot(reader)?;
-        let active_state = records.active_receipt().map(|r| {
+        let active = records.active_receipt().map(|r| {
             records
-                .observe_result(reader, &Selector::Request(r.request_id.clone()))
-                .map(|observed| observed.state)
+                .observe_result_with(&Selector::Request(r.request_id.clone()), |name| {
+                    reads.decode(&records, reader, name)
+                })
+                .map(|observed| RequestOutcome::of(&observed))
         });
-        Ok(Self::from_records(reader, records, active_state))
+        Ok(Self::from_records(reader, records, active, reads))
     }
 
     fn from_records(
         reader: &Reader,
         records: Snapshot,
-        active_state: Option<Result<RequestState>>,
+        active: Option<Result<RequestOutcome>>,
+        reads: EventReads<'_>,
     ) -> Self {
         // The diagnostic reads the clock and is made under the retained lock (D20).
         let launch_failure = launch::diagnostic(
@@ -360,7 +498,8 @@ impl Observation {
             records.claim.as_deref(),
         );
         let held = session::hold::observe(reader, records._lock.is_some());
-        let cancel = CancelObservation::read(reader, &records);
+        let cancel = CancelObservation::read(reader, &records, active.as_ref(), reads);
+        let active_state = active.map(|outcome| outcome.map(|outcome| outcome.state));
         let origin = origin::reference(&records);
         let evidence = SessionEvidence::read(reader, held);
         let resumed_from = read_resumed_from(reader.directory());
@@ -387,7 +526,8 @@ impl Observation {
     }
 
     /// Status decodes the latest published event and, only when different, the
-    /// active request's event. Both use the ordinary Result observation.
+    /// active request's event. Both use the ordinary Result observation; a cancel of the
+    /// current Claim is judged from the active outcome.
     pub(super) fn read_for_status(
         reader: &Reader,
         deadline: Instant,
@@ -421,6 +561,7 @@ impl Observation {
             let (elapsed, reason) = observed_elapsed(observed.receipt, observed.event.as_ref());
             ActiveRequestStatus {
                 state: observed.state,
+                published: observed.event.is_some(),
                 elapsed_ms: elapsed,
                 elapsed_reason: reason,
             }
@@ -466,13 +607,17 @@ impl Observation {
                 created_unix_ms: event.created_unix_ms,
             })
         });
-        let active_state = active.as_ref().map(|result| {
+        let active_outcome = active.as_ref().map(|result| {
             result
                 .as_ref()
-                .map(|active| active.state)
+                .map(|active| RequestOutcome {
+                    state: active.state,
+                    published: active.published,
+                })
                 .map_err(|error| anyhow::anyhow!("{error:#}"))
         });
-        let mut observation = Self::from_records(reader, records, active_state);
+        let mut observation =
+            Self::from_records(reader, records, active_outcome, EventReads::Status);
         observation.records._lock.take();
         Ok(Some(StatusObservation {
             observation,
@@ -524,6 +669,8 @@ pub(super) struct StatusObservation {
 /// borrow that extends the lifecycle lock into owner observation or rendering.
 pub(super) struct ActiveRequestStatus {
     pub(super) state: RequestState,
+    /// Whether the active request has a published event.
+    pub(super) published: bool,
     pub(super) elapsed_ms: Option<u128>,
     pub(super) elapsed_reason: Option<&'static str>,
 }

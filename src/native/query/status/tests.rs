@@ -192,6 +192,7 @@ fn status_maps_each_judgment_to_its_documented_output() {
     assert_eq!(flags(&observed, None), ["records_partially_unreadable"]);
     observed.active = Some(Ok(ActiveRequestStatus {
         state: RequestState::Pending,
+        published: false,
         elapsed_ms: None,
         elapsed_reason: Some("no_published_result"),
     }));
@@ -470,6 +471,87 @@ fn status_decodes_only_latest_and_reuses_it_for_active_elapsed() {
         value["active_request"]["bridge_observed_elapsed_reason"],
         "no_published_result"
     );
+}
+
+// A cancel record adds no decode to the listing: a cancel of the current Claim is judged
+// from the active request's outcome, and status leaves a cancel of another Claim
+// unresolved. The fixture's active event is the latest; without it the earlier one is.
+#[test]
+fn a_cancel_record_adds_no_event_decode_to_the_listing() {
+    for (journaled, journal, earlier, flagged, active_state) in [
+        (
+            JournaledEventState::Committed,
+            true,
+            false,
+            false,
+            "completed",
+        ),
+        (
+            JournaledEventState::Committed,
+            true,
+            true,
+            false,
+            "completed",
+        ),
+        (
+            JournaledEventState::Absent,
+            true,
+            false,
+            true,
+            "recovery_required",
+        ),
+        (JournaledEventState::Absent, false, false, true, "pending"),
+    ] {
+        let fixture = seed_close_fixture(journaled);
+        let directory = &fixture.directory;
+        if !journal {
+            fs::remove_file(directory.join("turn.completion.json")).unwrap();
+        }
+        // An older published request beside the fixture's active one.
+        write_json_atomic(
+            &directory.join("events/event-000.json"),
+            &json!({"provider":"codex","message":"earlier result","error":null,
+                "provider_session_id":null,"turn_id":null,"created_unix_ms":1}),
+        )
+        .unwrap();
+        write_json_atomic(
+            &directory.join("requests/1-1-1.json"),
+            &json!({"schema":1,"request_id":"request-earlier","claim_token":"1-1-1",
+                "event_file":"event-000.json","created_unix_ms":0}),
+        )
+        .unwrap();
+        let (request, claim) = if earlier {
+            (json!("request-earlier"), "1-1-1".to_owned())
+        } else {
+            let claim = fs::read_to_string(directory.join("turn.claim")).unwrap();
+            let claim = claim.trim().to_owned();
+            let receipt: Value = serde_json::from_slice(
+                &fs::read(directory.join(format!("requests/{claim}.json"))).unwrap(),
+            )
+            .unwrap();
+            (receipt["request_id"].clone(), claim)
+        };
+        write_json_atomic(
+            &directory.join("cancel.json"),
+            &json!({"schema":1,"request_id":request,"claim_token":claim,"created_unix_ms":0}),
+        )
+        .unwrap();
+        let (value, reads) = with_event_read_count(|| test_value_in(directory.parent().unwrap()));
+        let attention = &value["sessions"][0]["attention"];
+        assert_eq!(reads, 1, "earlier={earlier} {value}");
+        assert_eq!(
+            value["sessions"][0]["active_request"]["request_state"], active_state,
+            "{value}"
+        );
+        assert_eq!(
+            attention
+                .as_array()
+                .unwrap()
+                .contains(&json!("cancel_requested")),
+            flagged,
+            "earlier={earlier} {value}"
+        );
+    }
 }
 
 #[test]

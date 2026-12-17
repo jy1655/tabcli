@@ -2375,7 +2375,8 @@ Fields: `schema_version`, `ok`, `session`, `provider`, `workspace`, `title`, `st
 `recovery_required`, `turn_claimed`, `unreadable_requests`, `request_index_error`,
 `recorded_events`, `latest_result`, `requests`, `capabilities`, `origin`, and `origin_observation`.
 For an active tmux or Herdr handle, inspect includes [`attach_command`](#ask-and-tell) when TAB
-can format an attach command for the recorded endpoint on this platform.
+can format an attach command for the recorded endpoint on this platform, the handle is bound to
+this session and the session is not a copy.
 A Claude session can add `provider_completion` when the reader lock and the current Claim allow
 its completion candidate to be read; see [Claude Code](providers.md#claude-code).
 `configured` contains `model`, `effort`, `yolo`,

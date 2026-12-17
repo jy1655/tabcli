@@ -573,7 +573,7 @@ fn console_creation_flags() -> u32 {
 }
 
 // Show-without-activation works only for a new wt window while another app is in front.
-// Use ForegroundGuard for other cases; see AGENTS.md, Current Windows Surface Boundary.
+// Use ForegroundGuard for other cases; see docs/agents/windows.md.
 fn console_startup_info() -> STARTUPINFOW {
     STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,

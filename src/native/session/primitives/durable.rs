@@ -313,7 +313,7 @@ pub(in crate::native) fn write_json_atomic<T: Serialize>(path: &Path, value: &T)
 const RECORD_REPLACE_WAIT: Duration = Duration::from_secs(1);
 
 /// Retry record replacement for bounded Windows sharing/access errors: polling readers can block rename.
-/// Other errors still fail; see AGENTS.md, Current Windows Surface Boundary.
+/// Other errors still fail; see docs/agents/windows.md.
 pub(in crate::native) fn persist_record(
     temporary: tempfile::NamedTempFile,
     path: &Path,
