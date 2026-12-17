@@ -354,18 +354,20 @@ pub(in crate::native) const TURN_ALREADY_CLAIMED: &str =
     "another tell request already owns this session turn";
 
 impl Store {
+    /// Creates the claim file exclusively. The file is the caller's from here on, also when
+    /// `write_claim_token` fails.
     pub(in crate::native) fn create_claim_file(&self) -> Result<File> {
         let path = self.directory.join(TURN_CLAIM_FILE);
         fault_point("creating the turn claim")?;
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .with_context(|| TURN_ALREADY_CLAIMED)?;
-        set_private_file_permissions(&file)?;
-        Ok(file)
+            .with_context(|| TURN_ALREADY_CLAIMED)
     }
     pub(in crate::native) fn write_claim_token(&self, file: &mut File, token: &str) -> Result<()> {
+        fault_point("writing the turn claim")?;
+        set_private_file_permissions(file)?;
         writeln!(file, "{token}")?;
         file.flush()?;
         sync_file(file, &self.directory.join(TURN_CLAIM_FILE))?;

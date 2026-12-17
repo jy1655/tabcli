@@ -699,3 +699,133 @@ fn fence_owner_write_fault_settles_only_if_the_spawner_is_recorded() {
         assert_eq!(turn::current_claim_token(&store).unwrap().is_none(), ours);
     }
 }
+
+/// A spawned provider whose `Spawned` receipt write failed (it is only logged), with its first
+/// result published: the receipt still says `Spawning` and no claim names it. `recorded` says
+/// whether the provider process record names the session.
+fn spawn_left_spawning(
+    recorded: bool,
+) -> (FixedWall, tempfile::TempDir, Store, NativeSessionOwner) {
+    let (wall, directory, store) = directory(&[]);
+    let spawner = wrapper_owner(&store, 10);
+    register_wrapper(&store, || Ok(spawner.clone())).unwrap();
+    let id = spawner.managed_session_id.clone().unwrap();
+    // The child waits on its stdin, so it is still running when its identity is recorded.
+    let mut command = tests::child_command();
+    let mut child = spawn_for_wrapper(
+        &store,
+        &mut command,
+        None,
+        Some(&spawner),
+        std::convert::identity,
+        || Ok(()),
+        |child| {
+            if recorded {
+                wrapper::record_provider_process(store.directory(), &id, child)?;
+            }
+            update_status(store.directory(), SessionState::Running, None, None)
+        },
+    )
+    .unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let mut receipt = read(&store).unwrap().unwrap();
+    receipt.phase = Phase::Spawning;
+    store
+        .record(CoreRecord::Launch)
+        .write_json(&receipt)
+        .unwrap();
+    turn::Report::for_claim(
+        &store,
+        agent_bridge::FirstPartyCli::Codex,
+        Some(&receipt.claim_token),
+    )
+    .complete("first", Some("thread".into()), Some("turn".into()))
+    .unwrap();
+    assert_eq!(store.status().unwrap().state, SessionState::Ready);
+    assert!(turn::current_claim_token(&store).unwrap().is_none());
+    (wall, directory, store, spawner)
+}
+
+#[test]
+fn a_confirmed_spawn_left_spawning_settles_only_at_its_own_wrappers_exit() {
+    for (case, failure, later) in [
+        ("clean exit", None, None),
+        ("failed exit", Some("codex exited with 1"), None),
+        (
+            "exit while a follow-up is claimed",
+            None,
+            Some(SessionState::Claimed),
+        ),
+        (
+            "exit during a later turn",
+            None,
+            Some(SessionState::Working),
+        ),
+    ] {
+        let (_wall, _directory, store, spawner) = spawn_left_spawning(true);
+        if let Some(state) = later {
+            let id = spawner.managed_session_id.clone().unwrap();
+            let (claim, _) = turn::claim_ready(&store, &id, &[]).unwrap();
+            claim.retain();
+            if state == SessionState::Working {
+                update_status(store.directory(), state, None, None).unwrap();
+            }
+            // Repair leaves a confirmed launch to the owner checks that follow it.
+            assert!(!repair(&store).unwrap(), "{case}");
+        }
+        // Another wrapper changes nothing.
+        let before = launch_files_without_claim(&store);
+        let other = wrapper_owner(&store, 20);
+        assert!(
+            !finalize_wrapper(&store, &other, &Ok(())).unwrap(),
+            "{case}"
+        );
+        assert_eq!(launch_files_without_claim(&store), before, "{case}");
+
+        let result = failure.map_or(Ok(()), |reason| Err(anyhow::anyhow!(reason)));
+        assert!(
+            finalize_wrapper(&store, &spawner, &result).unwrap(),
+            "{case}"
+        );
+        let status = store.status().unwrap();
+        match failure {
+            None => assert_eq!(
+                (status.state, status.exit_code),
+                (SessionState::Exited, Some(0)),
+                "{case}"
+            ),
+            Some(reason) => assert_eq!(
+                (status.state, status.error.as_deref()),
+                (SessionState::Failed, Some(reason)),
+                "{case}"
+            ),
+        }
+        assert!(
+            turn::current_claim_token(&store).unwrap().is_none(),
+            "{case}"
+        );
+    }
+    // Without the provider process record the spawn is not confirmed: today's treatment stays.
+    let (_wall, _directory, store, spawner) = spawn_left_spawning(false);
+    let before = launch_files_without_claim(&store);
+    assert!(finalize_wrapper(&store, &spawner, &Ok(())).unwrap());
+    assert_eq!(launch_files_without_claim(&store), before);
+
+    // A `Spawned` receipt settles without the status check in front: a status that cannot
+    // be read is the wrapper's error, not a skipped exit.
+    let (_wall, _directory, store, spawner) = spawn_left_spawning(true);
+    let mut receipt = read(&store).unwrap().unwrap();
+    receipt.phase = Phase::Spawned;
+    store
+        .record(CoreRecord::Launch)
+        .write_json(&receipt)
+        .unwrap();
+    fs::write(store.record(CoreRecord::Status).path(), b"{").unwrap();
+    assert!(finalize_wrapper(&store, &spawner, &Ok(())).is_err());
+}
+
+fn launch_files_without_claim(store: &Store) -> [Vec<u8>; 3] {
+    [CoreRecord::Owner, CoreRecord::Status, CoreRecord::Launch]
+        .map(|kind| fs::read(store.record(kind).path()).unwrap())
+}

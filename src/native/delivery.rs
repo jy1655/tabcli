@@ -2,6 +2,7 @@
 use super::failure_kind::{DeliveryUncertain, TimedOut};
 use super::session::{Reader, RecordStore, SessionState, turn};
 use super::terminal;
+use agent_bridge::PUBLIC_COMMAND;
 use anyhow::{Context, Result, bail};
 use std::{
     io::Write,
@@ -445,8 +446,8 @@ pub(in crate::native) fn deliver(
                 &context.turn_context(initial, &token, &prompt, &executable),
                 prepared.as_ref(),
             );
-            let _ = claim.settle_delivery(turn::Delivery::NotSent(&error));
-            Err(Undelivered::not_uncertain(if initial {
+            let settled = claim.settle_delivery(turn::Delivery::NotSent(&error));
+            let error = if initial {
                 error
             } else {
                 follow_up_error(
@@ -456,7 +457,10 @@ pub(in crate::native) fn deliver(
                     &context.turn_context(initial, &token, &prompt, &executable),
                     false,
                 )
-            }))
+            };
+            Err(Undelivered::not_uncertain(with_refusal_settlement(
+                error, settled,
+            )))
         }
         Outcome::Uncertain(error) => {
             // The caller learns the uncertainty whether or not the status could be written.
@@ -477,6 +481,19 @@ pub(in crate::native) fn deliver(
                 uncertain: true,
             })
         }
+    }
+}
+
+/// A refusal's error, naming its not-sent settlement when that did not complete; the
+/// refusal stays the error's source and the Claim stays as the settlement left it.
+pub(super) fn with_refusal_settlement(error: anyhow::Error, settled: Result<()>) -> anyhow::Error {
+    match settled {
+        Ok(()) => error,
+        // An interrupted settlement can stop at any of its steps, before or after the
+        // event, the status or the Claim release: the records, not this error, say which.
+        Err(refusal) => error.context(format!(
+            "the not-sent settlement did not complete and may or may not have recorded the refusal; read this request's recorded outcome with `{PUBLIC_COMMAND} result` or `{PUBLIC_COMMAND} inspect`: {refusal:#}"
+        )),
     }
 }
 

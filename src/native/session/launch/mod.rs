@@ -314,6 +314,7 @@ pub(super) fn records_leave_launch_pending(
                 host::HostObservation::Recorded(record) if record.failure.is_some())))
 }
 
+// `Claimed` follows only `Ready`, so it confirms a spawn as `Ready` does.
 fn confirmed(reader: &Reader, record: &Record, status: &SessionStatus) -> bool {
     record.phase == Phase::Spawned
         || (record.phase == Phase::Spawning
@@ -323,6 +324,7 @@ fn confirmed(reader: &Reader, record: &Record, status: &SessionStatus) -> bool {
                     | SessionState::AwaitingInitialInput
                     | SessionState::Working
                     | SessionState::Ready
+                    | SessionState::Claimed
             )
             && reader.provider_process().is_ok_and(|p| {
                 reader.directory().file_name().and_then(|n| n.to_str())
@@ -1146,7 +1148,7 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    fn child_command() -> Command {
+    pub(super) fn child_command() -> Command {
         #[cfg(windows)]
         let mut command = {
             let mut c = Command::new("cmd.exe");
