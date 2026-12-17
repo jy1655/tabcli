@@ -491,6 +491,21 @@ fn provider_fallbacks_and_unreadable_request_index_remain_explicit() {
     }
 }
 
+// A session without a terminal record: off macOS the platform alone rules the probe out.
+#[test]
+fn a_session_without_a_terminal_record_probes_no_shell_off_macos() {
+    let fixture = Fixture::new("pi");
+    let value = report(fixture.run(&["doctor", "session-doctor", "--probe", "--json"]));
+    assert_eq!(
+        check(&value, "shell_environment")["reason_code"],
+        if cfg!(target_os = "macos") {
+            "shell_environment_probe_context_unavailable"
+        } else {
+            "shell_environment_probe_not_applicable"
+        }
+    );
+}
+
 #[test]
 fn doctor_requires_an_explicit_unambiguous_target() {
     let fixture = Fixture::new("codex");

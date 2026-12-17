@@ -622,7 +622,7 @@ fn assemble_checks(request: &DoctorRequest, deadline: Instant) -> Result<Diagnos
             )
         } else {
             selected_terminal.map_or(
-                shell_startup::ProbeContext::Unknown,
+                shell_startup::ProbeContext::Undecided,
                 shell_startup::ProbeContext::Terminal,
             )
         };

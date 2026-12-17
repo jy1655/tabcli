@@ -1431,7 +1431,10 @@ signal; never the startup files' output or any environment value. It is not a re
 of the terminal's own environment. Without `--probe` it is `shell_environment_probe_not_requested`;
 on another platform or terminal `shell_environment_probe_not_applicable`; when the terminal
 cannot be determined `shell_environment_probe_context_unavailable`. The probe runs your
-startup files, which can have side effects.
+startup files, which can have side effects. A doctor capture timeout reports
+`shell_environment_probe_budget_exhausted` because the shared probe budget is shorter than the
+ten-second launch limit. Check the launch's `launch_stage` for the outcome and the capture budget
+available to that launch.
 
 Session reports add an `origin` check, and `observations` gains `origin` and
 `origin_observation` (see [origin observation](#origin-observation)). The check is `available` /
