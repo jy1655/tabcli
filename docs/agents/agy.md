@@ -49,7 +49,8 @@
   saved model, which is not always a Gemini one, and appears about a second after the
   dialog.
 - A missing receipt is delivery-uncertain, never a second paste; the claim is kept and the
-  reason lands in `status.error`. Delete the gate and the receipt when Agy exposes an
+  reason lands in `status.error`. Delivery counts it sent when the request's own published
+  result already released the claim ([turn lifecycle](../architecture.md#turn-lifecycle-and-publication)). Delete the gate and the receipt when Agy exposes an
   input API or an accepted-turn signal; the transcript result monitor is unaffected.
 - A turn Agy gives up on leaves no result in the transcript, only an `agent executor
   error:` line in `agy.log` (2026-10-01: `RESOURCE_EXHAUSTED (code 429): Individual quota

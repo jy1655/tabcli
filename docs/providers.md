@@ -161,7 +161,8 @@ acceptance: another input hook may still reject the turn, and the transcript obs
 acceptance and result. A gate/reserve failure or proven pre-write refusal is `not_sent`.
 After body input, count mismatch, ambiguous or unreadable evidence, claim/session changes,
 tail failures, changed-screen refusal and missing binding are delivery-uncertain; TAB keeps
-the claim and never automatically repeats text or Return. Missing binding includes a final
+the claim and never automatically repeats text or Return. A claim that the request's own
+published result released counts as sent ([turn lifecycle](architecture.md#turn-lifecycle-and-publication)). Missing binding includes a final
 composer classification: populated, positively empty, blocked, unreadable or ambiguous.
 This also applies when a launch is recorded as injected but `features.hooks=false` prevents binding.
 Check `tabcli result <session>` and the surface. Only if the entire draft remains in the composer
@@ -641,7 +642,8 @@ can wait until the full original request deadline. A lost Return, input transfor
 extension, a busy run without a fresh correlated start, or a receipt publication failure leaves
 delivery uncertain. The sender re-reads the receipt once after observing claim retirement or
 close. Publication after that re-read, or evidence first observed after the deadline, still
-reports uncertain delivery even if Pi started the prompt. A result can still arrive. Inspect
+reports uncertain delivery even if Pi started the prompt, unless the request's own published
+result released the claim ([turn lifecycle](architecture.md#turn-lifecycle-and-publication)). A result can still arrive. Inspect
 the request and Pi editor before further input; never retry the prompt or Return automatically.
 The receipt records historical submission, including after claim retirement or a Pi conversation
 change. It grants no result, input, or cancellation authority and stays with the session's

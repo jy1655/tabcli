@@ -578,6 +578,42 @@ impl Claim {
     pub(in crate::native) fn retain(mut self) {
         self.retained = true;
     }
+
+    /// Whether this Claim was released by its own request's published Result, read from the
+    /// records alone: the claim file no longer holds this token, no close tombstone exists,
+    /// the receipt stored for this token names an event that is recorded and readable, and a
+    /// completion journal naming that event matches it byte for byte. A record that cannot be
+    /// read answers no.
+    pub(in crate::native) fn retired_by_own_result(&self) -> bool {
+        self.path.parent().is_some_and(|directory| {
+            retired_by_own_result(&Reader::open_unchecked(directory), &self.token).unwrap_or(false)
+        })
+    }
+}
+
+fn retired_by_own_result(reader: &Reader, token: &str) -> Result<bool> {
+    let claim_matches_receipt = current_claim_token(reader)?.as_deref() == Some(token);
+    if claim_matches_receipt || reader.closed_if_present()?.is_some() {
+        return Ok(false);
+    }
+    let Some(receipt) = requests::for_claim(reader, token)? else {
+        return Ok(false);
+    };
+    let pending = reader
+        .record(CoreRecord::Completion)
+        .bytes()?
+        .map(|bytes| {
+            super::record::journal(&bytes)
+                .map_err(|error| error.context("invalid pending native turn completion"))
+        })
+        .transpose()?;
+    let journaled = pending.filter(|pending| pending.event_file == receipt.event_file);
+    let read = journaled
+        .as_ref()
+        .map(|pending| reader.journaled_event_state_within(pending, EVENT_READ_LIMIT))
+        .transpose()?;
+    Ok(reader.event_strict(&receipt.event_file).is_ok()
+        && event_published(journaled.is_some(), read.as_ref(), claim_matches_receipt))
 }
 
 /// Settles a delivery refusal under the lifecycle lock the caller already holds: the

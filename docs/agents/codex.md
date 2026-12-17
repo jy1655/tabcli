@@ -203,7 +203,8 @@
   proven pre-write refusal. Never retry text or Return, including after late binding.
 - Sent requires this claim's `UserPromptSubmit` binding, which proves inspection; acceptance
   and completion remain the transcript observer's job. Missing binding is uncertain with
-  a final composer classification. Recovery is conditional: inspect result and surface;
+  a final composer classification. Delivery counts it sent when the request's own published
+  result released the claim ([turn lifecycle](../architecture.md#turn-lifecycle-and-publication)). Recovery is conditional: inspect result and surface;
   consider Enter once only with the complete draft, no dialog and no running turn, otherwise
   close or diagnose. Never claim unreadable content was observed.
 - The injected Windows route answers before the request deadline where the screen shows that

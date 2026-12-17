@@ -379,6 +379,12 @@ pub(in crate::native) fn deliver(
         ))
     })()
     .unwrap_or_else(Outcome::NotSent);
+    // Only `send` returns Uncertain. Its own request's published Result already answered the
+    // request, so the send reached the provider and the wait reads that Result.
+    let outcome = match outcome {
+        Outcome::Uncertain(_) if claim.retired_by_own_result() => Outcome::Sent,
+        outcome => outcome,
+    };
     // Initial failure files historically disappear before rollback/uncertainty writes;
     // follow-up files live through settlement. Do not put a long-lived lock around send.
     if (initial || matches!(stage, Stage::Prepare)) && !matches!(outcome, Outcome::Sent) {

@@ -663,6 +663,13 @@ belongs to it; shared request identity does not replace that correlation.
 A proven not-sent delivery can roll back its own claim. A sent or uncertain delivery keeps the
 claim until completion, failure, or explicit lifecycle action; uncertainty is never resolved by
 blindly repeating delivery. Queue acceptance and terminal-input success are not results.
+A send that an adapter reports uncertain counts as sent when its own request's published
+result already released the claim: the claim file no longer holds its token, no close
+tombstone exists, the receipt stored for that token names an event that is recorded and
+readable, and a completion journal that names that event matches it byte for byte. The wait
+then reads that result, including a failed one. Any other missing or replaced claim, or a
+record that cannot be read, leaves the send uncertain. Delivery decides this once, for every
+adapter, after `send` returns.
 
 Every release of a claim retires it first: under the lifecycle lock an adapter whose own launch
 decision record shows that it installed a component for the session removes the private records

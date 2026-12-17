@@ -848,3 +848,62 @@ fn round_two_delivery_forwards_the_original_claim_to_every_transport_step() {
         ]
     );
 }
+// A completion stopped between its claim release and its journal removal: the event the
+// receipt names matches the journal, so the request's own Result released the Claim and
+// the uncertain send counts as sent. A journal that the event does not match is no such
+// evidence, and the send stays uncertain.
+#[test]
+fn an_uncertain_send_reads_a_journal_left_after_its_own_result_released_the_claim() {
+    for (label, matching) in [("committed", true), ("mismatched", false)] {
+        let mut f = Fixture::new();
+        f.fake.result = "uncertain";
+        let claim = f.claim(false);
+        let token = claim.token().to_owned();
+        let event_file = claim.receipt().event_file.clone();
+        let dir = f.store.directory().to_owned();
+        *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+            let store = Store::open_unchecked(&dir);
+            turn::Report::for_claim(&store, FirstPartyCli::Pi, Some(&token))
+                .complete("done", None, Some("correlation".into()))
+                .unwrap();
+            let mut pending = turn::PendingTurnCompletion::new(
+                &token,
+                store.event_strict(&event_file).unwrap(),
+                None,
+            )
+            .unwrap();
+            pending.event_file = event_file;
+            if !matching {
+                pending.event.message = "other".into();
+            }
+            store.write_completion(&pending).unwrap();
+        }));
+        let outcome = f.follow(claim);
+        assert_eq!(outcome.is_ok(), matching, "{label}");
+        assert!(turn::current_claim_token(&f.store).unwrap().is_none());
+    }
+}
+// A send its adapter proved not sent stays not sent, even when a Result for its request was
+// published meanwhile (for example a monitor failure): nothing was written for it.
+#[test]
+fn a_not_sent_send_stays_not_sent_after_its_own_result_was_published() {
+    let mut f = Fixture::new();
+    f.fake.result = "not sent";
+    let claim = f.claim(false);
+    let token = claim.token().to_owned();
+    let dir = f.store.directory().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        turn::Report::for_claim(
+            &Store::open_unchecked(&dir),
+            FirstPartyCli::Pi,
+            Some(&token),
+        )
+        .fail("provider exited", None, Some("correlation".into()))
+        .unwrap();
+    }));
+    let error = f.follow(claim).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "provider follow-up transport fake failed: failed to type into visible Windows Console session session-test: send cause"
+    );
+}

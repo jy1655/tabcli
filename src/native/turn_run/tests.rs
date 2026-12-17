@@ -8,12 +8,13 @@ use super::super::reopen::{
 };
 use super::super::session::{CoreRecord, Store, hold};
 use super::*;
-use crate::native::session::{Reader, SessionState, turn};
+use crate::native::session::{Reader, SessionState, requests, turn};
 use crate::native::turn_report::TurnReport;
 use agent_bridge::{FirstPartyCli, PUBLIC_COMMAND};
 use anyhow::Result;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -655,4 +656,211 @@ fn tell_refusal_after_the_claim_leaves_the_request_id_and_gate_on_the_report() {
     assert!(!f.calls().contains(&"send"));
     assert!(turn::current_claim_token(&f.store).unwrap().is_none());
     assert_eq!(f.store.status().unwrap().state, SessionState::Ready);
+}
+
+/// The Turn whose send ends uncertain after `on_send` ran, as `ask` (initial) or `tell`
+/// runs it: the run's outcome and the uncertain bit of every call of the delivery hook.
+fn run_uncertain(
+    f: &Fixture,
+    initial: bool,
+    claim: turn::Claim,
+    baseline: usize,
+    on_send: impl FnOnce(&Path, &requests::Receipt) + 'static,
+) -> (Result<()>, Vec<bool>) {
+    assert_eq!(f.fake.result, "uncertain");
+    let dir = f.store.directory().to_owned();
+    let receipt = claim.receipt().clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || on_send(&dir, &receipt)));
+    let extra = ResultExtra::new();
+    let run = run_fixture(f, timing(), waiting_json(), &extra, baseline);
+    let hooked = RefCell::new(Vec::new());
+    let hook = |undelivered: delivery::Undelivered| {
+        hooked.borrow_mut().push(undelivered.uncertain);
+        undelivered.error
+    };
+    let mut gate = |_| Ok(());
+    let turn = if initial {
+        Turn::Initial { gate: &mut gate }
+    } else {
+        Turn::FollowUp { prompt: "prompt" }
+    };
+    let outcome = run_with(&mut report(), claim, turn, &run, hook, &f.fake, &f.checks);
+    (outcome, hooked.into_inner())
+}
+
+/// An initial Claim at baseline zero, or a follow-up Claim after one completed turn.
+fn uncertain_claim(f: &Fixture, initial: bool) -> (turn::Claim, usize) {
+    if initial {
+        (f.claim(true), 0)
+    } else {
+        claim_after_one_completed_turn(f)
+    }
+}
+
+fn claim_path(dir: &Path) -> std::path::PathBuf {
+    Reader::open_unchecked(dir)
+        .record(CoreRecord::TurnClaim)
+        .path()
+        .to_owned()
+}
+
+fn event_path(dir: &Path, receipt: &requests::Receipt) -> std::path::PathBuf {
+    Reader::open_unchecked(dir)
+        .event(&receipt.event_file)
+        .path()
+        .to_owned()
+}
+
+fn complete_for(dir: &Path, token: &str, message: &str) {
+    turn::Report::for_claim(&Store::open_unchecked(dir), FirstPartyCli::Pi, Some(token))
+        .complete(
+            message,
+            Some("pi-session".into()),
+            Some("correlation".into()),
+        )
+        .unwrap();
+}
+
+// The adapter could not confirm its send, but the Claim it was sending for was retired by its
+// own request's published Result before it returned (#534 review: Codex's injected paste reads
+// the binding every 250 ms, and a turn can complete between two reads). That Result is the
+// request's answer: the run waits for it and prints it instead of a delivery failure.
+#[test]
+fn an_uncertain_send_whose_claim_its_own_result_retired_returns_that_result() {
+    const CHILD: &str = "AGENT_BRIDGE_TURN_RUN_RETIRED_BY_OWN_RESULT_FIXTURE";
+    if std::env::var_os(CHILD).is_some() {
+        for initial in [true, false] {
+            let mut f = Fixture::new();
+            let (claim, baseline) = uncertain_claim(&f, initial);
+            f.fake.result = "uncertain";
+            println!(
+                "SECTION_BEGIN {}",
+                if initial { "initial" } else { "follow" }
+            );
+            let (outcome, hooked) = run_uncertain(&f, initial, claim, baseline, |dir, receipt| {
+                complete_for(dir, &receipt.claim_token, "done")
+            });
+            println!("SECTION_END");
+            assert_eq!(hooked, [false; 0], "{initial}");
+            outcome.unwrap();
+            assert!(turn::current_claim_token(&f.store).unwrap().is_none());
+            assert_eq!(f.store.status().unwrap().state, SessionState::Ready);
+            assert!(!f.store.record(CoreRecord::InitialPrompt).present().unwrap());
+        }
+        return;
+    }
+    let sections = capture(
+        "an_uncertain_send_whose_claim_its_own_result_retired_returns_that_result",
+        CHILD,
+    );
+    assert_eq!(sections.len(), 2);
+    for label in ["initial", "follow"] {
+        let value = section_json(&sections, label);
+        assert_eq!(value["ok"], true, "{label}");
+        assert_eq!(value["request_state"], "completed", "{label}");
+        assert_eq!(value["result"], "done", "{label}");
+        assert_eq!(value["turn_id"], "correlation", "{label}");
+    }
+}
+
+// The same retirement by a Result that carries the provider's error: the wait reports that
+// error as the request's failure, and the delivery hook is not called.
+#[test]
+fn an_uncertain_send_whose_own_failed_result_retired_its_claim_reports_that_failure() {
+    for initial in [true, false] {
+        let mut f = Fixture::new();
+        let (claim, baseline) = uncertain_claim(&f, initial);
+        f.fake.result = "uncertain";
+        let (outcome, hooked) = run_uncertain(&f, initial, claim, baseline, |dir, receipt| {
+            turn::Report::for_claim(
+                &Store::open_unchecked(dir),
+                FirstPartyCli::Pi,
+                Some(&receipt.claim_token),
+            )
+            .fail("provider gave up", None, Some("correlation".into()))
+            .unwrap()
+        });
+        assert_eq!(hooked, [false; 0], "{initial}");
+        assert_eq!(
+            format!("{:#}", outcome.unwrap_err()),
+            format!(
+                "session {SESSION} in Windows Console did not return a successful result; use `{PUBLIC_COMMAND} inspect {SESSION}` to inspect its recorded state: provider gave up"
+            ),
+            "{initial}"
+        );
+    }
+}
+
+// Every other way the Claim can be gone or replaced while the send was uncertain leaves the
+// delivery failure exactly as before: the hook sees the uncertain send's own error.
+#[test]
+fn an_uncertain_send_stays_a_delivery_failure_unless_its_own_result_retired_the_claim() {
+    type Change = fn(&Path, &requests::Receipt);
+    let cases: [(&str, Change); 8] = [
+        ("released without a result", |dir, _| {
+            fs::remove_file(claim_path(dir)).unwrap()
+        }),
+        ("another request's claim", |dir, _| {
+            fs::write(claim_path(dir), "1-2-3").unwrap()
+        }),
+        ("closed after its result", |dir, receipt| {
+            complete_for(dir, &receipt.claim_token, "done");
+            let store = Store::open_unchecked(dir);
+            let mut closed = store.status().unwrap();
+            closed.state = SessionState::Closed;
+            store.write_closed(&closed).unwrap();
+        }),
+        ("unreadable receipt", |dir, receipt| {
+            complete_for(dir, &receipt.claim_token, "done");
+            let reader = Reader::open_unchecked(dir);
+            fs::write(
+                requests::receipt_record(&reader, &receipt.claim_token).path(),
+                "{",
+            )
+            .unwrap();
+        }),
+        ("missing result", |dir, receipt| {
+            complete_for(dir, &receipt.claim_token, "done");
+            fs::remove_file(event_path(dir, receipt)).unwrap();
+        }),
+        ("unreadable result", |dir, receipt| {
+            complete_for(dir, &receipt.claim_token, "done");
+            fs::write(event_path(dir, receipt), "{").unwrap();
+        }),
+        (
+            "result committed while the claim is still held",
+            |dir, receipt| {
+                complete_for(dir, &receipt.claim_token, "done");
+                let store = Store::open_unchecked(dir);
+                let event = store.event_strict(&receipt.event_file).unwrap();
+                let mut pending =
+                    turn::PendingTurnCompletion::new(&receipt.claim_token, event, None).unwrap();
+                pending.event_file = receipt.event_file.clone();
+                store.write_completion(&pending).unwrap();
+                fs::write(claim_path(dir), &receipt.claim_token).unwrap();
+            },
+        ),
+        ("result that its journal does not match", |dir, receipt| {
+            complete_for(dir, &receipt.claim_token, "done");
+            let store = Store::open_unchecked(dir);
+            let event = store.event_strict(&receipt.event_file).unwrap();
+            let mut pending =
+                turn::PendingTurnCompletion::new(&receipt.claim_token, event, None).unwrap();
+            pending.event_file = receipt.event_file.clone();
+            pending.event.message = "other".into();
+            store.write_completion(&pending).unwrap();
+        }),
+    ];
+    for (label, change) in cases {
+        let mut f = Fixture::new();
+        let (claim, baseline) = uncertain_claim(&f, false);
+        f.fake.result = "uncertain";
+        let (outcome, hooked) = run_uncertain(&f, false, claim, baseline, change);
+        assert_eq!(hooked, [true], "{label}");
+        assert_eq!(
+            format!("{:#}", outcome.unwrap_err()),
+            "provider follow-up transport fake failed: failed to type into visible Windows Console session session-test: send cause",
+            "{label}"
+        );
+    }
 }
