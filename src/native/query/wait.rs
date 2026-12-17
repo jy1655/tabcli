@@ -53,14 +53,20 @@ struct QuestionCursor {
 
 impl QuestionCursor {
     fn parse(value: &str) -> Result<Self> {
+        let invalid = || {
+            anyhow::anyhow!(
+                "invalid question cursor {value:?}; expected SESSION/REQUEST/EMISSION_ID"
+            )
+        };
         let mut parts = value.splitn(3, '/');
         let session = parts.next().unwrap_or_default();
         let request = parts.next().unwrap_or_default();
-        let id = parts.next().filter(|id| !id.is_empty()).with_context(|| {
-            format!("invalid question cursor {value:?}; expected SESSION/REQUEST/EMISSION_ID")
-        })?;
+        let id = parts
+            .next()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(invalid)?;
         Ok(Self {
-            address: Address::parse(&format!("{session}/{request}"))?,
+            address: Address::parse(&format!("{session}/{request}")).map_err(|_| invalid())?,
             id: id.to_owned(),
         })
     }
@@ -584,6 +590,20 @@ mod tests {
                 parse_options(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
                     .is_err(),
                 "{args:?}"
+            );
+        }
+        // A cursor whose address part is not SESSION/REQUEST is named as the cursor.
+        for cursor in ["session-a/bad_id/call_1", "bad/request-1/call_1"] {
+            assert_eq!(
+                parse(&[
+                    "session-a/request-1".to_owned(),
+                    "--questions".to_owned(),
+                    "--after-question".to_owned(),
+                    cursor.to_owned(),
+                ])
+                .unwrap_err()
+                .to_string(),
+                format!("invalid question cursor {cursor:?}; expected SESSION/REQUEST/EMISSION_ID")
             );
         }
         let parsed = parse_options(

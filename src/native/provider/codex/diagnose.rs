@@ -338,8 +338,9 @@ pub(super) fn diagnose_codex(
         "MCP connection and authentication state have not been observed. Version, daemon availability and completed model turns do not prove MCP startup succeeded.",
         "Inspect /mcp in this exact Codex session. A codex_apps startup failure with 401/token_revoked (or reauthenticationRequired) means the provider rejected the stored ChatGPT sign-in: every newly launched Codex reads the same stored sign-in and fails the same way until `codex login`, and a long-lived Codex process that still fails afterwards needs a restart to load the new one. `codex doctor` checks that sign-in outside a session (auth.credentials and the authenticated network.websocket_reachability handshake). Optional MCP failure does not by itself mean the model turn failed; doctor does not change authentication or retry prompts.",
     ));
-    // Existing probes consume their shared budget first. The hook exchange owns
-    // its explicitly documented ten-second bound, without starving those probes.
+    // The version and daemon probes consume their shared budget first. The hook exchange
+    // owns its documented ten-second bound, but doctor's shell-environment probe runs after
+    // it and gets only what the shared budget has left.
     if context.probe {
         checks.push(hook_trust::check(&context));
     }

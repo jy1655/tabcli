@@ -689,6 +689,28 @@ fn doctor_reports_the_surface_ask_chooses_for_the_probed_version() {
             .contains("Add --probe"),
         "{selection}"
     );
+    // Without a selected terminal the shell probe points at the selection, not at records.
+    let shell = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "shell_environment")
+        .unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            [&shell["detail"], &shell["next_action"]],
+            [
+                "The terminal_selection check named no terminal, so the preparation was not run.",
+                "Resolve the terminal_selection check, then run doctor --provider PROVIDER --probe again."
+            ],
+            "{shell}"
+        );
+    } else {
+        assert_eq!(
+            shell["reason_code"], "shell_environment_probe_not_applicable",
+            "{shell}"
+        );
+    }
 }
 
 // The probe that decides the reported Surface runs where `ask`'s does: in the directory doctor
