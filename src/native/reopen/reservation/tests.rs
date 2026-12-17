@@ -30,6 +30,7 @@ use crate::native::{
 };
 use agent_bridge::{FirstPartyCli, process_is_alive};
 use anyhow::bail;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
@@ -1358,6 +1359,75 @@ fn resumed_session_launch_passes_the_official_resume_plan_and_no_policy_the_requ
 // A receipt whose recorded result exists but cannot be read, or belongs to another provider,
 // resolves nothing, however healthy the latest identity-bearing event is.
 #[test]
+fn reopen_inspection_decodes_each_recorded_result_once() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "session-reopenreads";
+    let source = write_closed_reopen_source(
+        root.path(),
+        id,
+        "claude",
+        Some(REOPEN_TEST_CONVERSATION),
+        true,
+    );
+    let events = source.join("events");
+    let event = |name: &str, turn: &str| {
+        fs::write(
+            events.join(name),
+            serde_json::json!({
+                "provider": "claude",
+                "message": "earlier answer",
+                "provider_session_id": REOPEN_TEST_CONVERSATION,
+                "turn_id": turn,
+                "created_unix_ms": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    // Two receipts name one result, and a legacy result has no receipt.
+    event("event-1-1.json", "turn-0");
+    event("event-2-2.json", "turn-legacy");
+    fs::create_dir_all(source.join("requests")).unwrap();
+    for (claim, request) in [("1-1-1", "request-older"), ("1-1-2", "request-again")] {
+        write_json_atomic(
+            &source.join("requests").join(format!("{claim}.json")),
+            &requests::Receipt {
+                schema: 1,
+                request_id: request.to_owned(),
+                claim_token: claim.to_owned(),
+                event_file: "event-1-1.json".to_owned(),
+                created_unix_ms: Some(1),
+                source: None,
+                context_sources: Vec::new(),
+            },
+        )
+        .unwrap();
+    }
+    let decodes = || EVENT_DECODES.with(|decodes| std::mem::take(&mut *decodes.borrow_mut()));
+    decodes();
+    let resolved = inspect_reopen_source(&source, id).unwrap();
+    let mut decoded = decodes();
+    decoded.sort();
+    let recorded = Reader::open_unchecked(&source).events().unwrap();
+    let newest = recorded.last().unwrap().file_name().unwrap().to_owned();
+    let mut recorded = recorded;
+    recorded.sort();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(decoded, recorded);
+    assert_eq!(resolved.event_id, newest.to_str().unwrap());
+
+    // A damaged result that nothing names is still decoded, and refuses the reopen.
+    fs::write(events.join("event-9-9.json"), "").unwrap();
+    let error = inspect_reopen_source(&source, id).unwrap_err();
+    assert_eq!(
+        reopen_refusal_gate(&error),
+        Some(ReopenGate::RequestUnresolved),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("event-9-9.json"), "{error:#}");
+}
+
+#[test]
 fn reopen_refuses_receipts_whose_recorded_result_is_empty_malformed_or_foreign() {
     let root = tempfile::tempdir().unwrap();
     let id = "session-reopenrcpt";
@@ -1386,7 +1456,7 @@ fn reopen_refuses_receipts_whose_recorded_result_is_empty_malformed_or_foreign()
     )
     .unwrap();
     let (latest_event, latest_identity) =
-        latest_provider_event_identity(&source, FirstPartyCli::Claude, id)
+        latest_provider_event_identity(&source, FirstPartyCli::Claude, id, HashMap::new())
             .unwrap()
             .unwrap();
     assert_ne!(latest_event, older_event);
@@ -1496,7 +1566,9 @@ fn reopen_refuses_receipts_whose_recorded_result_is_empty_malformed_or_foreign()
             format!("{error:#}").contains("event-0-0.json"),
             "{label}: {error:#}"
         );
-        let error = latest_provider_event_identity(&source, FirstPartyCli::Claude, id).unwrap_err();
+        let error =
+            latest_provider_event_identity(&source, FirstPartyCli::Claude, id, HashMap::new())
+                .unwrap_err();
         assert_eq!(
             reopen_refusal_gate(&error),
             Some(ReopenGate::RequestUnresolved),
