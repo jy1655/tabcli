@@ -899,7 +899,7 @@ fn release_checks_the_windows_text_members_before_publication() {
         ),
         (
             "alias as a workflow env value",
-            anchored("shared", after_release_tag(&workflow, "  <<: *shared\n")),
+            after_release_tag(&workflow, "  SOURCE: &shared fixture\n  COPY: *shared\n"),
         ),
         ("workflow env after the jobs", late_env),
     ] {
