@@ -143,3 +143,101 @@ pub(super) fn prune_closed_sessions(root: &Path, cutoff_unix_ms: u128) -> Result
     removed.sort();
     Ok(removed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::session::enumerate::{TestEntry, with_entries};
+    use crate::native::session::test_support::lifecycle::write_test_manifest;
+    use crate::native::session::{SessionStatus, Store};
+    use std::path::PathBuf;
+
+    fn closed_session(root: &Path, id: &str) -> PathBuf {
+        let directory = root.join(id);
+        fs::create_dir_all(directory.join("events")).unwrap();
+        write_test_manifest(&directory);
+        let status = SessionStatus {
+            state: SessionState::Closed,
+            generation: 2,
+            updated_unix_ms: 5,
+            exit_code: None,
+            error: None,
+            residual_surface: None,
+        };
+        let store = Store::open_unchecked(&directory);
+        store.write_closed(&status).unwrap();
+        store.write_status(&status).unwrap();
+        directory
+    }
+
+    /// Keeps a file inside `directory` from being removed while it lives.
+    struct Held {
+        #[cfg(windows)]
+        _file: fs::File,
+        #[cfg(unix)]
+        events: PathBuf,
+    }
+
+    impl Held {
+        fn in_session(directory: &Path) -> Self {
+            let held = directory.join("events").join("held.json");
+            fs::write(&held, b"{}").unwrap();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Shared for reading only, so the file cannot be deleted while it is open.
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+                    .open(held)
+                    .unwrap();
+                Self { _file: file }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let events = directory.join("events");
+                fs::set_permissions(&events, fs::Permissions::from_mode(0o555)).unwrap();
+                Self { events }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Held {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.events, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    fn entries(directories: &[&Path]) -> Vec<std::io::Result<TestEntry>> {
+        directories
+            .iter()
+            .map(|directory| {
+                Ok(TestEntry {
+                    id: directory.file_name().unwrap().to_str().unwrap().into(),
+                    directory: directory.to_path_buf(),
+                    directory_kind: Ok(true),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_removed_leaves_the_later_ones_pruned() {
+        let root = tempfile::tempdir().unwrap();
+        let held = closed_session(root.path(), "session-held");
+        let free = closed_session(root.path(), "session-free");
+        let _held = Held::in_session(&held);
+        let result = with_entries(entries(&[&held, &free]), || {
+            prune_closed_sessions(root.path(), 500)
+        });
+        assert!(!free.exists());
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.starts_with("failed to prune closed session session-held"),
+            "{error}"
+        );
+    }
+}

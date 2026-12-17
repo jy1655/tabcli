@@ -204,3 +204,171 @@ fn sessions_query(
     });
     Ok(sessions)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::session::primitives::close_io_test::{self, Point};
+    use crate::native::session::test_support::lifecycle::write_test_manifest;
+    use crate::native::session::{CoreRecord, SessionState, SessionStatus};
+    use std::cell::Cell;
+    use std::fs::{self, File};
+    use std::rc::Rc;
+
+    const LIFECYCLE: Point = Point::BeforeLock("turn claim lifecycle");
+
+    fn listing() -> SessionsRequest {
+        let NativeCommand::Sessions(request) =
+            crate::native::parse_args(["sessions", "--json"]).unwrap()
+        else {
+            panic!("not a sessions command")
+        };
+        request
+    }
+
+    fn status(state: SessionState, error: Option<&str>) -> SessionStatus {
+        SessionStatus {
+            state,
+            generation: 2,
+            updated_unix_ms: 5,
+            exit_code: None,
+            error: error.map(str::to_owned),
+            residual_surface: None,
+        }
+    }
+
+    /// A session whose close finished: the tombstone and the status agree and nothing is
+    /// left to settle. Written as an older version leaves it, without a lock file.
+    fn settled_close(root: &Path, id: &str) -> Store {
+        let directory = root.join(id);
+        fs::create_dir_all(directory.join("events")).unwrap();
+        write_test_manifest(&directory);
+        let store = Store::open_unchecked(&directory);
+        store
+            .write_closed(&status(SessionState::Closed, Some("closed")))
+            .unwrap();
+        store
+            .write_status(&status(SessionState::Closed, Some("closed")))
+            .unwrap();
+        store
+    }
+
+    fn entries(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The rows and the number of lifecycle lock attempts of one listing.
+    fn listed_with_lock_count(root: &Path) -> (Vec<serde_json::Value>, usize) {
+        let attempts = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&attempts);
+        let rows = close_io_test::during(
+            move |point| {
+                if point == LIFECYCLE {
+                    counted.set(counted.get() + 1);
+                }
+            },
+            || sessions_in(root, &listing()).unwrap(),
+        );
+        (rows, attempts.get())
+    }
+
+    #[test]
+    fn listing_a_settled_close_takes_no_lock_and_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = settled_close(root.path(), "session-settled");
+        let before = entries(store.directory());
+        let bytes = |record| store.record(record).bytes().unwrap();
+        let (status_before, closed_before) = (bytes(CoreRecord::Status), bytes(CoreRecord::Closed));
+        let (rows, attempts) = listed_with_lock_count(root.path());
+        assert_eq!(attempts, 0);
+        assert_eq!(entries(store.directory()), before);
+        assert_eq!(bytes(CoreRecord::Status), status_before);
+        assert_eq!(bytes(CoreRecord::Closed), closed_before);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["state"], "closed");
+    }
+
+    #[test]
+    fn listing_repairs_a_close_that_is_not_settled() {
+        let mismatched = |store: &Store| {
+            store
+                .write_status(&status(SessionState::Closed, Some("other")))
+                .unwrap()
+        };
+        let leftover =
+            |record| move |store: &Store| fs::write(store.record(record).path(), b"{}").unwrap();
+        let cases: Vec<(&str, Box<dyn Fn(&Store)>)> = vec![
+            (
+                "no tombstone",
+                Box::new(|store: &Store| {
+                    fs::remove_file(store.record(CoreRecord::Closed).path()).unwrap()
+                }),
+            ),
+            (
+                "tombstone not closed",
+                Box::new(|store: &Store| {
+                    let working = status(SessionState::Working, Some("closed"));
+                    store.write_closed(&working).unwrap();
+                    store.write_status(&working).unwrap();
+                }),
+            ),
+            ("status differs", Box::new(mismatched)),
+            (
+                "status unreadable",
+                Box::new(|store: &Store| {
+                    fs::write(store.record(CoreRecord::Status).path(), b"{").unwrap()
+                }),
+            ),
+            (
+                "completion journal",
+                Box::new(leftover(CoreRecord::Completion)),
+            ),
+            ("turn claim", Box::new(leftover(CoreRecord::TurnClaim))),
+            (
+                "legacy pending",
+                Box::new(leftover(CoreRecord::LegacyResumePending)),
+            ),
+            (
+                "legacy running",
+                Box::new(leftover(CoreRecord::LegacyResumeRunning)),
+            ),
+        ];
+        for (case, damage) in cases {
+            let root = tempfile::tempdir().unwrap();
+            damage(&settled_close(root.path(), "session-unsettled"));
+            let (_, attempts) = listed_with_lock_count(root.path());
+            assert!(attempts > 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn listing_does_not_wait_for_a_lifecycle_lock_another_holder_has() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("session-busy");
+        fs::create_dir_all(directory.join("events")).unwrap();
+        write_test_manifest(&directory);
+        let store = Store::open_unchecked(&directory);
+        store
+            .write_status(&status(SessionState::Working, None))
+            .unwrap();
+        let held = File::create(directory.join("turn.claim.lock")).unwrap();
+        held.lock().unwrap();
+        let status_before = store.record(CoreRecord::Status).bytes().unwrap();
+        let rows = close_io_test::during(
+            |point| assert_ne!(point, Point::BlockingLock, "the listing waits for the lock"),
+            || sessions_in(root.path(), &listing()).unwrap(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["state"], "working");
+        assert_eq!(
+            store.record(CoreRecord::Status).bytes().unwrap(),
+            status_before
+        );
+        drop(held);
+    }
+}
