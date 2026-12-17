@@ -673,8 +673,8 @@ completion journal that names it matches it byte for byte. A failure that a resu
 records about itself (`provenance: "monitor_failure"`) says nothing about the prompt and does
 not count; a provider failure correlated to the turn does. The run then reads that event by
 name, not by the event baseline, including a failed one. A lock not taken in time, any other
-missing or replaced claim, or a record that cannot be read leaves the send uncertain. No lock
-wait in this path outlasts the deadline: settling an uncertain send writes `status.error`, and
+missing or replaced claim, or a record that cannot be read leaves the send uncertain. Neither of
+these waits for the lock past the deadline: settling an uncertain send writes `status.error`, and
 the read by name first converges a journal left behind, only when the lock can be taken by then
 (settlement tries once more after it). The claim is kept and the caller gets the uncertainty, or
 the published result, either way.
