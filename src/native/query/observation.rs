@@ -394,6 +394,15 @@ impl Observation {
         include_closed: bool,
         clock: &mut dyn Clock,
     ) -> Result<Option<StatusObservation>> {
+        // Closed is final, so the default view drops a closed session by its status record
+        // alone; a status that cannot be read is left to the Snapshot to report.
+        if !include_closed
+            && reader
+                .status()
+                .is_ok_and(|status| status.state == SessionState::Closed)
+        {
+            return Ok(None);
+        }
         let records = observe_snapshot_until(
             reader,
             PublicationRead::Within(EVENT_READ_LIMIT),

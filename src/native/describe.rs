@@ -346,7 +346,7 @@ pub(super) const PRUNE: Contract = Contract {
     features: &[],
     notes: &[
         "Destructive: requires --explicit and a positive age. Does not close live sessions.",
-        "JSON output is one object with ok, closed_before_days and pruned, without schema_version. Errors are reported on stderr without a JSON error object.",
+        "JSON output is one object with ok, closed_before_days and pruned, without schema_version, and failed (session and error) when a session could not be removed; that report is printed before the nonzero exit. Other errors are reported on stderr without a JSON error object.",
     ],
 };
 pub(super) const CLOSE: Contract = Contract {
