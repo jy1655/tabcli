@@ -319,6 +319,7 @@ pub(super) fn usage_text(value: &Value) -> Option<String> {
         Some(first) => first.to_uppercase().collect::<String>() + provider_name.as_str(),
         None => String::new(),
     };
+    let provider_name = agent_bridge::terminal_safe_text(&provider_name, false);
     Some(format!(
         "usage: {provider_name} reported {} input, {} output, {} cache read, {} cache write, {} total tokens over {runs} run{} (coverage {})",
         count("input_tokens"),

@@ -1,7 +1,7 @@
 // Claude's cross-session messenger: the follow-up Transport (also Claude's initial
 // transport on native Windows, reopened sessions included) and the two provider controls
 // `message-guard` and `message-receipt` that its hooks run. It carries four rules of
-// AGENTS.md "Current Claude Boundary":
+// docs/agents/claude.md:
 //
 // 1. The follow-up payload stays out of the messenger model. The messenger presents only a
 //    per-request reference, the `PreToolUse` guard supplies the addressed payload through

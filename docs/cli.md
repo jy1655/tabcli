@@ -2349,7 +2349,9 @@ Fields: `schema_version`, `ok`, `session`, `provider`, `workspace`, `title`, `st
 `resumed_from`, `workspace_consent`, `owner_process_alive`, `owner_identity_verified`, `owner`,
 `recovery_required`, `turn_claimed`, `unreadable_requests`, `request_index_error`,
 `recorded_events`, `latest_result`, `requests`, `capabilities`, `origin`, and `origin_observation`.
-An active tmux handle adds `attach_command`, the shell-quoted `tmux -S '<socket>' attach` command.
+For an active tmux or Herdr handle, inspect includes [`attach_command`](#ask-and-tell) when TAB
+can format an attach command for the recorded endpoint on this platform, the handle is bound to
+this session and the session is not a copy.
 `configured` contains `model`, `effort`, `yolo`,
 and `provider_version_at_launch`. `capabilities` contains `schema_version`, `observed_unix_ms`,
 `cancel`, `tell` and `questions`, as described under [inspect](#inspect). Request references include `request_id`, `created_unix_ms`,

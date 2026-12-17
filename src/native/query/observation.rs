@@ -7,7 +7,8 @@ use crate::native::session::origin;
 use crate::native::session::schema::{EVENT_READ_LIMIT, SessionEvent, SessionManifest};
 use judgment::{Cancel, CancelState, Hold, Judgments, OwnerJudgment, Surface, SurfacePresence};
 use serde::Serialize;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::fs::File;
 
 pub(in crate::native) mod judgment;
@@ -265,11 +266,30 @@ impl CancelObservation {
         }
     }
 
-    pub(in crate::native) fn read(reader: &Reader, records: &Snapshot) -> Option<Self> {
+    /// With `other_claims` false (status) a cancel of another Claim than the current one is
+    /// left unresolved (`Recorded(None)`): status renders only a cancel of the current Claim,
+    /// and resolving another would decode an event beyond its documented two.
+    fn read(
+        reader: &Reader,
+        records: &Snapshot,
+        events: &DecodedEvents,
+        other_claims: bool,
+    ) -> Option<Self> {
         match session::cancel::observe(reader, records._lock.is_some()) {
             Ok(None) => None,
+            Ok(Some(record))
+                if !other_claims && records.claim.as_deref() != Some(&record.claim_token) =>
+            {
+                Some(Self {
+                    request_id: Some(record.request_id),
+                    requested_unix_ms: Some(record.created_unix_ms),
+                    state: "unresolved",
+                    error: None,
+                    judgment: Cancel::Recorded(None),
+                })
+            }
             Ok(Some(record)) => Some(Self::from_record(&record, records, |name| {
-                records.event(reader, name)
+                events.read(records, reader, name)
             })),
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -304,13 +324,62 @@ pub(in crate::native) struct Observation {
     pub(in crate::native) launch_host: launch::host::HostObservation,
 }
 
+/// The published events one Observation decoded for its own reads (the active Request, the
+/// cancel and the latest Result), so that each distinct event is decoded once. It is made
+/// for one Observation and ends with it. A failed decode is not kept: its error goes to
+/// the reader, and a later read decodes the same bytes again.
+#[derive(Default)]
+pub(in crate::native) struct DecodedEvents(RefCell<HashMap<String, Option<SessionEvent>>>);
+
+impl DecodedEvents {
+    /// The kept decode of `name`, or a new decode that is kept.
+    fn read(
+        &self,
+        records: &Snapshot,
+        reader: &Reader,
+        name: &str,
+    ) -> Result<Option<SessionEvent>> {
+        if let Some(event) = self.0.borrow().get(name) {
+            return Ok(event.clone());
+        }
+        let event = records.event(reader, name)?;
+        self.0.borrow_mut().insert(name.to_owned(), event.clone());
+        Ok(event)
+    }
+
+    /// Runs `use_event` on the kept decode of `name`, or on a new decode that is not kept.
+    pub(super) fn with_event<T>(
+        &self,
+        records: &Snapshot,
+        reader: &Reader,
+        name: &str,
+        use_event: impl FnOnce(Result<Option<&SessionEvent>, &anyhow::Error>) -> T,
+    ) -> T {
+        if let Some(event) = self.0.borrow().get(name) {
+            return use_event(Ok(event.as_ref()));
+        }
+        use_event(records.event(reader, name).as_ref().map(Option::as_ref))
+    }
+}
+
 /// A Result reference rendered by the same builder as `result`, without its body.
 /// Construct it only when requested, while the caller retains its Snapshot lock.
 pub(in crate::native) struct ResultReference(Value);
 
 impl ResultReference {
+    #[cfg(test)]
     pub(in crate::native) fn latest(records: &Snapshot, reader: &Reader) -> Result<Self> {
-        let mut value = records.observe_result(reader, &Selector::Latest)?.value();
+        Self::latest_in(records, reader, &DecodedEvents::default())
+    }
+
+    pub(in crate::native) fn latest_in(
+        records: &Snapshot,
+        reader: &Reader,
+        events: &DecodedEvents,
+    ) -> Result<Self> {
+        let mut value = records
+            .observe_result_with(&Selector::Latest, |name| events.read(records, reader, name))?
+            .value();
         if let Value::Object(fields) = &mut value {
             fields.remove("result");
         }
@@ -339,19 +408,34 @@ impl Observation {
     }
 
     pub(super) fn read_locked(reader: &Reader) -> Result<Self> {
+        Self::read_locked_in(reader, &DecodedEvents::default())
+    }
+
+    /// Reads under the retained lock, keeping its event decodes in `events` for the caller.
+    pub(super) fn read_locked_in(reader: &Reader, events: &DecodedEvents) -> Result<Self> {
         let records = observe_snapshot(reader)?;
         let active_state = records.active_receipt().map(|r| {
             records
-                .observe_result(reader, &Selector::Request(r.request_id.clone()))
+                .observe_result_with(&Selector::Request(r.request_id.clone()), |name| {
+                    events.read(&records, reader, name)
+                })
                 .map(|observed| observed.state)
         });
-        Ok(Self::from_records(reader, records, active_state))
+        Ok(Self::from_records(
+            reader,
+            records,
+            active_state,
+            events,
+            true,
+        ))
     }
 
     fn from_records(
         reader: &Reader,
         records: Snapshot,
         active_state: Option<Result<RequestState>>,
+        events: &DecodedEvents,
+        other_claims: bool,
     ) -> Self {
         // The diagnostic reads the clock and is made under the retained lock (D20).
         let launch_failure = launch::diagnostic(
@@ -360,7 +444,7 @@ impl Observation {
             records.claim.as_deref(),
         );
         let held = session::hold::observe(reader, records._lock.is_some());
-        let cancel = CancelObservation::read(reader, &records);
+        let cancel = CancelObservation::read(reader, &records, events, other_claims);
         let origin = origin::reference(&records);
         let evidence = SessionEvidence::read(reader, held);
         let resumed_from = read_resumed_from(reader.directory());
@@ -387,7 +471,8 @@ impl Observation {
     }
 
     /// Status decodes the latest published event and, only when different, the
-    /// active request's event. Both use the ordinary Result observation.
+    /// active request's event. Both use the ordinary Result observation; a cancel of the
+    /// current Claim reuses the active request's decode.
     pub(super) fn read_for_status(
         reader: &Reader,
         deadline: Instant,
@@ -415,8 +500,10 @@ impl Observation {
         if clock.now() >= deadline {
             bail!("status time budget exhausted");
         }
+        let events = DecodedEvents::default();
+        let read_event = |name: &str| events.read(&records, reader, name);
         let latest_event_id = records.latest_event_id();
-        let latest = records.observe_result(reader, &Selector::Latest);
+        let latest = records.observe_result_with(&Selector::Latest, read_event);
         let active_summary = |observed: &RequestObservation<'_>| {
             let (elapsed, reason) = observed_elapsed(observed.receipt, observed.event.as_ref());
             ActiveRequestStatus {
@@ -436,7 +523,7 @@ impl Observation {
                     bail!("status time budget exhausted");
                 }
                 records
-                    .observe_result(reader, &Selector::Request(receipt.request_id.clone()))
+                    .observe_result_with(&Selector::Request(receipt.request_id.clone()), read_event)
                     .map(|observed| active_summary(&observed))
             }
         });
@@ -472,7 +559,7 @@ impl Observation {
                 .map(|active| active.state)
                 .map_err(|error| anyhow::anyhow!("{error:#}"))
         });
-        let mut observation = Self::from_records(reader, records, active_state);
+        let mut observation = Self::from_records(reader, records, active_state, &events, false);
         observation.records._lock.take();
         Ok(Some(StatusObservation {
             observation,

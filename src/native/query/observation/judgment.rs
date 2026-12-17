@@ -309,7 +309,8 @@ pub(in crate::native) enum CancelState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::native) enum Cancel {
     Absent,
-    /// A cancel record exists; None when no Snapshot could resolve its request.
+    /// A cancel record exists; None when its request was not resolved: doctor's fallback
+    /// without a Snapshot, or status for a cancel of another Claim.
     Recorded(Option<CancelState>),
     Unreadable(String),
 }
@@ -1208,47 +1209,76 @@ pub(in crate::native) mod tests {
 
     #[test]
     fn cancel_rows_follow_the_record_observation_and_the_fallback_read() {
-        let observed = |state: &'static str, judgment: Cancel| CancelObservation {
-            request_id: Some("request-test".to_owned()),
-            requested_unix_ms: Some(5),
-            state,
+        // Each row resolves a cancel record of CLAIM's request against a Snapshot whose
+        // current Claim and published event the row chooses.
+        let record = session::cancel::Cancel {
+            schema: 1,
+            request_id: "request-test".to_owned(),
+            claim_token: CLAIM.to_owned(),
+            created_unix_ms: 5,
+        };
+        let event = |cancelled: bool| SessionEvent {
+            provenance: None,
+            cancelled,
+            provider: "codex".to_owned(),
+            message: "done".to_owned(),
             error: None,
-            judgment,
+            provider_session_id: None,
+            turn_id: None,
+            created_unix_ms: Some(3),
+            usage: None,
+            usage_error: None,
         };
         assert_eq!(cancel(None), Cancel::Absent);
-        for (state, active, expected) in [
+        for (name, receipt_claim, claim, published, expected) in [
             (
-                "requested",
-                true,
+                "requested, current claim",
+                CLAIM,
+                Some(CLAIM),
+                None,
                 Cancel::Recorded(Some(CancelState::RequestedActive)),
             ),
             (
-                "requested",
-                false,
+                "requested, another claim",
+                CLAIM,
+                Some("4-5-6"),
+                None,
                 Cancel::Recorded(Some(CancelState::RequestedStale)),
             ),
             (
-                "applied",
-                false,
+                "requested, no claim",
+                CLAIM,
+                None,
+                None,
+                Cancel::Recorded(Some(CancelState::RequestedStale)),
+            ),
+            (
+                "cancelled event",
+                CLAIM,
+                Some(CLAIM),
+                Some(event(true)),
                 Cancel::Recorded(Some(CancelState::Applied)),
             ),
             (
-                "not_applied",
-                false,
+                "completed event",
+                CLAIM,
+                None,
+                Some(event(false)),
                 Cancel::Recorded(Some(CancelState::NotApplied)),
             ),
             (
-                "unreadable",
-                false,
-                Cancel::Unreadable("cancel record claim does not match".into()),
+                "receipt of another claim",
+                "4-5-6",
+                Some(CLAIM),
+                None,
+                Cancel::Unreadable("cancel record claim does not match its request receipt".into()),
             ),
         ] {
-            let observation = observed(state, expected.clone());
-            assert_eq!(
-                cancel(Some(&observation)),
-                expected,
-                "{state} active={active}"
-            );
+            let mut records = snapshot(SessionState::Working);
+            records.receipts.push(receipt(receipt_claim));
+            records.claim = claim.map(str::to_owned);
+            let observation = CancelObservation::from_record(&record, &records, |_| Ok(published));
+            assert_eq!(cancel(Some(&observation)), expected, "{name}");
         }
         assert_eq!(cancel_record(&Ok(None)), Cancel::Absent);
         assert_eq!(

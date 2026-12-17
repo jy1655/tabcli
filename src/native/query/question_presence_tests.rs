@@ -1,5 +1,6 @@
 //! Retained question presence on the outputs of an ended Request: a count without content,
 //! read-only, and no question record read by a pending poll without `--questions`.
+use super::test_support::entries;
 use super::*;
 use crate::native::session::test_support::write_test_manifest;
 use crate::native::session::{SessionState, Store, turn, update_status};
@@ -41,20 +42,6 @@ fn complete(directory: &Path, token: &str) {
     .unwrap();
 }
 
-fn tree(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(path).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            entries.extend(tree(&path));
-        } else {
-            entries.push((path.clone(), fs::read(&path).unwrap()));
-        }
-    }
-    entries.sort();
-    entries
-}
-
 #[test]
 fn ended_outputs_count_retained_emissions_without_content() {
     let root = tempfile::tempdir().unwrap();
@@ -65,7 +52,7 @@ fn ended_outputs_count_retained_emissions_without_content() {
     record(&directory, &receipt, false);
     complete(&directory, &token);
     let address = format!("{SESSION}/{}", receipt.request_id);
-    let before = tree(root.path());
+    let before = entries(root.path());
     let waited = wait::one(
         root.path(),
         SESSION,
@@ -82,7 +69,7 @@ fn ended_outputs_count_retained_emissions_without_content() {
     .unwrap();
     let finished = finished_question_presence(&directory, &receipt.request_id);
     let result = request_result(&Reader::open_unchecked(&directory), &receipt.request_id).unwrap();
-    assert_eq!(tree(root.path()), before, "queries must not write");
+    assert_eq!(entries(root.path()), before, "queries must not write");
     for value in [&waited, &default["ended"], &opted["ended"], &result] {
         assert_eq!(value["ok"], true);
         assert_eq!(value["request_state"], "completed");
@@ -182,7 +169,7 @@ fn a_question_wake_of_a_copy_carries_the_owner_inspect_reports() {
         .write_owner(&crate::native::session::test_support::copied_owner(SESSION))
         .unwrap();
     let address = format!("{SESSION}/{}", receipt.request_id);
-    let before = tree(root.path());
+    let before = entries(root.path());
     let woke = wait::test_value_in(
         root.path(),
         &[&address, "--questions"],
@@ -190,7 +177,7 @@ fn a_question_wake_of_a_copy_carries_the_owner_inspect_reports() {
     )
     .unwrap();
     let inspected = inspect_value(&Reader::open_unchecked(&directory), SESSION).unwrap();
-    assert_eq!(tree(root.path()), before, "queries must not write");
+    assert_eq!(entries(root.path()), before, "queries must not write");
     assert!(woke["ended"].is_null());
     assert_eq!(woke["question"]["request_state"], "pending");
     let origin = if cfg!(windows) { "macOS" } else { "Windows" };
@@ -308,7 +295,7 @@ fn deflection_fields_appear_only_for_a_refused_call_and_count_its_items() {
             None,
         )
         .unwrap();
-        let before = tree(root.path());
+        let before = entries(root.path());
         let waited = wait::one(
             root.path(),
             SESSION,
@@ -323,7 +310,7 @@ fn deflection_fields_appear_only_for_a_refused_call_and_count_its_items() {
             inspect_value(&Reader::open_unchecked(&directory), SESSION).unwrap()["requests"][0]
                 .clone();
         let latest = status::test_value_in(root.path())["sessions"][0]["latest_result"].clone();
-        assert_eq!(tree(root.path()), before, "queries must not write");
+        assert_eq!(entries(root.path()), before, "queries must not write");
         let items = result["question_emissions"].as_array().unwrap();
         assert!(items[1].get("deflected").is_none());
         if flags[0] {

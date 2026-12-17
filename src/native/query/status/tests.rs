@@ -472,6 +472,61 @@ fn status_decodes_only_latest_and_reuses_it_for_active_elapsed() {
     );
 }
 
+// A cancel record adds no decode to the listing: a cancel of the current Claim reuses the
+// active request's decode, and status leaves a cancel of another Claim unresolved. The
+// fixture's active event is the latest; without it the earlier one is.
+#[test]
+fn a_cancel_record_adds_no_event_decode_to_the_listing() {
+    for (journaled, earlier, decodes, flagged) in [
+        (JournaledEventState::Committed, false, 1, false),
+        (JournaledEventState::Committed, true, 1, false),
+        (JournaledEventState::Absent, false, 1, true),
+    ] {
+        let fixture = seed_close_fixture(journaled);
+        let directory = &fixture.directory;
+        // An older published request beside the fixture's active one.
+        write_json_atomic(
+            &directory.join("events/event-000.json"),
+            &json!({"provider":"codex","message":"earlier result","error":null,
+                "provider_session_id":null,"turn_id":null,"created_unix_ms":1}),
+        )
+        .unwrap();
+        write_json_atomic(
+            &directory.join("requests/1-1-1.json"),
+            &json!({"schema":1,"request_id":"request-earlier","claim_token":"1-1-1",
+                "event_file":"event-000.json","created_unix_ms":0}),
+        )
+        .unwrap();
+        let (request, claim) = if earlier {
+            (json!("request-earlier"), "1-1-1".to_owned())
+        } else {
+            let claim = fs::read_to_string(directory.join("turn.claim")).unwrap();
+            let claim = claim.trim().to_owned();
+            let receipt: Value = serde_json::from_slice(
+                &fs::read(directory.join(format!("requests/{claim}.json"))).unwrap(),
+            )
+            .unwrap();
+            (receipt["request_id"].clone(), claim)
+        };
+        write_json_atomic(
+            &directory.join("cancel.json"),
+            &json!({"schema":1,"request_id":request,"claim_token":claim,"created_unix_ms":0}),
+        )
+        .unwrap();
+        let (value, reads) = with_event_read_count(|| test_value_in(directory.parent().unwrap()));
+        let attention = &value["sessions"][0]["attention"];
+        assert_eq!(reads, decodes, "earlier={earlier} {value}");
+        assert_eq!(
+            attention
+                .as_array()
+                .unwrap()
+                .contains(&json!("cancel_requested")),
+            flagged,
+            "earlier={earlier} {value}"
+        );
+    }
+}
+
 #[test]
 fn an_unreadable_active_result_keeps_its_request_and_null_fields() {
     let fixture = seed_close_fixture(JournaledEventState::Committed);

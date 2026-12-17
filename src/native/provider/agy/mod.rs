@@ -201,7 +201,7 @@ fn send_terminal_follow_up<R: Runtime>(
         deliver_terminal_turn(turn, prompt_path, None, runtime)
     } else {
         // Argument prompts run behind the trust dialog; each macOS follow-up needs trust, readiness
-        // and a receipt before it can count as delivered. See AGENTS.md, Current Agy Boundary.
+        // and a receipt before it can count as delivered. See docs/agents/agy.md.
         deliver_terminal_turn(
             turn,
             prompt_path,
@@ -770,7 +770,7 @@ const HOOKS_LOADED_SOURCE: &str = "hooks_manager.go";
 const STARTUP_QUIET_PERIOD: Duration = Duration::from_millis(3500);
 
 // After workspace trust, require startup, a Windows console redraw, and the quiet
-// period. See AGENTS.md's Current Agy Boundary for the trust and readiness evidence.
+// period. See docs/agents/agy.md for the trust and readiness evidence.
 const WINDOWS_STARTUP_READINESS_TIMING: ReadinessTiming = ReadinessTiming {
     quiet_period: STARTUP_QUIET_PERIOD,
     redraw_required: true,

@@ -4,8 +4,9 @@ use super::*;
 use crate::native::clock::SystemClock;
 use crate::native::session;
 use crate::native::session::origin::OriginEnvironment;
+use observation::judgment::Surface;
 use observation::judgment::{BoundOwner, OwnerJudgment};
-use observation::{Observation, ResultReference};
+use observation::{DecodedEvents, Observation, ResultReference};
 
 pub(super) fn inspect_inner(id: &str, json: bool) -> Result<()> {
     let directory = Reader::session_directory(id)?;
@@ -13,7 +14,7 @@ pub(super) fn inspect_inner(id: &str, json: bool) -> Result<()> {
     envelope::emit(json, &value, || {
         println!(
             "session: {id}\nprovider: {}\nstate (stored): {}\nworkspace: {}\nupdated: {}",
-            value["provider"].as_str().unwrap_or("?"),
+            terminal_safe_text(value["provider"].as_str().unwrap_or("?"), false),
             terminal_safe_text(value["stored_state"].as_str().unwrap_or("unknown"), false),
             terminal_safe_text(value["workspace"].as_str().unwrap_or("?"), false),
             value["updated_unix_ms"]
@@ -49,21 +50,42 @@ pub(super) fn inspect_inner(id: &str, json: bool) -> Result<()> {
 }
 
 /// Reads the Observation with its lifecycle lock and keeps the lock through the latest
-/// Result and every historical elapsed read (D18).
+/// Result and every historical elapsed read (D18). Each distinct event is decoded once.
 pub(in crate::native) fn inspect_value(reader: &Reader, id: &str) -> Result<Value> {
     let mut clock = SystemClock;
-    value(
-        Observation::read_locked(reader)?,
+    let events = DecodedEvents::default();
+    value_with(
+        Observation::read_locked_in(reader, &events)?,
+        &events,
         reader,
         id,
         &mut OriginEnvironment::production(&mut clock),
     )
 }
 
-/// Renders a locked Observation. A bad `resumed_from` is rejected before the latest
-/// Result is read; the Snapshot lock is held until the value is complete.
+/// [`value_with`] for an Observation whose read kept no decodes.
+#[cfg(test)]
 pub(super) fn value(
     observation: Observation,
+    reader: &Reader,
+    id: &str,
+    environment: &mut OriginEnvironment<'_>,
+) -> Result<Value> {
+    value_with(
+        observation,
+        &DecodedEvents::default(),
+        reader,
+        id,
+        environment,
+    )
+}
+
+/// Renders a locked Observation with the event decodes its read kept in `events`. A bad
+/// `resumed_from` is rejected before the latest Result is read; the Snapshot lock is held
+/// until the value is complete.
+fn value_with(
+    observation: Observation,
+    events: &DecodedEvents,
     reader: &Reader,
     id: &str,
     environment: &mut OriginEnvironment<'_>,
@@ -75,7 +97,7 @@ pub(super) fn value(
     let judgments = &observation.judgments;
     let snapshot = &observation.records;
     let resumed_from = observation.resumed_from?;
-    let latest = ResultReference::latest(snapshot, reader)?.value();
+    let latest = ResultReference::latest_in(snapshot, reader, events)?.value();
     let capabilities = super::capabilities::value(
         reader,
         snapshot,
@@ -97,9 +119,10 @@ pub(super) fn value(
         .receipts
         .iter()
         .map(|receipt| {
-            let event = snapshot.event(reader, &receipt.event_file);
-            let (elapsed, elapsed_reason) = observed_elapsed(
-                Some(receipt), event.as_ref().map(Option::as_ref));
+            let (elapsed, elapsed_reason) =
+                events.with_event(snapshot, reader, &receipt.event_file, |event| {
+                    observed_elapsed(Some(receipt), event)
+                });
             let mut value = json!({
                 "request_id": receipt.request_id, "created_unix_ms": receipt.created_unix_ms, "source": receipt.source,
                 "event_id": receipt.event_file, "context_sources": receipt.context_sources,
@@ -143,9 +166,19 @@ pub(super) fn value(
         value["residual_surface"] = serde_json::to_value(residual)?;
     }
     // A tmux or Herdr session has no window of its own: this is how the user watches or
-    // types in it.
+    // types in it. Only this session's own handle is offered: not another session's, and
+    // not a Copy's, whose endpoint belongs to the system that recorded it.
     if let super::observation::SurfaceRecord::Active(Ok(Some(handle))) =
         &observation.evidence.surface
+        && matches!(
+            judgments.surface,
+            Surface::Active {
+                bound: true,
+                empty_id: false,
+                ..
+            }
+        )
+        && observation.evidence.owner.copy.is_none()
         && let Some(attach) = crate::native::terminal::attach_command(handle)
     {
         value["attach_command"] = json!(attach);

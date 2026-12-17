@@ -533,6 +533,13 @@ fn inspect_holds_the_lifecycle_lock_through_its_historical_elapsed_reads() {
             "event_file":"event-000.json","created_unix_ms":0}),
     )
     .unwrap();
+    // A cancel of the historical request: its event is a third reader of that decode.
+    crate::native::session::primitives::write_json_atomic(
+        &directory.join("cancel.json"),
+        &json!({"schema":1,"request_id":"request-earlier","claim_token":"1-1-1",
+            "created_unix_ms":0}),
+    )
+    .unwrap();
     let reader = Reader::open_unchecked(directory);
     let receipts = observe_snapshot(&reader).unwrap().receipts.len();
     assert_eq!(receipts, 2);
@@ -549,10 +556,11 @@ fn inspect_holds_the_lifecycle_lock_through_its_historical_elapsed_reads() {
         },
         || super::super::inspect_value(&reader, "session-fault").unwrap(),
     );
-    // The active Request's state, the latest Result and one historical elapsed read per
-    // receipt, every decode under the lock.
-    assert_eq!(*held.lock().unwrap(), vec![true; receipts + 2]);
+    // The active Request's state, the cancel, the latest Result and the elapsed time of
+    // each receipt read two distinct events: each is decoded once, under the lock.
+    assert_eq!(*held.lock().unwrap(), vec![true; receipts]);
     assert_eq!(inspect["requests"].as_array().unwrap().len(), receipts);
+    assert_eq!(inspect["cancel"]["state"], "not_applied");
     File::open(directory.join("turn.claim.lock"))
         .unwrap()
         .try_lock()
@@ -799,6 +807,69 @@ fn a_copied_ready_session_refuses_predicted_and_actual_delivery_on_a_native_kind
         Some(crate::native::failure_kind::FailureKind::Unsupported)
     );
     assert_eq!(entries(&fixture.directory), before);
+}
+
+// inspect offers the attach command of this session's own handle only: not of a handle
+// bound to another session, and not of a Copy's.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn inspect_offers_an_attach_command_only_for_its_own_handle() {
+    let (socket, birth) = if cfg!(windows) {
+        (
+            r"\\.\pipe\herdr-core-tester-default.sock",
+            json!({"host_creation_time": 1}),
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "/state/herdr-core/default/default.sock",
+            json!({"host_start_seconds": 1, "host_start_microseconds": 0}),
+        )
+    } else {
+        (
+            "/state/herdr-core/default/default.sock",
+            json!({"linux_birth": {"boot_id": "00112233-4455-6677-8899-aabbccddeeff",
+                "starttime_ticks": 1}}),
+        )
+    };
+    let id = "session-fault";
+    for (name, binding, copied, offered) in [
+        ("own handle", id, false, true),
+        ("another session's handle", "session-other", false, false),
+        ("a copy's handle", id, true, false),
+    ] {
+        let fixture = seed_close_fixture(JournaledEventState::Committed);
+        let store = Store::open_unchecked(&fixture.directory);
+        let mut handle = json!({"terminal": "herdr", "session_id": "t7",
+            "managed_session_id": binding,
+            "herdr_core": {"socket": socket, "core_id": "core-a", "created_ms": 1, "host_pid": 4}});
+        for (field, value) in birth.as_object().unwrap() {
+            handle["herdr_core"][field] = value.clone();
+        }
+        crate::native::session::primitives::write_json_atomic(
+            &fixture.directory.join("terminal.json"),
+            &handle,
+        )
+        .unwrap();
+        let owner = if copied {
+            session::test_support::copied_owner(id)
+        } else {
+            terminal::ownership::NativeSessionOwner {
+                pid: std::process::id(),
+                managed_session_id: Some(id.into()),
+                ..Default::default()
+            }
+        };
+        store.write_owner(&owner).unwrap();
+        let value = super::super::inspect_value(&store, id).unwrap();
+        assert_eq!(
+            value["attach_command"]
+                .as_str()
+                .is_some_and(|attach| attach.contains("hc attach t7")),
+            offered,
+            "{name}: {value}"
+        );
+        assert_eq!(value.get("attach_command").is_some(), offered, "{name}");
+    }
 }
 
 // status, inspect and the waits render the Observation's one owner Judgment of a copy,

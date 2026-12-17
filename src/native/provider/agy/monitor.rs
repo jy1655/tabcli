@@ -293,7 +293,7 @@ fn read_full_result(path: &Path, brain_root: &Path, step: u64) -> Result<Option<
 }
 
 // Bind quota failure to the newest log turn via its receipt, or the sole marked initial transcript input.
-// Replace with a provider turn-failure signal; see AGENTS.md, Current Agy Boundary.
+// Replace with a provider turn-failure signal; see docs/agents/agy.md.
 const TURN_START_MARKER: &str = "Forwarding user message to conversation ";
 const TURN_FAILURE_MARKER: &str = "agent executor error: ";
 
