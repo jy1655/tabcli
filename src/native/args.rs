@@ -54,7 +54,11 @@ pub(super) fn unicode_text<'a>(value: &'a OsStr, field: &str) -> Result<&'a str>
         .with_context(|| format!("{field} is not Unicode text"))
 }
 
-fn unicode_option_value(args: &[OsString], index: &mut usize, option: &str) -> Result<String> {
+pub(super) fn unicode_option_value(
+    args: &[impl AsRef<OsStr>],
+    index: &mut usize,
+    option: &str,
+) -> Result<String> {
     unicode_text(os_option_value(args, index, option)?, option).map(str::to_owned)
 }
 
@@ -258,14 +262,22 @@ pub(super) fn validate_start_options(
 // The canonical form of an explicit `--workspace`, the one `sessions`, `search` and `status`
 // compare against the manifest: an unresolved absolute path is kept, a relative one is
 // joined to the current directory, and an I/O error is the caller's.
-pub(super) fn resolve_explicit_workspace(path: PathBuf) -> std::io::Result<PathBuf> {
-    path.canonicalize().or_else(|_| {
+pub(super) fn resolve_explicit_workspace(path: PathBuf) -> Result<PathBuf> {
+    let resolved = path.canonicalize().or_else(|_| {
         if path.is_absolute() {
             Ok(path)
         } else {
             std::env::current_dir().map(|cwd| cwd.join(path))
         }
-    })
+    })?;
+    unicode_workspace(resolved)
+}
+
+// A Unicode spelling can resolve to a directory whose name is not Unicode text; a command
+// refuses that workspace as `ask` does.
+pub(super) fn unicode_workspace(path: PathBuf) -> Result<PathBuf> {
+    launch_path_text(&path, "workspace")?;
+    Ok(path)
 }
 
 // The scope of a command that reads the current workspace when neither option names one
@@ -285,12 +297,12 @@ pub(super) fn workspace_scope(
         (Some(_), true) => bail!("{command} accepts only one of --workspace or --all-workspaces"),
         (None, true) => Ok(WorkspaceScope::AllWorkspaces),
         (Some(path), false) => Ok(WorkspaceScope::Workspace(resolve_explicit_workspace(path)?)),
-        (None, false) => Ok(WorkspaceScope::Workspace(
+        (None, false) => Ok(WorkspaceScope::Workspace(unicode_workspace(
             std::env::current_dir()
                 .and_then(|cwd| cwd.canonicalize())
                 .context(
                     "failed to resolve the current workspace; pass --workspace or --all-workspaces",
                 )?,
-        )),
+        )?)),
     }
 }

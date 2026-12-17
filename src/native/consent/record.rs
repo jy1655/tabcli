@@ -322,6 +322,9 @@ pub(super) fn assess_current(
 
 fn assess_in(root: &Path, requested: &Path, env: &Environment, mode: Mode) -> Result<Assessment> {
     let identity = identity(requested)?;
+    // The workspace may have been resolved to another directory since the launch checked its
+    // spelling; the assessment and the Session record name this one.
+    crate::native::session_start::launch_path_text(&identity.path, "workspace")?;
     let alias_free = alias_free(requested, &identity.path)?;
     assess_identified(root, identity, alias_free, env, mode)
 }
@@ -458,6 +461,13 @@ fn decide(
                 .map(|(s, main)| (s, Some(main))),
         };
         record.repository_root = None;
+        // The record and the Session name the store that holds the trust, as text.
+        if let Some((source, _)) = &found {
+            crate::native::session_start::launch_path_text(
+                &source.store,
+                &format!("{} trust store", source.provider),
+            )?;
+        }
         if let Some((source, main)) = found {
             assessment.source = Some(source.clone());
             assessment.repository_root = main.clone();
@@ -940,6 +950,9 @@ pub(in crate::native) fn run(args: &[OsString]) -> Result<()> {
     crate::native::args::unicode_text(workspace, "consent PATH")?;
     let workspace = Path::new(workspace);
     let identity = identity(workspace)?;
+    // The record and the report name the canonical directory, which a Unicode operand can
+    // reach through a link without being Unicode text itself.
+    crate::native::session_start::launch_path_text(&identity.path, "workspace")?;
     let root = Reader::state_root()?;
     if action == "inspect" {
         let path = record_path(&root, &identity.path);
@@ -1748,5 +1761,83 @@ mod preparation_tests {
             serde_json::from_str::<serde_json::Value>(printed).unwrap(),
             stored
         );
+    }
+}
+
+// macOS file systems refuse or rewrite such a name.
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod unicode_tests {
+    use super::super::store::native_key;
+    use super::super::tests::setup;
+    use super::*;
+
+    fn non_unicode_name(prefix: &str) -> std::ffi::OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(prefix.bytes().chain([0xff]).collect())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let units: Vec<_> = prefix.encode_utf16().chain([0xd800]).collect();
+            std::ffi::OsString::from_wide(&units)
+        }
+    }
+
+    // A workspace that resolves, now, to a directory whose path is not Unicode text is refused
+    // by the assessment itself, also when it is reached through an alias, so no assessment of
+    // it reaches a Session record.
+    #[test]
+    fn the_assessment_refuses_a_workspace_that_resolves_to_a_non_unicode_path() {
+        let (temp, _, fixture) = setup();
+        let workspace = temp.path().join(non_unicode_name("workspace-"));
+        fs::create_dir(&workspace).unwrap();
+        let link = temp.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&workspace, &link).unwrap();
+        for requested in [&workspace, &link] {
+            if !requested.exists() {
+                continue;
+            }
+            for result in [
+                assess_with(temp.path(), requested, &fixture.env),
+                assess_current(temp.path(), requested, &fixture.env),
+            ] {
+                assert_eq!(
+                    result.err().map(|error| error.to_string()).as_deref(),
+                    Some("workspace path is not Unicode text"),
+                    "{requested:?}"
+                );
+            }
+        }
+        assert!(!temp.path().join("workspace-consent").exists());
+    }
+
+    // A provider's trust store whose path is not Unicode text cannot be named in the record, so
+    // the assessment refuses it, naming the store, before it writes a record.
+    #[test]
+    fn the_assessment_refuses_a_trust_store_whose_path_is_not_unicode_text() {
+        let (temp, workspace, mut fixture) = setup();
+        let agent = temp.path().join(non_unicode_name("pi-agent-"));
+        fs::create_dir(&agent).unwrap();
+        fixture.pi = agent.join("trust.json");
+        fixture.env.pi_coding_agent_dir = Some(agent.into_os_string());
+        // The private-file writer needs a Unicode path on Windows; the reader does not.
+        fs::write(
+            &fixture.pi,
+            serde_json::json!({ native_key(&workspace).unwrap(): true }).to_string(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fixture.pi, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error =
+            assess_with(temp.path(), &workspace, &fixture.env).expect_err("the store is refused");
+        assert_eq!(error.to_string(), "pi trust store path is not Unicode text");
+        let record = record_path(temp.path(), &identity(&workspace).unwrap().path);
+        assert!(!record.exists(), "a record was written");
     }
 }

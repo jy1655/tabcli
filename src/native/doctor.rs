@@ -1,5 +1,5 @@
 //! Observations and advice only. No recovery, delivery, terminal control, or settings writes.
-use super::args::{option_value, set_flag_once, set_once};
+use super::args::{option_value, set_flag_once, set_once, unicode_workspace};
 use super::diagnostics::{Availability, Check, Context};
 use super::query::observation::judgment::{
     self, ActiveHandle, BoundOwner, Cancel, Hold, Lifecycle, OwnerJudgment, ResultCandidate,
@@ -91,7 +91,8 @@ struct Diagnosis {
 }
 
 // The tmux executable used for sessions on the Linux tmux surface. Its version is
-// read only with --probe, like a provider's.
+// read only with --probe, like a provider's. TAB runs tmux by its path without writing it as
+// text, so a path that is not Unicode text stays usable and its evidence `path` is null.
 #[cfg(target_os = "linux")]
 fn tmux_check(probe: bool, deadline: Instant) -> Check {
     use crate::native::terminal::linux::tmux::{
@@ -123,7 +124,7 @@ fn tmux_check(probe: bool, deadline: Instant) -> Check {
             "tmux executable was resolved; its version was not read without --probe.",
             attach,
         )
-        .evidence(json!({"path": path}));
+        .evidence(json!({"path": path.to_str()}));
     }
     match installed_version(&path, deadline) {
         Ok(InstalledVersion::Supported(version)) => Check::new(
@@ -133,7 +134,7 @@ fn tmux_check(probe: bool, deadline: Instant) -> Check {
             format!("{version} was resolved."),
             attach,
         )
-        .evidence(json!({"path": path, "version": version})),
+        .evidence(json!({"path": path.to_str(), "version": version})),
         Ok(InstalledVersion::TooOld(version)) => Check::new(
             CheckId::TMUX,
             Unavailable,
@@ -141,7 +142,7 @@ fn tmux_check(probe: bool, deadline: Instant) -> Check {
             format!("{version} is older than managed sessions require."),
             install,
         )
-        .evidence(json!({"path": path, "version": version})),
+        .evidence(json!({"path": path.to_str(), "version": version})),
         Err(error) => Check::new(
             CheckId::TMUX,
             Unavailable,
@@ -149,7 +150,7 @@ fn tmux_check(probe: bool, deadline: Instant) -> Check {
             format!("{error:#}"),
             install,
         )
-        .evidence(json!({"path": path})),
+        .evidence(json!({"path": path.to_str()})),
     }
 }
 
@@ -576,7 +577,7 @@ fn assemble_checks(request: &DoctorRequest, deadline: Instant) -> Result<Diagnos
         let workspace = manifest
             .as_ref()
             .map(|m| m.workspace.clone())
-            .map_or_else(std::env::current_dir, Ok)?;
+            .map_or_else(current_workspace, Ok)?;
         checks.push(workspace_check(
             &workspace,
             fs::metadata(&workspace).map(|metadata| metadata.is_dir()),
@@ -632,7 +633,7 @@ fn assemble_checks(request: &DoctorRequest, deadline: Instant) -> Result<Diagnos
     }
     let workspace = scope_workspace
         .or_else(|| manifest.as_ref().map(|m| m.workspace.clone()))
-        .or_else(|| std::env::current_dir().ok());
+        .or_else(|| current_workspace().ok());
     let scope = json!({
         "session": request.session,
         "provider": provider.map(|p| p.as_str()),
@@ -656,6 +657,17 @@ fn assemble_checks(request: &DoctorRequest, deadline: Instant) -> Result<Diagnos
         observations,
         checks,
     })
+}
+
+// When no session manifest names the workspace, doctor diagnoses the current directory, which
+// it refuses as `ask` would when its path, or the directory it resolves to, is not Unicode text.
+// A Windows junction keeps its own Unicode spelling in the current directory.
+fn current_workspace() -> Result<std::path::PathBuf> {
+    let directory = std::env::current_dir()?;
+    if let Ok(resolved) = directory.canonicalize() {
+        unicode_workspace(resolved)?;
+    }
+    unicode_workspace(directory)
 }
 
 /// The launch host record bound to the receipt takes precedence over the surface records.

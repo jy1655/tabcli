@@ -42,13 +42,28 @@ mod report_code {
     pub(super) const CLEANUP_FAILED: i32 = 5;
 }
 
-#[derive(Debug)]
 pub(in crate::native) struct Captured {
     pub(in crate::native) variables: Vec<(OsString, OsString)>,
     pub(in crate::native) elapsed: Duration,
     pub(in crate::native) background_children_stopped: u32,
     /// The budget the capture enforced, decided when it started.
     pub(in crate::native) budget: Duration,
+}
+/// Counts the variables and shows no name or value, so that a log line, an error or a test
+/// failure that formats a capture cannot carry the user's environment.
+impl std::fmt::Debug for Captured {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Captured")
+            .field("variables", &self.variables.len())
+            .field("elapsed", &self.elapsed)
+            .field(
+                "background_children_stopped",
+                &self.background_children_stopped,
+            )
+            .field("budget", &self.budget)
+            .finish()
+    }
 }
 #[derive(Debug)]
 pub(in crate::native) struct CaptureFailure {
@@ -695,15 +710,12 @@ mod tests {
                 .iter()
                 .any(|(k, _)| k == "AGENT_BRIDGE_NATIVE_SESSION_ID")
         );
-        assert_eq!(
+        assert!(
             captured
                 .variables
                 .iter()
-                .find(|(k, _)| k == "ROUNDTRIP")
-                .unwrap()
-                .1
-                .as_bytes(),
-            value
+                .any(|(k, v)| k == "ROUNDTRIP" && v.as_bytes() == value),
+            "the captured ROUNDTRIP value differs from the exported bytes"
         );
         let output = std::process::Command::new("/usr/bin/env")
             .arg("-0")
@@ -775,6 +787,24 @@ mod tests {
             "surviving fixture pid {pid}"
         );
     }
+    // Test assertions and `unwrap_err` print a capture's result, and CI logs are public: its
+    // `Debug` output counts the captured variables and shows no name or value.
+    #[test]
+    fn a_captured_environment_does_not_reach_debug_output() {
+        let (_dir, base) = fixture(b"export TAB_FIXTURE_SECRET_NAME=tab-fixture-secret-value\n");
+        let result = capture(base, Instant::now() + Duration::from_secs(4));
+        let text = format!("{result:?}");
+        assert!(result.is_ok_and(|captured| {
+            captured.variables.iter().any(|(name, value)| {
+                name == "TAB_FIXTURE_SECRET_NAME" && value == "tab-fixture-secret-value"
+            })
+        }));
+        assert!(
+            !text.contains("tab-fixture-secret-value") && !text.contains("TAB_FIXTURE_SECRET_NAME"),
+            "the Debug output shows the captured environment"
+        );
+        assert!(text.starts_with("Ok(Captured { variables: "), "{text}");
+    }
     #[test]
     fn background_fd_holder_is_stopped_without_waiting_for_eof() {
         let (dir, base) = fixture(b"sleep 100 &!\necho $! > $HOME/child\n");
@@ -806,9 +836,7 @@ mod tests {
               done\n\
               [[ $(/bin/ps -o stat= -p $(<$HOME/zombie)) == Z* ]] || exit 8\n",
         );
-        let result = capture(base, Instant::now() + Duration::from_secs(8));
-        // Show only the reason: a captured environment must not reach the test log.
-        let result = result.map_err(|failure| failure.reason).unwrap();
+        let result = capture(base, Instant::now() + Duration::from_secs(8)).unwrap();
         // The live `sleep 100` is counted; the zombie is not.
         assert_eq!(result.background_children_stopped, 1);
         assert_gone_or_unreaped(&dir.path().join("child"));
