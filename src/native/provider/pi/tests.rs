@@ -110,6 +110,211 @@ fn workspace_trust_requires_exact_positive_but_respects_parent_decline() {
     assert!(ADAPTER.workspace_trust(&workspace, &env, None).is_err());
 }
 
+// Through the adapter on every OS: a trust counts only under the exact spelling of the folder
+// looked at, a plain key's decline names its folder (ignoring case on Windows), and a decline
+// under any other key declines every workspace.
+#[test]
+fn only_exact_trust_and_placed_declines_count() {
+    use super::super::super::consent::{self, Trust};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let env = consent::Environment::at_home(tmp.path());
+    std::fs::create_dir_all(tmp.path().join(".pi/agent")).unwrap();
+    let store = tmp.path().join(".pi/agent").join("trust.json");
+    let separator = std::path::MAIN_SEPARATOR;
+    let key = consent::native_key(&workspace).unwrap();
+    let parent = consent::native_key(&root).unwrap();
+    let grandparent = consent::native_key(root.parent().unwrap()).unwrap();
+    let sibling = consent::native_key(&root.join("sibling")).unwrap();
+    let mut rows = vec![
+        (serde_json::json!({ key.clone(): true }), "trusted"),
+        (serde_json::json!({ sibling.clone(): false }), "absent"),
+        (
+            serde_json::json!({ parent.clone(): true, grandparent.clone(): false }),
+            "absent",
+        ),
+        (
+            serde_json::json!({ format!("{key}{separator}"): true, parent.clone(): false }),
+            "declined",
+        ),
+        (
+            serde_json::json!({ format!("{key}{separator}"): false }),
+            "declined",
+        ),
+        (
+            serde_json::json!({ key.clone(): null, format!("{parent}{separator}"): false }),
+            "declined",
+        ),
+        (
+            serde_json::json!({ format!("{key}{separator}child{separator}.."): false }),
+            "declined",
+        ),
+        (serde_json::json!({ "workspace": false }), "declined"),
+        (serde_json::json!({ parent.clone(): false }), "declined"),
+    ];
+    if cfg!(windows) {
+        rows.push((
+            serde_json::json!({ key.to_uppercase(): true, parent.clone(): false }),
+            "declined",
+        ));
+        rows.push((serde_json::json!({ key.to_uppercase(): false }), "declined"));
+        rows.push((serde_json::json!({ key.to_uppercase(): true }), "absent"));
+    }
+    for (decisions, expected) in rows {
+        std::fs::remove_file(&store).ok();
+        write_json_atomic(&store, &decisions).unwrap();
+        let found = match ADAPTER.workspace_trust(&workspace, &env, None).unwrap() {
+            Trust::Trusted(_) => "trusted",
+            Trust::Declined => "declined",
+            Trust::Absent => "absent",
+        };
+        assert_eq!(found, expected, "{decisions}");
+    }
+}
+
+// On Windows a key counts at a folder only in the form Pi writes, compared by lowercase text;
+// a decline under any other key declines every workspace, and a trust under one is ignored.
+// The workspaces are lexical: nothing reads them.
+#[cfg(windows)]
+#[test]
+fn only_a_key_in_the_form_pi_writes_is_placed() {
+    use super::super::super::consent::{self, Trust};
+    let tmp = tempfile::tempdir().unwrap();
+    let env = consent::Environment::at_home(tmp.path());
+    std::fs::create_dir_all(tmp.path().join(".pi/agent")).unwrap();
+    let store = tmp.path().join(".pi/agent").join("trust.json");
+    let unc = Path::new(r"\\srv\share\team\repo");
+    let local = Path::new(r"D:\Dev\proj");
+    for (workspace, decisions, expected) in [
+        // A repeated separator between server and share.
+        (
+            unc,
+            serde_json::json!({ r"\\srv\\share\team\repo": false }),
+            Trust::Declined,
+        ),
+        (
+            unc,
+            serde_json::json!({
+                r"\\srv\\share\team\repo": false,
+                r"\\srv\share\team\repo/": true,
+                r"\\srv\share\team": false,
+            }),
+            Trust::Declined,
+        ),
+        // A drive letter that is not ASCII, and `/`, `..` and relative keys.
+        (
+            local,
+            serde_json::json!({ "\u{212a}:/..": false }),
+            Trust::Declined,
+        ),
+        (
+            local,
+            serde_json::json!({ "\u{212a}:\\Dev\\proj": false }),
+            Trust::Declined,
+        ),
+        (
+            local,
+            serde_json::json!({ "D:/Dev/proj": false }),
+            Trust::Declined,
+        ),
+        (
+            local,
+            serde_json::json!({ r"D:\Dev/proj": false }),
+            Trust::Declined,
+        ),
+        (
+            local,
+            serde_json::json!({ r"D:\Dev\proj\..\proj": false }),
+            Trust::Declined,
+        ),
+        (local, serde_json::json!({ "proj": false }), Trust::Declined),
+        (
+            local,
+            serde_json::json!({ "D:/Dev/proj": true }),
+            Trust::Absent,
+        ),
+        // Rust's lowercase table can map names that Pi keeps apart: such a trust is not
+        // exact, so the walk reads the declined parent.
+        (
+            Path::new("D:\\Dev\\\u{ab4b}"),
+            serde_json::json!({ r"D:\Dev": false, "D:\\Dev\\\u{ab6c}": true }),
+            Trust::Declined,
+        ),
+        // The final and the ordinary lowercase sigma count as one for a decline.
+        (
+            Path::new("D:\\Dev\\A\u{3a3}\u{ab6c}"),
+            serde_json::json!({ "D:\\Dev\\a\u{3c2}\u{ab6c}": false }),
+            Trust::Declined,
+        ),
+        // Keys in Pi's form name their folders only.
+        (
+            local,
+            serde_json::json!({ r"D:\Dev\other": false }),
+            Trust::Absent,
+        ),
+        (
+            local,
+            serde_json::json!({ r"d:\dev\PROJ": false }),
+            Trust::Declined,
+        ),
+        (local, serde_json::json!({ r"D:\": false }), Trust::Declined),
+        (
+            unc,
+            serde_json::json!({ r"\\SRV\share\team": false }),
+            Trust::Declined,
+        ),
+    ] {
+        std::fs::remove_file(&store).ok();
+        write_json_atomic(&store, &decisions).unwrap();
+        assert_eq!(
+            ADAPTER.workspace_trust(workspace, &env, None).unwrap(),
+            expected,
+            "{} {decisions}",
+            workspace.display()
+        );
+        if expected == Trust::Declined {
+            assert_eq!(
+                ADAPTER
+                    .workspace_trust(&workspace.join("child"), &env, None)
+                    .unwrap(),
+                Trust::Declined,
+                "{decisions}"
+            );
+        }
+    }
+}
+
+// Pi rejects a whole store that holds a value other than a boolean or null, so it supplies no
+// trust; the same store with null there does.
+#[test]
+fn a_store_with_an_unknown_value_supplies_no_trust() {
+    use super::super::super::consent::{self, Trust};
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().canonicalize().unwrap();
+    let env = consent::Environment::at_home(tmp.path());
+    std::fs::create_dir_all(tmp.path().join(".pi/agent")).unwrap();
+    let store = tmp.path().join(".pi/agent").join("trust.json");
+    let key = consent::native_key(&workspace).unwrap();
+    for (elsewhere, trusted) in [
+        (serde_json::json!("no"), false),
+        (serde_json::Value::Null, true),
+    ] {
+        std::fs::remove_file(&store).ok();
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend(
+            serde_json::json!({ key.clone(): true, "elsewhere": elsewhere })
+                .to_string()
+                .as_bytes(),
+        );
+        crate::native::session::primitives::write_private(&store, &bom).unwrap();
+        let trust = ADAPTER.workspace_trust(&workspace, &env, None);
+        assert_eq!(matches!(trust, Ok(Trust::Trusted(_))), trusted, "{trust:?}");
+        assert_eq!(trust.is_err(), !trusted, "{trust:?}");
+    }
+}
+
 #[test]
 fn the_pi_home_is_trust_json_under_the_agent_dir_or_the_user_home() {
     use crate::native::consent::Environment;

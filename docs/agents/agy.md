@@ -4,10 +4,15 @@
   accepted signal, so every paste into its TUI is a fallback that must be proven by Agy's
   own `--log-file`: a readiness gate before the paste and a `HandleUserInput` receipt
   after it. This holds for the native Windows initial prompt and for every follow-up on
-  every platform; the macOS and Linux initial prompt is a launch argument and never waits.
+  every platform; the macOS and Linux initial prompt is a launch argument and TAB never
+  withholds it.
 - Without a session-only trust setting, Agy keeps its workspace-trust dialog over the composer until the
-  exact workspace is in its own trust store (`trustedWorkspaces`), and it still runs an argument-delivered
-  initial prompt behind the dialog. A paste onto the dialog is discarded and its Enter
+  exact workspace is in its own trust store (`trustedWorkspaces`). On macOS and Linux, TAB passes
+  the initial prompt as a launch argument. Before 1.5.32 Agy runs it behind the trust dialog.
+  From 1.5.32 Agy waits for the answer and exits without running the prompt on a decline (`agy
+  changelog`, 1.5.32). No screen of that hold is measured, so TAB declares no initial-wait
+  observation for Agy and such an `ask` waits for its deadline unless the user answers the
+  dialog. A paste onto the dialog is discarded and its Enter
   confirms the preselected "Yes, I trust this folder"; Agy then logs the trust reload
   (`Reloading system slash commands and skills` and three companion lines, 356 bytes) and
   no receipt. That is the "deferred skills reload" of issues #43 and #48: it trailed every
@@ -47,7 +52,9 @@
 - The trust dialog matcher accepts only the exact dialog, alone or followed by a footer
   that names an Agy model family (`Gemini `, `Claude `, `GPT-`): the footer shows the
   saved model, which is not always a Gemini one, and appears about a second after the
-  dialog.
+  dialog. Agy 1.5.32 on the Windows console draws the dialog with the same lines and the
+  footer `auto · Gemini 4 Carbon · medium` (2026-12-18), which the matcher does not accept;
+  the matcher serves only launches older than 1.5.17.
 - A missing receipt is delivery-uncertain, never a second paste; the claim is kept and the
   reason lands in `status.error`. Delivery counts it sent when the request's own published
   result already released the claim ([turn lifecycle](../architecture.md#turn-lifecycle-and-publication)). Delete the gate and the receipt when Agy exposes an
