@@ -449,6 +449,44 @@ fn commands_refuse_a_workspace_that_resolves_to_a_non_unicode_path() {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
+// A Windows junction keeps its own Unicode spelling as the current directory, while its target's
+// name is not Unicode text: doctor refuses it as `status` does.
+#[cfg(windows)]
+#[test]
+fn doctor_refuses_a_junction_to_a_non_unicode_directory() {
+    let fixture = Fixture::new();
+    let target = fixture.base.join(non_unicode_value("workspace-"));
+    std::fs::create_dir(&target).unwrap();
+    let junction = fixture.base.join("junction");
+    let created = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let empty = fixture.directory("empty-path");
+    for args in [
+        &["doctor", "--provider", "codex", "--json"][..],
+        &["status", "--json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tabcli"))
+            .args(args)
+            .current_dir(&junction)
+            .env("AGENT_BRIDGE_NATIVE_STATE_DIR", &fixture.root)
+            .env("PATH", &empty)
+            .env_remove("AGENT_BRIDGE_NATIVE_SESSION_ID")
+            .env_remove("HC_TERMINAL_ID")
+            .output()
+            .unwrap();
+        assert_eq!(
+            outcome(&output),
+            "workspace path is not Unicode text",
+            "{args:?}"
+        );
+    }
+}
+
 // A provider found on a PATH entry whose name is not Unicode text: `ask` refuses it before the
 // state root exists, and doctor reports the refusal in the executable row. On Linux the tmux of
 // that entry stays usable; doctor's evidence carries no path for it.

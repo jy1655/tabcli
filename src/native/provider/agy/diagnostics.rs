@@ -110,7 +110,10 @@ pub(super) fn workspace_trust_check(
     let mut evidence = serde_json::json!({ "workspace": workspace, "store": home.settings.to_str(), "log": log_path.to_str() });
     if configured {
         evidence["session_settings"] = match super::session_settings_files(directory) {
-            Ok(files) => serde_json::json!({ "complete": true, "files": files }),
+            Ok(files) => serde_json::json!({
+                "complete": true,
+                "files": files.iter().map(|file| file.to_str()).collect::<Vec<_>>(),
+            }),
             Err(error) => serde_json::json!({ "complete": false, "error": error.to_string() }),
         };
     }

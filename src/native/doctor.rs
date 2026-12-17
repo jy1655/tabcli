@@ -660,9 +660,14 @@ fn assemble_checks(request: &DoctorRequest, deadline: Instant) -> Result<Diagnos
 }
 
 // When no session manifest names the workspace, doctor diagnoses the current directory, which
-// it refuses as `ask` would when its path is not Unicode text.
+// it refuses as `ask` would when its path, or the directory it resolves to, is not Unicode text.
+// A Windows junction keeps its own Unicode spelling in the current directory.
 fn current_workspace() -> Result<std::path::PathBuf> {
-    unicode_workspace(std::env::current_dir()?)
+    let directory = std::env::current_dir()?;
+    if let Ok(resolved) = directory.canonicalize() {
+        unicode_workspace(resolved)?;
+    }
+    unicode_workspace(directory)
 }
 
 /// The launch host record bound to the receipt takes precedence over the surface records.
