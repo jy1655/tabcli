@@ -308,7 +308,8 @@ mod tests {
         };
         let leftover =
             |record| move |store: &Store| fs::write(store.record(record).path(), b"{}").unwrap();
-        let cases: Vec<(&str, Box<dyn Fn(&Store)>)> = vec![
+        type Damage = Box<dyn Fn(&Store)>;
+        let cases: Vec<(&str, Damage)> = vec![
             (
                 "no tombstone",
                 Box::new(|store: &Store| {
