@@ -130,7 +130,10 @@ fn check_section(name: &str, lines: &[&str]) -> Result<()> {
         .any(|licence| licence == "Unicode-3.0")
     {
         ensure!(
-            sources.contains("LICENSE-UNICODE") && sources.len() > 1,
+            sources.contains("LICENSE-UNICODE")
+                && sources
+                    .iter()
+                    .any(|source| source.to_ascii_lowercase().contains("mit")),
             "{name} uses Unicode-3.0 and requires the LICENSE-UNICODE text beside its MIT text"
         );
     }
@@ -325,6 +328,8 @@ fn unicode_licence_text_follows_the_licence_used_not_the_crate_name() {
     assert!(check_notices(lock, &format!("{metadata}{mit}{unicode}")).is_ok());
     assert!(check_notices(lock, &format!("{metadata}{mit}")).is_err());
     assert!(check_notices(lock, &format!("{metadata}{unicode}")).is_err());
+    let authors = "Text source: AUTHORS\n```text\nAuthor names\n```\n";
+    assert!(check_notices(lock, &format!("{metadata}{authors}{unicode}")).is_err());
 }
 
 #[test]
