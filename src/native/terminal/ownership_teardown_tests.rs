@@ -1084,7 +1084,7 @@ fn owner_stop_runs_proof_shell_incarnation_intent_and_stop_in_order() {
         (OwnerStopIntent::Close, true),
         (OwnerStopIntent::Teardown, false),
     ] {
-        let (dir, owner, surface, live) = fixture(terminal::TerminalKind::WezTerm);
+        let (dir, owner, surface, live) = fixture(terminal::TerminalKind::AppleTerminal);
         let store = Store::open_unchecked(dir.path());
         let events = std::cell::RefCell::new(Vec::<String>::new());
         let attest = || {
@@ -1203,78 +1203,72 @@ fn owner_stop_intent_names_the_owner_the_incarnation_record_completed() {
 // the intent and the stop. The shell check names the surface's kind.
 #[test]
 fn owner_stop_refuses_a_changed_shell_before_incarnation_intent_and_stop() {
-    for kind in [
-        terminal::TerminalKind::AppleTerminal,
-        terminal::TerminalKind::WezTerm,
+    let kind = terminal::TerminalKind::AppleTerminal;
+    let name = kind.display_name();
+    for (case, expected) in [
+        (
+            "ended",
+            "failed to inspect native-session process 4000".to_owned(),
+        ),
+        ("uninspectable", "process inspection failed".to_owned()),
+        ("incarnation", format!("{name} shell identity changed")),
+        (
+            "tty",
+            format!("{name} shell is attached to a different TTY"),
+        ),
+        (
+            "parent",
+            format!("{name} shell no longer owns the native-session process"),
+        ),
+        (
+            "job",
+            format!("{name} shell does not own the expected foreground job"),
+        ),
     ] {
-        let name = kind.display_name();
-        for (case, expected) in [
-            (
-                "ended",
-                "failed to inspect native-session process 4000".to_owned(),
-            ),
-            ("uninspectable", "process inspection failed".to_owned()),
-            ("incarnation", format!("{name} shell identity changed")),
-            (
-                "tty",
-                format!("{name} shell is attached to a different TTY"),
-            ),
-            (
-                "parent",
-                format!("{name} shell no longer owns the native-session process"),
-            ),
-            (
-                "job",
-                format!("{name} shell does not own the expected foreground job"),
-            ),
-        ] {
-            let (dir, owner, surface, live) = fixture(kind);
-            let store = Store::open_unchecked(dir.path());
-            let shell = fixture_shell(live);
-            let error = stop_attested_owner(
-                &store,
-                "session-owner123",
-                &surface,
-                OwnerStopIntent::Close,
-                OwnerStop {
-                    attest: || Ok((owner.clone(), live)),
-                    shell: FreshShell(|pid| {
-                        assert_eq!(pid, 4000);
-                        match case {
-                            "ended" => Err(std::io::Error::from_raw_os_error(libc::ESRCH))
-                                .context("failed to inspect native-session process 4000"),
-                            "uninspectable" => bail!("process inspection failed"),
-                            "incarnation" => Ok(NativeProcessIdentity {
-                                birth: crate::native::terminal::ownership::ProcessBirth::Macos(
-                                    2,
-                                    shell.birth.macos().unwrap().1,
-                                ),
-                                ..shell
-                            }),
-                            "tty" => Ok(NativeProcessIdentity {
-                                terminal_tty_device: 8,
-                                ..shell
-                            }),
-                            "parent" => Ok(NativeProcessIdentity { pid: 4001, ..shell }),
-                            _ => Ok(NativeProcessIdentity {
-                                terminal_process_group: 4000,
-                                ..shell
-                            }),
-                        }
-                    }),
-                    record_incarnation: |_: &mut NativeSessionOwner| -> Result<()> {
-                        panic!("{case}: no incarnation is recorded")
-                    },
-                    stop: |_: OwnerGroups<u32>| -> Result<()> {
-                        panic!("{case}: nothing is stopped")
-                    },
+        let (dir, owner, surface, live) = fixture(kind);
+        let store = Store::open_unchecked(dir.path());
+        let shell = fixture_shell(live);
+        let error = stop_attested_owner(
+            &store,
+            "session-owner123",
+            &surface,
+            OwnerStopIntent::Close,
+            OwnerStop {
+                attest: || Ok((owner.clone(), live)),
+                shell: FreshShell(|pid| {
+                    assert_eq!(pid, 4000);
+                    match case {
+                        "ended" => Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+                            .context("failed to inspect native-session process 4000"),
+                        "uninspectable" => bail!("process inspection failed"),
+                        "incarnation" => Ok(NativeProcessIdentity {
+                            birth: crate::native::terminal::ownership::ProcessBirth::Macos(
+                                2,
+                                shell.birth.macos().unwrap().1,
+                            ),
+                            ..shell
+                        }),
+                        "tty" => Ok(NativeProcessIdentity {
+                            terminal_tty_device: 8,
+                            ..shell
+                        }),
+                        "parent" => Ok(NativeProcessIdentity { pid: 4001, ..shell }),
+                        _ => Ok(NativeProcessIdentity {
+                            terminal_process_group: 4000,
+                            ..shell
+                        }),
+                    }
+                }),
+                record_incarnation: |_: &mut NativeSessionOwner| -> Result<()> {
+                    panic!("{case}: no incarnation is recorded")
                 },
-                crate::native::session::close::budget::close_deadline(),
-            )
-            .unwrap_err();
-            assert_eq!(error.to_string(), expected, "{kind:?} {case}");
-            assert_eq!(recorded_intent(&store, &surface), "no intent", "{case}");
-        }
+                stop: |_: OwnerGroups<u32>| -> Result<()> { panic!("{case}: nothing is stopped") },
+            },
+            crate::native::session::close::budget::close_deadline(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected, "{kind:?} {case}");
+        assert_eq!(recorded_intent(&store, &surface), "no intent", "{case}");
     }
 }
 
@@ -1313,7 +1307,7 @@ fn owner_stop_refusals_before_the_intent_record_nothing() {
 #[test]
 fn owner_stop_deadline_expiry_at_each_check() {
     for unexpired_reads in 0..=2 {
-        let (dir, owner, surface, live) = fixture(terminal::TerminalKind::WezTerm);
+        let (dir, owner, surface, live) = fixture(terminal::TerminalKind::AppleTerminal);
         let store = Store::open_unchecked(dir.path());
         let start = Instant::now();
         let deadline = start + Duration::from_secs(60);

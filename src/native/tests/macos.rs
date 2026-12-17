@@ -714,71 +714,73 @@ fn failed_launch_with_a_recorded_owner_gets_no_close_without_a_prior_intent() {
 #[cfg(target_os = "macos")]
 #[test]
 fn ownerless_wezterm_failures_only_consume_proven_absence() {
-    {
-        let kind = terminal::TerminalKind::WezTerm;
-        for phase in [launch::Phase::Pending, launch::Phase::Spawning] {
-            for mode in ["absent", "present", "unreadable", "foreign"] {
-                let directory = tempfile::tempdir().unwrap();
-                write_failed_launch_with_owner(directory.path(), kind, phase, reaped_child_pid());
-                fs::remove_file(directory.path().join(SESSION_OWNER_FILE)).unwrap();
-                let claim =
-                    turn::current_claim_token(&Reader::open_unchecked(directory.path())).unwrap();
-                let (mut observations, mut mutations) = (0, 0);
-                let result = { let closer = &mut |session: &terminal::TerminalSession| -> Result<terminal::CloseOutcome> {
-                            let deadline = crate::native::session::close::budget::close_deadline();
-                            let id = if mode == "foreign" {
-                                "session-foreign"
-                            } else {
-                                "session-owner123"
-                            };
-                            let authority = TestObservation::on_records(
-                                directory.path(),
-                                id,
-                                session,
-                                deadline,
-                            )
-                            .with_presence(|| {
-                                observations += 1;
-                                match mode {
-                                    "absent" => Ok(false),
-                                    "present" => Ok(true),
-                                    _ => bail!("injected unreadable surface"),
-                                }
-                            })
-                            .with_evidence(terminal::close_evidence(session.kind))
-                            .decide(id, session, deadline)?;
-                            if authority == TerminalCloseAuthority::Absent {
-                                return Ok(terminal::CloseOutcome::Missing);
-                            }
-                            mutations += 1;
-                            Ok(terminal::CloseOutcome::Closed)
-                        }; session_close::close(&Store::open_unchecked(directory.path()), None, session_close::budget::close_deadline(), |surface| closer(surface).map(Into::into)) }
-                .map(|_| ());
+    let kind = terminal::TerminalKind::WezTerm;
+    for phase in [launch::Phase::Pending, launch::Phase::Spawning] {
+        for mode in ["absent", "present", "unreadable", "foreign"] {
+            let directory = tempfile::tempdir().unwrap();
+            write_failed_launch_with_owner(directory.path(), kind, phase, reaped_child_pid());
+            fs::remove_file(directory.path().join(SESSION_OWNER_FILE)).unwrap();
+            let claim =
+                turn::current_claim_token(&Reader::open_unchecked(directory.path())).unwrap();
+            let (mut observations, mut mutations) = (0, 0);
+            let result = {
+                let closer =
+                    &mut |session: &terminal::TerminalSession| -> Result<terminal::CloseOutcome> {
+                        let deadline = crate::native::session::close::budget::close_deadline();
+                        let id = if mode == "foreign" {
+                            "session-foreign"
+                        } else {
+                            "session-owner123"
+                        };
+                        let authority =
+                            TestObservation::on_records(directory.path(), id, session, deadline)
+                                .with_presence(|| {
+                                    observations += 1;
+                                    match mode {
+                                        "absent" => Ok(false),
+                                        "present" => Ok(true),
+                                        _ => bail!("injected unreadable surface"),
+                                    }
+                                })
+                                .with_evidence(terminal::close_evidence(session.kind))
+                                .decide(id, session, deadline)?;
+                        if authority == TerminalCloseAuthority::Absent {
+                            return Ok(terminal::CloseOutcome::Missing);
+                        }
+                        mutations += 1;
+                        Ok(terminal::CloseOutcome::Closed)
+                    };
+                session_close::close(
+                    &Store::open_unchecked(directory.path()),
+                    None,
+                    session_close::budget::close_deadline(),
+                    |surface| closer(surface).map(Into::into),
+                )
+            }
+            .map(|_| ());
+            assert_eq!(
+                mutations, 0,
+                "{kind:?}/{phase:?}/{mode}: mutation without owner or intent"
+            );
+            assert_eq!(observations, usize::from(mode != "foreign"));
+            if mode == "absent" {
+                result.unwrap();
+                assert_closed_without_terminal_records(directory.path());
+            } else {
+                assert!(result.is_err(), "{kind:?}/{phase:?}/{mode}");
+                assert!(directory.path().join(TERMINAL_HANDLE_FILE).exists());
+                assert!(!directory.path().join(TERMINAL_TOMBSTONE_FILE).exists());
                 assert_eq!(
-                    mutations, 0,
-                    "{kind:?}/{phase:?}/{mode}: mutation without owner or intent"
+                    turn::current_claim_token(&Reader::open_unchecked(directory.path())).unwrap(),
+                    claim
                 );
-                assert_eq!(observations, usize::from(mode != "foreign"));
-                if mode == "absent" {
-                    result.unwrap();
-                    assert_closed_without_terminal_records(directory.path());
-                } else {
-                    assert!(result.is_err(), "{kind:?}/{phase:?}/{mode}");
-                    assert!(directory.path().join(TERMINAL_HANDLE_FILE).exists());
-                    assert!(!directory.path().join(TERMINAL_TOMBSTONE_FILE).exists());
-                    assert_eq!(
-                        turn::current_claim_token(&Reader::open_unchecked(directory.path()))
-                            .unwrap(),
-                        claim
-                    );
-                    assert_eq!(
-                        launch::read(&Reader::open_unchecked(directory.path()))
-                            .unwrap()
-                            .unwrap()
-                            .phase,
-                        phase
-                    );
-                }
+                assert_eq!(
+                    launch::read(&Reader::open_unchecked(directory.path()))
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    phase
+                );
             }
         }
     }

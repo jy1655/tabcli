@@ -923,23 +923,21 @@ fn ownerless_terminal_startup_absent_or_present() {
 
 #[test]
 fn ownerless_wezterm_startup_absent_or_present() {
-    {
-        let kind = WezTerm;
-        for state in [SessionState::Launching, SessionState::Failed] {
-            for present in [false, true] {
-                let mut row = Row::new(kind);
-                row.owner = None;
-                row.state = state.clone();
-                row.present = present;
-                row.check(
-                    if present {
-                        Err("startup has no native owner or close intent")
-                    } else {
-                        Ok(TerminalCloseAuthority::Absent)
-                    },
-                    &with(&OWNERLESS, &["presence"]),
-                );
-            }
+    let kind = WezTerm;
+    for state in [SessionState::Launching, SessionState::Failed] {
+        for present in [false, true] {
+            let mut row = Row::new(kind);
+            row.owner = None;
+            row.state = state.clone();
+            row.present = present;
+            row.check(
+                if present {
+                    Err("startup has no native owner or close intent")
+                } else {
+                    Ok(TerminalCloseAuthority::Absent)
+                },
+                &with(&OWNERLESS, &["presence"]),
+            );
         }
     }
 }

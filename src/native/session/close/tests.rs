@@ -2545,12 +2545,11 @@ fn terminal_record_without_app_incarnation_is_consumed_only_by_proven_absence() 
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-// A close can end the owned tab (ending its owner) while the surface's window remains.
-// A second close must retain authority to verify the window, not consume the handle
-// merely because the owner died during the first requested close.
+// This test injects a matching close intent for a surface that can outlive its owner. After
+// the first close fails and the owner exits, retry may act on the surface alone.
 #[cfg(target_os = "macos")]
 #[test]
-fn ghostty_close_retry_preserves_authority_after_partial_surface_cleanup() {
+fn matching_close_intent_preserves_authority_on_retry() {
     let directory = tempfile::tempdir().unwrap();
     let owner = write_attested_apple_terminal_state(directory.path(), "ready", reaped_child_pid());
     let mut handle: terminal::TerminalSession =
@@ -2570,7 +2569,7 @@ fn ghostty_close_retry_preserves_authority_after_partial_surface_cleanup() {
                 session,
                 &owner,
             )?;
-            bail!("managed Ghostty tab is closed but its window remains")
+            bail!("injected close failure")
         },
         crate::native::session::close::budget::close_deadline(),
     )

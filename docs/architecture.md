@@ -820,7 +820,8 @@ identity in the handle and also uses `console-host-process.json` and owner and l
 evidence for close. iTerm2 and Ghostty use their native ids.
 
 The launcher owns the residual-surface compatibility marker in stored and returned launch
-diagnostics; adapters return the typed retained-surface handoff and its cleanup uncertainty.
+diagnostics; adapters return the typed retained-surface handoff. The launcher marks a retained
+surface residual when it cannot record the handle for its launch.
 
 `terminal::close_authority` decides what a native explicit Close may do to a Surface. It can act
 with a live attested owner, act on a proven Surface alone, remove a verified finished Surface,
