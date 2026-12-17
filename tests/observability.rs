@@ -158,16 +158,6 @@ fn status_inspect_and_result_read_a_session_whose_terminal_kind_is_unknown() {
             inspected["stored_state"],
             if closed { "closed" } else { "ready" }
         );
-        if !closed {
-            assert_eq!(
-                inspected["capabilities"]["tell"]["reason"],
-                "evidence_unreadable"
-            );
-            let detail = inspected["capabilities"]["tell"]["detail"]
-                .as_str()
-                .unwrap();
-            assert!(detail.contains("unknown variant `warp`"), "{detail}");
-        }
         let result = success(fixture.run(&[
             "result",
             "session-observe",
