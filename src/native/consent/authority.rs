@@ -5,7 +5,7 @@
 //! is consumed at the act, inside the step that performs it: a provider's launch plan and the
 //! spawn fence for a launch option, the dispatch of a guarded key, and the dispatch of an Agy
 //! paste. A trust-bearing launch option is asked about as the command that will start, carried
-//! from its plan (`LaunchGrant`). See AGENTS.md, Trust Store Boundary.
+//! from its plan (`LaunchGrant`). See docs/agents/trust.md.
 use super::record::{Applied, EvidenceUnreadable, assess_current, observe, read_assessment};
 use super::store::{Environment, Identity, Trust, identity, user_home};
 use crate::native::provider;

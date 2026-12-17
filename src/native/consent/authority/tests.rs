@@ -629,3 +629,144 @@ fn a_claude_target_with_no_entry_requires_exact_scope_for_another_providers_cons
         Ok(Consented::Exact)
     );
 }
+
+// Codex's exact trust of `path`, the source of the session's consent in the Pi tests below.
+fn trust_codex(fixture: &Fixture, path: &Path) {
+    let key = native_key(path).unwrap();
+    let key = if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    };
+    write_private(
+        &fixture.codex,
+        format!(
+            "[projects.{}]\ntrust_level = \"trusted\"\n",
+            serde_json::to_string(&key).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+}
+
+fn pi_store(fixture: &Fixture, bytes: &[u8]) {
+    if fixture.pi.exists() {
+        fs::remove_file(&fixture.pi).unwrap();
+    }
+    write_private(&fixture.pi, bytes).unwrap();
+}
+
+// Pi compares its keys lowercased on Windows, so a decline saved under another letter case,
+// at the folder or at a parent, is Pi's decline, while such a trust is not exact consent.
+#[cfg(windows)]
+#[test]
+fn a_pi_decline_under_another_letter_case_refuses() {
+    let (_temp, workspace, fixture) = setup();
+    trust_codex(&fixture, &workspace);
+    let session = launched(&workspace, &fixture);
+    let parent = workspace.parent().unwrap();
+    for declined in [&*workspace, parent] {
+        let key = native_key(declined).unwrap().to_uppercase();
+        assert_ne!(key, native_key(declined).unwrap());
+        pi_store(
+            &fixture,
+            serde_json::json!({ key: false }).to_string().as_bytes(),
+        );
+        assert!(
+            verdict(&session, FirstPartyCli::Pi, &fixture)
+                .unwrap_err()
+                .starts_with("pi declines"),
+            "{}",
+            declined.display()
+        );
+    }
+    let exact = native_key(&workspace).unwrap();
+    pi_store(
+        &fixture,
+        serde_json::json!({ exact.to_uppercase(): false, exact.clone(): true })
+            .to_string()
+            .as_bytes(),
+    );
+    assert!(
+        verdict(&session, FirstPartyCli::Pi, &fixture)
+            .unwrap_err()
+            .starts_with("pi declines")
+    );
+    pi_store(
+        &fixture,
+        serde_json::json!({ exact.to_uppercase(): true })
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(
+        provider::workspace_trust(FirstPartyCli::Pi, &workspace, &fixture.env, None).unwrap(),
+        Trust::Absent
+    );
+}
+
+// Pi reads a store saved with a byte order mark and skips a `null` decision; so does TAB, and
+// a parent's decline behind a `null` still refuses.
+#[test]
+fn a_pi_store_with_a_byte_order_mark_or_a_null_decision_is_read() {
+    let (_temp, workspace, fixture) = setup();
+    trust_codex(&fixture, &workspace);
+    let session = launched(&workspace, &fixture);
+    let key = native_key(&workspace).unwrap();
+    let parent = native_key(workspace.parent().unwrap()).unwrap();
+    let mut bom = b"\xef\xbb\xbf".to_vec();
+    bom.extend(
+        serde_json::json!({ key.clone(): null })
+            .to_string()
+            .as_bytes(),
+    );
+    pi_store(&fixture, &bom);
+    assert_eq!(
+        verdict(&session, FirstPartyCli::Pi, &fixture),
+        Ok(Consented::Exact)
+    );
+    pi_store(
+        &fixture,
+        serde_json::json!({ key: null, parent: false })
+            .to_string()
+            .as_bytes(),
+    );
+    assert!(
+        verdict(&session, FirstPartyCli::Pi, &fixture)
+            .unwrap_err()
+            .starts_with("pi declines")
+    );
+}
+
+// A Pi key in another form than Pi writes cannot be placed, so its decline refuses every
+// workspace, even one it does not name.
+#[test]
+fn a_pi_decline_under_a_key_tab_cannot_place_refuses() {
+    let (_temp, workspace, fixture) = setup();
+    trust_codex(&fixture, &workspace);
+    let session = launched(&workspace, &fixture);
+    let key = native_key(&workspace).unwrap();
+    let separator = std::path::MAIN_SEPARATOR;
+    let mut unplaced = vec![
+        format!("{key}{separator}"),
+        format!("{key}{separator}..{separator}elsewhere"),
+        "elsewhere".to_owned(),
+    ];
+    if cfg!(windows) {
+        unplaced.push(key.replace('\\', "/"));
+    }
+    for unplaced in unplaced {
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend(
+            serde_json::json!({ unplaced.clone(): false })
+                .to_string()
+                .as_bytes(),
+        );
+        pi_store(&fixture, &bom);
+        assert!(
+            verdict(&session, FirstPartyCli::Pi, &fixture)
+                .unwrap_err()
+                .starts_with("pi declines"),
+            "{unplaced}"
+        );
+    }
+}

@@ -218,6 +218,65 @@ fn cancel_forwarding(intent: startup_ready::CancelIntent) -> super::CancelForwar
 
 const APPLIED_MARKER: &str = "pi-approve-once";
 
+// Whether a key has the form Pi 1.8.0 writes (`realpathSync(path.resolve(cwd))`) on this OS.
+// Windows: an ASCII drive letter and `:\`, or `\\server\share\` other than a device path, then
+// segments separated by single backslashes, with no `/`. Unix: `/`, then segments separated by
+// single slashes. Neither has a `.` or `..` segment or a trailing separator except at the root.
+fn plain_key(key: &str) -> bool {
+    let (rest, separator) = if !cfg!(windows) {
+        match key.strip_prefix('/') {
+            Some(rest) => (rest, '/'),
+            None => return false,
+        }
+    } else if let Some(unc) = key.strip_prefix(r"\\") {
+        match unc.splitn(3, '\\').collect::<Vec<_>>()[..] {
+            [server, share, rest]
+                if !server.is_empty() && !share.is_empty() && server != "?" && server != "." =>
+            {
+                (rest, '\\')
+            }
+            _ => return false,
+        }
+    } else {
+        let bytes = key.as_bytes();
+        if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != br":\" {
+            return false;
+        }
+        (&key[3..], '\\')
+    };
+    !(cfg!(windows) && key.contains('/'))
+        && (rest.is_empty()
+            || rest
+                .split(separator)
+                .all(|segment| !segment.is_empty() && segment != "." && segment != ".."))
+}
+
+// Pi's decisions for one folder that TAB takes: exact trust under the folder's own spelling,
+// and a decline under a plain key that names it. On Windows Pi compares keys lowercased
+// (`pathsEqual`); Rust's `to_lowercase` and JavaScript's `toLowerCase` apply the same Unicode
+// default mapping, up to the Unicode version each implements.
+#[derive(Default)]
+struct Decision {
+    exact: bool,
+    declined: bool,
+}
+
+fn store_decision(entries: &[(&str, bool)], key: &str) -> Decision {
+    let folded = cfg!(windows).then(|| key.to_lowercase());
+    let mut decision = Decision::default();
+    for (entry, value) in entries {
+        if *value {
+            decision.exact |= *entry == key;
+        } else {
+            decision.declined |= match &folded {
+                Some(folded) => entry.to_lowercase() == *folded,
+                None => *entry == key,
+            };
+        }
+    }
+    decision
+}
+
 // Pi's home: `trust.json` under `PI_CODING_AGENT_DIR`, or under `.pi/agent` in the user
 // home. An empty override keeps the relative spelling, and the user home is required
 // even when the override is set.
@@ -336,32 +395,50 @@ impl NativeProviderAdapter for PiAdapter {
         let Some(text) = consent::read_store(&store)? else {
             return Ok(Trust::Absent);
         };
-        let config: serde_json::Value = serde_json::from_str(&text)?;
+        // Pi strips a byte order mark before parsing its store.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let config: serde_json::Value = serde_json::from_str(text)?;
         let entries = config
             .as_object()
             .context("Pi trust store is not an object")?;
+        // Pi rejects the whole store for a value other than a boolean or null, and skips null.
+        // A key in another form than Pi writes cannot be placed: its decline declines every
+        // workspace. A trust counts only under the exact spelling of the folder looked at.
+        let mut decisions = Vec::new();
+        let mut unplaced_decline = false;
+        for (entry, value) in entries {
+            match value {
+                serde_json::Value::Bool(decision) if !plain_key(entry) => {
+                    unplaced_decline |= !decision
+                }
+                serde_json::Value::Bool(decision) => decisions.push((entry.as_str(), *decision)),
+                serde_json::Value::Null => {}
+                _ => bail!("unknown Pi trust value"),
+            }
+        }
+        if unplaced_decline {
+            return Ok(Trust::Declined);
+        }
         let key = consent::native_key(workspace)?;
-        match entries.get(&key) {
-            Some(serde_json::Value::Bool(true)) => Ok(Trust::Trusted(Evidence {
+        match store_decision(&decisions, &key) {
+            Decision { declined: true, .. } => Ok(Trust::Declined),
+            Decision { exact: true, .. } => Ok(Trust::Trusted(Evidence {
                 provider: "pi".into(),
                 store,
                 key,
             })),
-            Some(serde_json::Value::Bool(false)) => Ok(Trust::Declined),
-            None => {
+            Decision { .. } => {
                 // A parent's positive decision is not exact-workspace consent; a
                 // nearer negative decision still prevents overriding Pi's refusal.
                 for parent in workspace.ancestors().skip(1) {
-                    match entries.get(&consent::native_key(parent)?) {
-                        Some(serde_json::Value::Bool(false)) => return Ok(Trust::Declined),
-                        Some(serde_json::Value::Bool(true)) => break,
-                        Some(_) => bail!("unknown Pi ancestor trust value"),
-                        None => {}
+                    match store_decision(&decisions, &consent::native_key(parent)?) {
+                        Decision { declined: true, .. } => return Ok(Trust::Declined),
+                        Decision { exact: true, .. } => break,
+                        Decision { .. } => {}
                     }
                 }
                 Ok(Trust::Absent)
             }
-            _ => bail!("unknown Pi trust value"),
         }
     }
 

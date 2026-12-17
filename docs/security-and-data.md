@@ -121,7 +121,9 @@ Some initial prompts wait rather than risk typing a submission key onto a trust 
 - Codex on native Windows waits for exact trust, verified shared consent, or its empty composer.
   An empty screen or missing dialog text is not enough.
 - Agy on native Windows requires the [Agy paste evidence](agents/agy.md) and startup readiness.
-  On macOS its initial prompt is an argument and can run behind the dialog.
+  On macOS and Linux, TAB passes the initial prompt as a launch argument. Before 1.5.32 Agy runs
+  it behind the trust dialog. From 1.5.32 Agy waits for the answer and exits without running the
+  prompt on a decline.
   Follow-ups on every platform wait for the trust and log evidence before input.
 - Pi on native Windows waits for the current turn's startup event after the trust procedure.
   That event can follow a decline; it is not shared consent.

@@ -41,7 +41,7 @@ pub(super) fn workspace_trust_check(
     };
     const OBSERVATION: &str =
         "Observation only: doctor never answers the dialog or edits Agy's settings.";
-    const WITHHELD: &str = "Every paste (the Windows initial prompt and every follow-up) is withheld meanwhile, because a paste onto the dialog is lost and its Enter would approve the folder; an argument-delivered initial prompt still runs behind the dialog.";
+    const WITHHELD: &str = "Every paste (the Windows initial prompt and every follow-up) is withheld meanwhile, because a paste onto the dialog is lost and its Enter would approve the folder. On macOS and Linux, TAB passes the initial prompt as a launch argument. Before 1.5.32 Agy runs it behind the trust dialog. From 1.5.32 Agy waits for the answer and exits without running the prompt on a decline.";
     let log_path = Reader::open_unchecked(directory)
         .private(AGY_LOG_FILE)
         .path()

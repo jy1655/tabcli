@@ -70,6 +70,22 @@
   must report case-insensitive names. Codex's `\\?\unc\` is a different spelling from `\\?\UNC\`.
   A case-sensitive directory or an unreadable flag leaves a grant only to an exact spelling of a
   path that contains an ASCII upper-case letter.
+- Pi 1.8.0 writes a trust-store key as the folder's real path and compares keys after
+  `path.resolve`, lowercased on Windows (`pathsEqual`). TAB reads Pi's store by three rules, so
+  it can refuse where Pi would trust, never the reverse:
+  1. A trust counts only under the exact spelling of the folder or of the ancestor being looked
+     at. A trust under any other spelling is ignored: it neither trusts nor ends the walk.
+  2. A key in the plain form Pi writes on this OS that holds a decline declines when it names the
+     folder or an ancestor; on Windows the comparison is Rust's `to_lowercase`, which applies the
+     same Unicode default mapping as JavaScript's `toLowerCase` up to the Unicode version each
+     implements. The plain form on Unix is `/` and segments separated by single slashes; on
+     Windows it is an ASCII drive letter and `:\`, or `\\server\share\` other than a device
+     path, then segments separated by single backslashes, with no `/`. Neither has a `.` or `..`
+     segment or a trailing separator except at the root.
+  3. Any other key that holds a decline declines every workspace.
+
+  Pi rejects a store holding any value other than a boolean or null, and so does TAB; a `null`
+  value is no decision and a leading byte order mark is skipped.
 - When acquiring a source, TAB considers inheritance only if no provider trusts the workspace exactly
   (`exact_trust_comes_first_and_consent_extends_to_no_child_or_parent`).
 - A linked worktree can inherit the consent of its main working tree when Git's registration

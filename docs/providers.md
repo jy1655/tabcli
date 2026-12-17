@@ -559,9 +559,10 @@ Install and sign in to `agy` (Antigravity CLI) 1.1.12 or newer. Trust the exact 
 in Agy, or with Agy 1.5.17 or newer rely on [shared workspace consent](security-and-data.md#workspace-trust-and-consent)
 (see the [Agy boundary](agents/agy.md)).
 
-On macOS and Linux, TAB passes the initial prompt with `--prompt-interactive`. Agy can run that prompt
-behind its workspace-trust dialog, so receiving the first result does not prove it is ready for
-a follow-up. Windows initial input and all follow-ups use terminal input because Agy has no
+On macOS and Linux, TAB passes the initial prompt as a launch argument. Before 1.5.32 Agy runs it
+behind the trust dialog. From 1.5.32 Agy waits for the answer and exits without running the prompt
+on a decline. TAB uses `--prompt-interactive`; receiving the first result does not prove Agy is
+ready for a follow-up. Windows initial input and all follow-ups use terminal input because Agy has no
 integrated first-party input API or accepted-turn signal.
 
 The Windows initial paste and every macOS follow-up wait for startup completion and a quiet

@@ -31,7 +31,7 @@ pub(in crate::native) struct TrustPoll {
     pub(in crate::native) sleep_bound: SleepBound,
 }
 
-// The one trust wait of the paste gates (AGENTS.md, Trust Store Boundary). Every poll
+// The one trust wait of the paste gates (docs/agents/trust.md). Every poll
 // looks at the session before it looks at the evidence: a session that has ended has
 // no terminal left to send to, whatever becomes of its workspace's trust, and without
 // this the launcher of a closed session went on waiting until its deadline (#60). A
@@ -73,7 +73,7 @@ pub(in crate::native) fn wait_until_trusted<R, C: Clock>(
 const NATIVE_TRUST_TIMEOUT: &str = "workspace trust is not verified; no initial console input was sent. Approve the exact workspace in the managed provider and start a new request after a timeout";
 
 // A provider's positive input-readiness evidence may open the paste gate without exact stored trust.
-// It never widens shared consent; see AGENTS.md, Trust Store Boundary.
+// It never widens shared consent; see docs/agents/trust.md.
 pub(in crate::native) fn wait_for_native_trust(
     directory: &Path,
     target: FirstPartyCli,
