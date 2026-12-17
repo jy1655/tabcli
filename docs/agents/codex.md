@@ -222,14 +222,18 @@
 - Where the initial prompt travels as a launch argument (macOS and Linux), Codex holds it behind
   the same sign-in menu and goes on with it once a person signs in at that terminal, so the
   request is neither failed nor released (#500). The adapter declares the menu as its
-  initial-wait observation ([observation boundary](observation.md)): a waiting `ask` or `reopen`
-  reads the screen 15 s after its wait begins and then every 5 s while the Claim has no
-  `UserPromptSubmit` binding, and on the menu ends with an error saying that Codex shows its
-  sign-in screen, that the request stays pending and Codex goes on with it after a sign-in at
-  that terminal, and that otherwise the session can be closed, `codex login` run and the
-  question asked again. Launch-argument launches recorded to 2026-12-17 were bound 2.4 to 5.3 s
-  after their Claim on one Linux machine (64) and 0.9 to 10.4 s on one Mac (45). The menu rows
-  were read the same from codex-cli 0.178.0 in tmux on Linux and 0.175.0 in Herdr on macOS
+  initial-wait observation ([observation boundary](observation.md)): a waiting `ask codex`
+  looks at the screen 15 s after its wait begins, then every 5 s, and no more 60 s after it
+  began (Codex draws the menu within seconds; a long request then costs nothing more), while the
+  Claim has no `UserPromptSubmit` binding. On the menu it ends with an error saying that Codex
+  shows its sign-in screen, that the request stays pending and Codex goes on with it after a
+  sign-in at that terminal, and that otherwise the session can be closed, `codex login` run and
+  the question asked again. The menu is recognized by its structure on both routes: the last row
+  that is not blank is `Press enter to continue`, with `1. Sign in with ChatGPT` and then
+  `2. Sign in with Device Code` as rows above it, so a running turn or a composer below them is
+  not the menu. Launch-argument launches recorded to 2026-12-17 were bound 2.4 to 5.3 s after
+  their Claim on one Linux machine (64) and 0.9 to 10.4 s on one Mac (45). The menu rows were
+  read the same from codex-cli 0.178.0 in tmux on Linux and 0.175.0 in Herdr on macOS
   (2026-12-17).
 - Replace this protocol when Codex exposes a verified Windows console paste event or
   newline-preserving input API. The legacy delayed-Return machinery remains until its

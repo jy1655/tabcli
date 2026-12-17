@@ -328,6 +328,8 @@ pub(super) struct InitialWaitObservation {
     pub(super) after: std::time::Duration,
     /// How long after one read begins the next one does.
     pub(super) every: std::time::Duration,
+    /// How long after the wait begins no further read begins.
+    pub(super) until: std::time::Duration,
     /// Whether a provider turn is bound to the Claim (`Ok(false)`: none yet). Reads only.
     pub(super) bound: fn(&super::session::Reader, &str) -> Result<bool>,
     /// The caller's error for a screen that shows waiting cannot help; `None` otherwise.
@@ -1126,18 +1128,34 @@ mod tests {
         }
         let codex = initial_wait_observation(FirstPartyCli::Codex).unwrap();
         assert_eq!(
-            (codex.after, codex.every),
+            (codex.after, codex.every, codex.until),
             (
                 std::time::Duration::from_secs(15),
-                std::time::Duration::from_secs(5)
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(60)
             )
         );
-        for screen in [TMUX, HERDR] {
-            let message = (codex.stalled)(screen).unwrap();
+        let decode = |fixture: &str| serde_json::from_str::<String>(fixture).unwrap();
+        let menu = decode(TMUX);
+        for screen in [menu.clone(), decode(HERDR)] {
+            let message = (codex.stalled)(&screen).unwrap();
             assert!(message.starts_with("Codex shows its sign-in screen"));
             assert!(message.contains("stays pending") && message.contains("codex login"));
         }
-        assert_eq!((codex.stalled)(RUNNING), None);
+        // The menu's rows quoted in a running turn, or followed by a composer, are not the menu.
+        let running = decode(RUNNING);
+        assert_eq!((codex.stalled)(&running), None);
+        assert_eq!((codex.stalled)(&format!("{menu}\n{running}")), None);
+        assert_eq!(
+            (codex.stalled)(&format!("{menu}\n\u{203a} Ask Codex to do anything\n")),
+            None
+        );
+        // The two options in the other order are not the menu.
+        let reordered = menu
+            .replace("1. Sign in with ChatGPT", "SWAP")
+            .replace("2. Sign in with Device Code", "1. Sign in with ChatGPT")
+            .replace("SWAP", "2. Sign in with Device Code");
+        assert_eq!((codex.stalled)(&reordered), None);
         assert_eq!((codex.stalled)(""), None);
         let temp = tempfile::tempdir().unwrap();
         let reader = super::super::session::Reader::open_unchecked(temp.path());

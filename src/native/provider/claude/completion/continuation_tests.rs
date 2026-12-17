@@ -182,7 +182,8 @@ fn unmarked_candidate_is_bounded_stable_and_survives_a_waiter_timeout() {
             Some(REQUEST),
             Some(&f.token),
             Instant::now(),
-            Duration::ZERO
+            Duration::ZERO,
+            &mut || None
         )
         .is_err()
     );

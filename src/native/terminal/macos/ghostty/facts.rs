@@ -17,7 +17,6 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
     directory_admission: Some(DirectoryAdmission::APPLICATION),
     close_evidence: CloseEvidenceChoice::PresenceOnly,
     screen_read_refusal: Some("Ghostty's scripting dictionary exposes no screen text"),
-    // Its screen cannot be read at all.
     background_screen_read: false,
     guarded_input_refusal: Some("managed dialog input unsupported for this terminal"),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

@@ -1508,31 +1508,10 @@ pub(in crate::native) fn require_running_wait_owner(directory: &Path) -> Result<
     running_wait_owner(directory)
 }
 
-/// Wait for a delivered turn, converging its journal before observing its result.
-#[cfg(test)]
-pub(in crate::native) fn wait(
-    store: &Store,
-    baseline: usize,
-    expected_turn_id: Option<&str>,
-    expected_claim_token: Option<&str>,
-    deadline: Instant,
-    requested: Duration,
-) -> Result<SessionEvent> {
-    wait_or_end(
-        store,
-        baseline,
-        expected_turn_id,
-        expected_claim_token,
-        deadline,
-        requested,
-        &mut || None,
-    )
-}
-
 /// Wait for a delivered turn, converging its journal before observing its result; also end
 /// with the error `early_end` returns, asked once a round after neither a result nor the
 /// session's end was found.
-pub(in crate::native) fn wait_or_end(
+pub(in crate::native) fn wait(
     store: &Store,
     baseline: usize,
     expected_turn_id: Option<&str>,

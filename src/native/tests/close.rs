@@ -520,6 +520,7 @@ fn result_wait_repairs_a_dead_owner_and_ends_the_wait() {
         agent_bridge::checked_deadline_from(std::time::Instant::now(), Duration::from_secs(30))
             .unwrap(),
         Duration::from_secs(30),
+        &mut || None,
     )
     .unwrap_err();
 

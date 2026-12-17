@@ -182,27 +182,31 @@ impl Checks for RuntimeChecks {
     ) -> Result<()> {
         terminal::validate_terminal_send_budget(count, context.surface.kind, remaining)
     }
-    fn initial_wait(&self, provider: agent_bridge::FirstPartyCli) -> Option<InitialWait> {
-        super::provider::initial_wait_observation(provider).map(|observation| {
-            (
-                observation,
-                std::sync::Arc::new(super::query::screen::read) as _,
-            )
-        })
+    fn initial_wait(
+        &self,
+        provider: agent_bridge::FirstPartyCli,
+    ) -> Option<super::provider::InitialWaitObservation> {
+        super::provider::initial_wait_observation(provider)
+    }
+    fn screen(&self, context: &DeliveryContext<'_>, deadline: Instant) -> Result<String> {
+        super::query::screen::read_launch_surface(
+            context.directory,
+            context.session_id,
+            context.surface,
+            deadline,
+        )
     }
 }
-
-/// Reads a session's own screen (directory, session id, deadline) from another thread.
-pub(in crate::native) type ScreenReader =
-    std::sync::Arc<dyn Fn(&Path, &str, Instant) -> Result<String> + Send + Sync>;
-/// The provider's initial-wait observation and the screen reader it runs with.
-pub(in crate::native) type InitialWait = (super::provider::InitialWaitObservation, ScreenReader);
 
 // Injection points for external checks; the real Store and Claim remain in tests.
 pub(in crate::native) trait Checks {
     /// What the waiting command observes while the provider's initial request is unbound
-    /// (`turn_run`); the screen reader runs on a thread of its own.
-    fn initial_wait(&self, provider: agent_bridge::FirstPartyCli) -> Option<InitialWait>;
+    /// (`turn_run`), and the read of the launch surface's screen it makes, by `deadline`.
+    fn initial_wait(
+        &self,
+        provider: agent_bridge::FirstPartyCli,
+    ) -> Option<super::provider::InitialWaitObservation>;
+    fn screen(&self, context: &DeliveryContext<'_>, deadline: Instant) -> Result<String>;
     fn ready(&self, context: &DeliveryContext<'_>, delay: Duration) -> Result<()>;
     fn ownership(&self, context: &DeliveryContext<'_>) -> Result<()>;
     fn remaining(&self, context: &DeliveryContext<'_>) -> Result<Duration>;

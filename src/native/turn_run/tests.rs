@@ -659,21 +659,36 @@ fn tell_refusal_after_the_claim_leaves_the_request_id_and_gate_on_the_report() {
 
 // Read with `tabcli screen` on 2026-12-17 from Codex signed out (an empty CODEX_HOME):
 // codex-cli 0.178.0 in tmux on Linux and codex-cli 0.175.0 in Herdr on macOS.
+fn sign_in(fixture: &str) -> String {
+    serde_json::from_str(fixture).unwrap()
+}
 const SIGN_IN_TMUX: &str =
     include_str!("../provider/codex/launch/paste/fixtures/codex-0.178.0/sign-in-menu-tmux.txt");
 const SIGN_IN_HERDR: &str =
     include_str!("../provider/codex/launch/paste/fixtures/codex-0.175.0/sign-in-menu-herdr.txt");
 const COMPOSER: &str = "› Ask Codex to do anything\n\n  gpt-6.2-astra high · ~/ws\n";
-const LOOK: Duration = Duration::from_millis(40);
+// Longer than the wait's 200 ms between rounds, so that the interval decides when a look is due.
+const LOOK: Duration = Duration::from_millis(250);
 
-/// Each read's directory, session id, deadline and start.
-type Reads = std::sync::Arc<std::sync::Mutex<Vec<(std::path::PathBuf, String, Instant, Instant)>>>;
+/// Each read's directory, session id, surface, deadline and start.
+type Reads = std::rc::Rc<
+    RefCell<
+        Vec<(
+            std::path::PathBuf,
+            String,
+            crate::native::terminal::TerminalSession,
+            Instant,
+            Instant,
+        )>,
+    >,
+>;
 
-/// A launch-argument Codex Claim on a tmux surface whose observed screen is `screen`, and the
-/// reads that reached it.
+/// A Codex session on a `kind` surface whose looks are due every `LOOK` from `LOOK` until
+/// `until`, whose screen is `screen`, and the reads that reached it.
 fn signed_out_fixture(
     kind: &str,
-    screen: impl Fn() -> Result<String> + Send + Sync + 'static,
+    until: Duration,
+    screen: impl Fn(&Path) -> Result<String> + 'static,
 ) -> (Fixture, Reads) {
     let mut f = Fixture::new();
     f.surface =
@@ -681,19 +696,20 @@ fn signed_out_fixture(
             .unwrap();
     let reads = Reads::default();
     let seen = reads.clone();
-    *f.checks.initial_wait.borrow_mut() = Some((
-        LOOK,
-        LOOK,
-        std::sync::Arc::new(move |directory: &Path, id: &str, deadline: Instant| {
-            seen.lock().unwrap().push((
-                directory.to_owned(),
-                id.to_owned(),
-                deadline,
-                Instant::now(),
-            ));
-            screen()
-        }),
-    ));
+    *f.checks.initial_wait.borrow_mut() =
+        Some(crate::native::delivery::test_support::InitialWaitFake {
+            times: (LOOK, LOOK, until),
+            screen: Box::new(move |context, deadline| {
+                seen.borrow_mut().push((
+                    context.directory.to_owned(),
+                    context.session_id.to_owned(),
+                    context.surface.clone(),
+                    deadline,
+                    Instant::now(),
+                ));
+                screen(context.directory)
+            }),
+        });
     (f, reads)
 }
 
@@ -753,242 +769,6 @@ fn no_events(f: &Fixture) -> bool {
         .is_none()
 }
 
-#[test]
-fn a_waiting_ask_ends_when_codex_shows_its_sign_in_menu_and_the_request_stays_pending() {
-    for (kind, menu) in [("tmux", SIGN_IN_TMUX), ("herdr", SIGN_IN_HERDR)] {
-        let reads_before_menu = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = reads_before_menu.clone();
-        // A failed read and another screen come first, and change nothing.
-        let (f, reads) = signed_out_fixture(kind, move || {
-            match counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => anyhow::bail!("the terminal did not answer"),
-                1 => Ok(COMPOSER.to_owned()),
-                _ => Ok(menu.to_owned()),
-            }
-        });
-        let claim = launched_claim(&f);
-        let token = claim.token().to_owned();
-        let extra = ResultExtra::new();
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(20);
-        let error =
-            run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap_err();
-        let elapsed = started.elapsed();
-        let rendered = format!("{error:#}");
-        assert!(
-            rendered.contains("Codex shows its sign-in screen"),
-            "{kind}: {rendered}"
-        );
-        assert!(rendered.contains("codex login"), "{rendered}");
-        assert!(!rendered.contains("timed out"), "{rendered}");
-        assert_eq!(crate::native::failure_kind::classify(&error), None);
-        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
-        // Three looks: the first after the first-look delay, each next one an interval later.
-        let reads = reads.lock().unwrap().clone();
-        assert_eq!(reads.len(), 3);
-        let mut earliest = started + LOOK;
-        for (directory, id, read_deadline, at) in reads {
-            assert_eq!(
-                (directory.as_path(), id.as_str()),
-                (f.store.directory(), SESSION)
-            );
-            // The request deadline, and 10 s for one read, bound each read.
-            assert!(read_deadline <= deadline.min(at + Duration::from_secs(10)));
-            assert!(at >= earliest, "{kind}: {:?}", earliest - at);
-            earliest = at + LOOK;
-        }
-        // Not failed and not released: Codex goes on with the prompt after a sign-in.
-        assert_eq!(
-            turn::current_claim_token(&f.store).unwrap().as_deref(),
-            Some(token.as_str())
-        );
-        assert!(no_events(&f));
-    }
-}
-
-#[test]
-fn a_waiting_ask_reads_no_screen_once_codex_bound_the_turn() {
-    let (f, reads) = signed_out_fixture("tmux", || Ok(SIGN_IN_TMUX.to_owned()));
-    let claim = launched_claim(&f);
-    write_binding(f.store.directory(), claim.token());
-    let extra = ResultExtra::new();
-    let deadline = Instant::now() + LOOK * 8;
-    let error =
-        run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap_err();
-    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
-    assert!(reads.lock().unwrap().is_empty());
-}
-
-#[test]
-fn a_result_published_while_codex_shows_the_menu_is_the_answer() {
-    // The result is published during the read that shows the menu: the recheck finds the
-    // Claim released, so the caller gets the result, not the sign-in error.
-    let address = std::sync::Arc::new(std::sync::Mutex::new(None::<(std::path::PathBuf, String)>));
-    let publish = address.clone();
-    let (f, reads) = signed_out_fixture("tmux", move || {
-        let (directory, token) = publish.lock().unwrap().clone().unwrap();
-        turn::Report::for_claim(
-            &Store::open_unchecked(&directory),
-            FirstPartyCli::Codex,
-            Some(&token),
-        )
-        .complete("answer", None, None)
-        .unwrap();
-        // The wait sees the result in its next round, before the recheck below ends.
-        std::thread::sleep(Duration::from_millis(600));
-        Ok(SIGN_IN_TMUX.to_owned())
-    });
-    let claim = launched_claim(&f);
-    *address.lock().unwrap() = Some((f.store.directory().to_owned(), claim.token().to_owned()));
-    let extra = ResultExtra::new();
-    let started = Instant::now();
-    run_launch_argument(
-        &f,
-        claim,
-        &codex_run(&f, started + Duration::from_secs(20), false, &extra),
-    )
-    .unwrap();
-    // The result was not held back by the read that was still running.
-    assert!(started.elapsed() < LOOK + Duration::from_millis(500));
-    assert_eq!(reads.lock().unwrap().len(), 1);
-}
-
-#[test]
-fn only_a_waiting_initial_launch_argument_on_a_quiet_surface_reads_the_screen() {
-    // Terminal.app and iTerm2 read through Apple events; Ghostty and Warp cannot read.
-    for kind in ["apple-terminal", "iterm2", "ghostty", "warp"] {
-        let (f, reads) = signed_out_fixture(kind, || Ok(SIGN_IN_TMUX.to_owned()));
-        let claim = launched_claim(&f);
-        let extra = ResultExtra::new();
-        let error = run_launch_argument(
-            &f,
-            claim,
-            &codex_run(&f, Instant::now() + LOOK * 6, false, &extra),
-        )
-        .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("timed out"),
-            "{kind}: {error:#}"
-        );
-        assert!(reads.lock().unwrap().is_empty(), "{kind}");
-    }
-    // A prompt delivered after launch, and a follow-up, passed their own checks.
-    let (f, reads) = signed_out_fixture("tmux", || Ok(SIGN_IN_TMUX.to_owned()));
-    let extra = ResultExtra::new();
-    let run = codex_run(&f, Instant::now() + LOOK * 6, false, &extra);
-    let claim = f.claim(true);
-    let initial = run_with(
-        &mut report(),
-        claim,
-        Turn::Initial {
-            gate: &mut |_| Ok(()),
-        },
-        &run,
-        |_| unreachable!("the fake sends"),
-        &f.fake,
-        &f.checks,
-    );
-    assert!(format!("{:#}", initial.unwrap_err()).contains("timed out"));
-    let (f, follow_reads) = signed_out_fixture("tmux", || Ok(SIGN_IN_TMUX.to_owned()));
-    let (claim, baseline) = f.claim_ready();
-    let mut run = codex_run(&f, Instant::now() + LOOK * 6, false, &extra);
-    run.baseline = baseline;
-    let follow = run_with(
-        &mut report(),
-        claim,
-        Turn::FollowUp { prompt: "prompt" },
-        &run,
-        |_| unreachable!("the fake sends"),
-        &f.fake,
-        &f.checks,
-    );
-    assert!(format!("{:#}", follow.unwrap_err()).contains("timed out"));
-    assert!(reads.lock().unwrap().is_empty());
-    assert!(follow_reads.lock().unwrap().is_empty());
-}
-
-#[test]
-fn a_detached_ask_reads_no_screen() {
-    let (f, reads) = signed_out_fixture("tmux", || Ok(SIGN_IN_TMUX.to_owned()));
-    let claim = launched_claim(&f);
-    let extra = ResultExtra::new();
-    let run = codex_run(&f, Instant::now() + Duration::from_secs(20), true, &extra);
-    // Detached JSON goes to stdout; only what reached the screen matters here.
-    run_launch_argument(&f, claim, &run).unwrap();
-    std::thread::sleep(LOOK * 4);
-    assert!(reads.lock().unwrap().is_empty());
-}
-
-#[test]
-fn a_screen_read_stops_at_the_request_deadline() {
-    // A read that outlasts the request deadline does not hold the caller past it.
-    let (f, reads) = signed_out_fixture("tmux", || {
-        std::thread::sleep(Duration::from_secs(3));
-        Ok(SIGN_IN_TMUX.to_owned())
-    });
-    let claim = launched_claim(&f);
-    let extra = ResultExtra::new();
-    let started = Instant::now();
-    let deadline = started + LOOK * 10;
-    let error =
-        run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap_err();
-    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
-    assert!(started.elapsed() < Duration::from_secs(2));
-    let reads = reads.lock().unwrap().clone();
-    assert_eq!(reads.len(), 1);
-    assert!(reads[0].2 <= deadline);
-}
-
-#[test]
-fn a_menu_read_after_the_claim_changed_ends_nothing() {
-    // During the read that shows the menu, Codex binds its turn (someone signed in), a binding
-    // record appears that cannot be read, or the Claim becomes another request's: the request
-    // is not shown to be an unbound one of this caller.
-    for change in ["bound", "unreadable binding", "other claim"] {
-        let address =
-            std::sync::Arc::new(std::sync::Mutex::new(None::<(std::path::PathBuf, String)>));
-        let changed = address.clone();
-        let (f, reads) = signed_out_fixture("tmux", move || {
-            let (directory, token) = changed.lock().unwrap().clone().unwrap();
-            if change == "bound" {
-                write_binding(&directory, &token);
-            } else if change == "unreadable binding" {
-                std::fs::write(directory.join(format!("codex-turn-{token}.json")), b"{}").unwrap();
-            } else {
-                std::fs::write(
-                    Store::open_unchecked(&directory)
-                        .record(CoreRecord::TurnClaim)
-                        .path(),
-                    b"1-2-0",
-                )
-                .unwrap();
-                assert_eq!(
-                    turn::current_claim_token(&Store::open_unchecked(&directory))
-                        .unwrap()
-                        .as_deref(),
-                    Some("1-2-0")
-                );
-            }
-            Ok(SIGN_IN_TMUX.to_owned())
-        });
-        let claim = launched_claim(&f);
-        *address.lock().unwrap() = Some((f.store.directory().to_owned(), claim.token().to_owned()));
-        let extra = ResultExtra::new();
-        let error = run_launch_argument(
-            &f,
-            claim,
-            &codex_run(&f, Instant::now() + LOOK * 8, false, &extra),
-        )
-        .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("timed out"),
-            "{change}: {error:#}"
-        );
-        // And no screen is read after that.
-        assert_eq!(reads.lock().unwrap().len(), 1, "{change}");
-    }
-}
-
 /// The record Codex's `UserPromptSubmit` hook leaves when it binds a turn to the Claim.
 fn write_binding(directory: &Path, token: &str) {
     std::fs::write(
@@ -1004,4 +784,283 @@ fn write_binding(directory: &Path, token: &str) {
         .unwrap(),
     )
     .unwrap();
+}
+
+/// The current Claim token of the session at `directory`.
+fn claim_token(directory: &Path) -> String {
+    turn::current_claim_token(&Store::open_unchecked(directory))
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_waiting_ask_ends_when_codex_shows_its_sign_in_menu_and_the_request_stays_pending() {
+    for (kind, menu) in [
+        ("tmux", sign_in(SIGN_IN_TMUX)),
+        ("herdr", sign_in(SIGN_IN_HERDR)),
+    ] {
+        let count = std::cell::Cell::new(0);
+        // A failed read and another screen come first, and change nothing.
+        let (f, reads) = signed_out_fixture(kind, Duration::from_secs(60), move |_| {
+            count.set(count.get() + 1);
+            match count.get() {
+                1 => anyhow::bail!("the terminal did not answer"),
+                2 => Ok(COMPOSER.to_owned()),
+                _ => Ok(menu.clone()),
+            }
+        });
+        let claim = launched_claim(&f);
+        let token = claim.token().to_owned();
+        let extra = ResultExtra::new();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(20);
+        let error =
+            run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("Codex shows its sign-in screen"),
+            "{kind}: {rendered}"
+        );
+        assert!(rendered.contains("codex login"), "{rendered}");
+        assert!(!rendered.contains("timed out"), "{rendered}");
+        assert_eq!(crate::native::failure_kind::classify(&error), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Three looks: the first after the first-look delay, each next one an interval later,
+        // each read with a budget of 2 s, never past the request deadline.
+        let reads = reads.borrow().clone();
+        assert_eq!(reads.len(), 3);
+        let mut earliest = started + LOOK;
+        for (directory, id, surface, read_deadline, at) in reads {
+            assert_eq!(
+                (directory.as_path(), id.as_str(), &surface),
+                (f.store.directory(), SESSION, &f.surface)
+            );
+            assert!(read_deadline <= deadline.min(at + Duration::from_secs(2)));
+            assert!(read_deadline >= at + Duration::from_millis(1500));
+            assert!(at >= earliest, "{kind}: {:?}", earliest - at);
+            earliest = at + LOOK;
+        }
+        // Not failed and not released: Codex goes on with the prompt after a sign-in.
+        assert_eq!(claim_token(f.store.directory()), token);
+        assert!(no_events(&f));
+    }
+}
+
+#[test]
+fn a_read_ends_the_wait_no_later_than_the_request_deadline() {
+    let (f, reads) =
+        signed_out_fixture("tmux", Duration::from_secs(60), |_| Ok(COMPOSER.to_owned()));
+    let claim = launched_claim(&f);
+    let extra = ResultExtra::new();
+    let deadline = Instant::now() + LOOK * 2;
+    let error =
+        run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap_err();
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    let reads = reads.borrow();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].3, deadline);
+}
+
+#[test]
+fn a_waiting_ask_reads_no_screen_once_codex_bound_the_turn() {
+    let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), |_| {
+        Ok(sign_in(SIGN_IN_TMUX))
+    });
+    let claim = launched_claim(&f);
+    write_binding(f.store.directory(), claim.token());
+    let extra = ResultExtra::new();
+    let error = run_launch_argument(
+        &f,
+        claim,
+        &codex_run(&f, Instant::now() + LOOK * 8, false, &extra),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    assert!(reads.borrow().is_empty());
+}
+
+#[test]
+fn looks_stop_at_the_declared_end_of_looking() {
+    // An ordinary request that runs longer reads nothing more.
+    let until = LOOK * 4;
+    let (f, reads) = signed_out_fixture("tmux", until, |_| Ok(COMPOSER.to_owned()));
+    let claim = launched_claim(&f);
+    let extra = ResultExtra::new();
+    let started = Instant::now();
+    let error = run_launch_argument(&f, claim, &codex_run(&f, started + LOOK * 8, false, &extra))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    let reads = reads.borrow();
+    assert!(reads.len() >= 2, "{}", reads.len());
+    let last = reads.last().unwrap().4;
+    assert!(
+        last < started + until + Duration::from_millis(50),
+        "{:?}",
+        last - started
+    );
+}
+
+#[test]
+fn a_result_published_while_codex_shows_the_menu_is_the_answer() {
+    // The result is published during the read that shows the menu: the next round finds it.
+    let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), |directory| {
+        let token = claim_token(directory);
+        turn::Report::for_claim(
+            &Store::open_unchecked(directory),
+            FirstPartyCli::Codex,
+            Some(&token),
+        )
+        .complete("answer", None, None)
+        .unwrap();
+        Ok(sign_in(SIGN_IN_TMUX))
+    });
+    let claim = launched_claim(&f);
+    let extra = ResultExtra::new();
+    run_launch_argument(
+        &f,
+        claim,
+        &codex_run(&f, Instant::now() + Duration::from_secs(20), false, &extra),
+    )
+    .unwrap();
+    assert_eq!(reads.borrow().len(), 1);
+}
+
+#[test]
+fn a_menu_read_after_the_claim_changed_ends_nothing() {
+    // During the read that shows the menu, Codex binds its turn (someone signed in), a binding
+    // record appears that cannot be read, or the Claim becomes another request's: the request
+    // is not shown to be an unbound one of this caller, and no further screen is read.
+    for change in ["bound", "unreadable binding", "other claim"] {
+        let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), move |directory| {
+            let token = claim_token(directory);
+            match change {
+                "bound" => write_binding(directory, &token),
+                "unreadable binding" => {
+                    std::fs::write(directory.join(format!("codex-turn-{token}.json")), b"{}")
+                        .unwrap()
+                }
+                _ => std::fs::write(
+                    Store::open_unchecked(directory)
+                        .record(CoreRecord::TurnClaim)
+                        .path(),
+                    b"1-2-0",
+                )
+                .unwrap(),
+            }
+            Ok(sign_in(SIGN_IN_TMUX))
+        });
+        let claim = launched_claim(&f);
+        let extra = ResultExtra::new();
+        let error = run_launch_argument(
+            &f,
+            claim,
+            &codex_run(&f, Instant::now() + LOOK * 8, false, &extra),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("timed out"),
+            "{change}: {error:#}"
+        );
+        assert_eq!(reads.borrow().len(), 1, "{change}");
+    }
+}
+
+#[test]
+fn no_look_after_the_waiting_command_has_returned() {
+    // The session ends during the first read: the wait returns with the Claim retained, and
+    // nothing reads the screen after that.
+    let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), |directory| {
+        let store = Store::open_unchecked(directory);
+        let mut status = store.status().unwrap();
+        status.state = SessionState::Failed;
+        status.error = Some("ended".into());
+        store
+            .record(CoreRecord::Status)
+            .write_json(&status)
+            .unwrap();
+        Ok(COMPOSER.to_owned())
+    });
+    let claim = launched_claim(&f);
+    let extra = ResultExtra::new();
+    let error = run_launch_argument(
+        &f,
+        claim,
+        &codex_run(&f, Instant::now() + Duration::from_secs(20), false, &extra),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("ended"), "{error:#}");
+    std::thread::sleep(LOOK * 4);
+    assert_eq!(reads.borrow().len(), 1);
+}
+
+#[test]
+fn only_a_waiting_launch_argument_on_a_quiet_surface_reads_the_screen() {
+    // Terminal.app and iTerm2 read through Apple events; Ghostty and Warp cannot read.
+    for kind in ["apple-terminal", "iterm2", "ghostty", "warp"] {
+        let (f, reads) =
+            signed_out_fixture(kind, Duration::from_secs(60), |_| Ok(sign_in(SIGN_IN_TMUX)));
+        let claim = launched_claim(&f);
+        let extra = ResultExtra::new();
+        let error = run_launch_argument(
+            &f,
+            claim,
+            &codex_run(&f, Instant::now() + LOOK * 6, false, &extra),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("timed out"),
+            "{kind}: {error:#}"
+        );
+        assert!(reads.borrow().is_empty(), "{kind}");
+    }
+    // A prompt delivered after launch, and a follow-up, passed their own checks.
+    let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), |_| {
+        Ok(sign_in(SIGN_IN_TMUX))
+    });
+    let extra = ResultExtra::new();
+    let run = codex_run(&f, Instant::now() + LOOK * 6, false, &extra);
+    let claim = f.claim(true);
+    let initial = run_with(
+        &mut report(),
+        claim,
+        Turn::Initial {
+            gate: &mut |_| Ok(()),
+        },
+        &run,
+        |_| unreachable!("the fake sends"),
+        &f.fake,
+        &f.checks,
+    );
+    assert!(format!("{:#}", initial.unwrap_err()).contains("timed out"));
+    let (f, follow_reads) = signed_out_fixture("tmux", Duration::from_secs(60), |_| {
+        Ok(sign_in(SIGN_IN_TMUX))
+    });
+    let (claim, baseline) = f.claim_ready();
+    let mut run = codex_run(&f, Instant::now() + LOOK * 6, false, &extra);
+    run.baseline = baseline;
+    let follow = run_with(
+        &mut report(),
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        &run,
+        |_| unreachable!("the fake sends"),
+        &f.fake,
+        &f.checks,
+    );
+    assert!(format!("{:#}", follow.unwrap_err()).contains("timed out"));
+    assert!(reads.borrow().is_empty());
+    assert!(follow_reads.borrow().is_empty());
+}
+
+#[test]
+fn a_detached_ask_reads_no_screen() {
+    let (f, reads) = signed_out_fixture("tmux", Duration::from_secs(60), |_| {
+        Ok(sign_in(SIGN_IN_TMUX))
+    });
+    let claim = launched_claim(&f);
+    let extra = ResultExtra::new();
+    let run = codex_run(&f, Instant::now() + Duration::from_secs(20), true, &extra);
+    run_launch_argument(&f, claim, &run).unwrap();
+    std::thread::sleep(LOOK * 4);
+    assert!(reads.borrow().is_empty());
 }

@@ -124,8 +124,7 @@ impl NativeProviderAdapter for ClaudeAdapter {
     }
 
     fn initial_wait_observation(&self) -> Option<super::InitialWaitObservation> {
-        // Claude's initial prompt goes through its own messaging after launch, never as a launch
-        // argument, so no request of its waits on this observation.
+        // Claude's initial prompt is never a launch argument.
         None
     }
 

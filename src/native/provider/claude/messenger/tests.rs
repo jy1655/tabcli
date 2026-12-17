@@ -828,6 +828,7 @@ const timer = setInterval(() => {
         Some(&token),
         Instant::now(),
         Duration::ZERO,
+        &mut || None,
     )
     .expect_err("the pending request must time out without a target turn");
     assert!(format!("{waited:#}").contains("timed out"), "{waited:#}");

@@ -207,6 +207,7 @@ fn not_sent_follow_up_settles_as_a_failed_request_in_every_reader() {
         Some(&token),
         std::time::Instant::now() + Duration::from_secs(5),
         Duration::from_secs(5),
+        &mut || None,
     )
     .unwrap_err();
     assert_eq!(format!("{waited:#}"), "transport refused: nothing was sent");
@@ -3137,6 +3138,7 @@ fn the_turn_wait_reads_a_missing_events_directory_as_no_result_yet() {
         Some("1-2-3"),
         Instant::now() + Duration::from_secs(5),
         Duration::from_secs(5),
+        &mut || None,
     )
     .unwrap_err();
     assert_eq!(format!("{error:#}"), "provider exited");
@@ -3201,6 +3203,7 @@ fn the_turn_wait_refuses_a_linked_events_directory() {
         Some("1-2-3"),
         Instant::now() + Duration::from_secs(5),
         Duration::from_secs(5),
+        &mut || None,
     )
     .unwrap_err();
     assert_eq!(format!("{error:#}"), "events directory is a symlink");
@@ -3243,7 +3246,16 @@ fn an_attached_wait_returns_repairs_error_for_an_image_conflict_at_the_recorded_
     );
     let requested = Duration::from_secs(20);
     let started = Instant::now();
-    let error = turn::wait(&store, 0, None, None, started + requested, requested).unwrap_err();
+    let error = turn::wait(
+        &store,
+        0,
+        None,
+        None,
+        started + requested,
+        requested,
+        &mut || None,
+    )
+    .unwrap_err();
     assert_eq!(format!("{error:#}"), conflict);
     let error = wait_for_status(
         store.directory(),

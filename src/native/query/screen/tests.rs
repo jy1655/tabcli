@@ -165,7 +165,7 @@ impl Fixture {
     fn observe_while_records_change(&self, access: &Fake) -> (Result<Screen>, Instant, Duration) {
         let requested = Duration::from_secs(7);
         let deadline = Instant::now() + requested;
-        let outcome = observe(&self.directory, ID, deadline, requested, access);
+        let outcome = observe(&self.directory, ID, deadline, requested, access, None);
         (outcome, deadline, requested)
     }
 }
@@ -818,4 +818,52 @@ fn copied_screen_rechecks_evidence_before_each_ownership_proof() {
     let error = refusal(fixture.observe(&access).0);
     assert_eq!(classify(&error), Some(FailureKind::Unsupported));
     assert!(access.calls.borrow().is_empty());
+}
+
+// The waiting `ask` reads only its launch surface, of a kind read in the background: the
+// handle is resolved once and compared before any ownership check reaches a terminal.
+#[test]
+fn a_launch_surface_read_reaches_only_the_launch_handle_of_a_background_kind() {
+    let background = if cfg!(windows) {
+        terminal::TerminalKind::WindowsConsole
+    } else if cfg!(target_os = "macos") {
+        terminal::TerminalKind::WezTerm
+    } else {
+        terminal::TerminalKind::Tmux
+    };
+    let launch = handle(background, Some(ID));
+    let fixture = Fixture::new(SessionState::Running, Some(&launch));
+    let access = Fake::new(&fixture);
+    let text = launch_read(&fixture, &launch, &access);
+    assert_eq!(text.unwrap(), TEXT);
+    assert!(matches!(access.calls.borrow()[0], Call::Verify { .. }));
+    // A handle recorded since the launch, and a launch handle of a kind whose reads are Apple
+    // events (refused earlier here where this OS does not run it), reach no terminal.
+    let mut replaced = launch.clone();
+    replaced.id = "surface-2".into();
+    let iterm2 = handle(terminal::TerminalKind::Iterm2, Some(ID));
+    for (recorded, launched) in [(&replaced, &launch), (&iterm2, &iterm2)] {
+        let fixture = Fixture::new(SessionState::Running, Some(recorded));
+        let access = Fake::new(&fixture);
+        assert!(launch_read(&fixture, launched, &access).is_err());
+        assert!(access.calls.borrow().is_empty(), "{recorded:?}");
+    }
+}
+
+fn launch_read(
+    fixture: &Fixture,
+    launch: &terminal::TerminalSession,
+    access: &Fake,
+) -> Result<String> {
+    let requested = Duration::from_secs(2);
+    let deadline = Instant::now() + requested;
+    observe(
+        &fixture.directory,
+        ID,
+        deadline,
+        requested,
+        access,
+        Some(launch),
+    )
+    .map(|s| s.text)
 }

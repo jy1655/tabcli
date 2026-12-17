@@ -640,7 +640,13 @@ fn runtime_readiness_keeps_wait_state_and_delay_error_context() {
 fn deadline_expiring_during_begin_lock_wait_does_not_add_a_second_preflight() {
     struct BlockingChecks;
     impl Checks for BlockingChecks {
-        fn initial_wait(&self, _: agent_bridge::FirstPartyCli) -> Option<InitialWait> {
+        fn initial_wait(
+            &self,
+            _: agent_bridge::FirstPartyCli,
+        ) -> Option<crate::native::provider::InitialWaitObservation> {
+            unreachable!()
+        }
+        fn screen(&self, _: &DeliveryContext<'_>, _: Instant) -> Result<String> {
             unreachable!()
         }
         fn ready(&self, _: &DeliveryContext<'_>, _: Duration) -> Result<()> {

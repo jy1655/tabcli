@@ -89,18 +89,34 @@ pub(in crate::native) struct Check {
     pub(in crate::native) calls: Calls,
     pub(in crate::native) fail: &'static str,
     pub(in crate::native) before_begin: RefCell<Option<Box<dyn FnOnce()>>>,
-    /// The first look, the interval and the screen of the initial-wait observation; none by
-    /// default.
-    pub(in crate::native) initial_wait: RefCell<Option<(Duration, Duration, ScreenReader)>>,
+    /// The initial-wait observation's times and screen; none by default.
+    pub(in crate::native) initial_wait: RefCell<Option<InitialWaitFake>>,
 }
+pub(in crate::native) struct InitialWaitFake {
+    /// The first look, the interval and the end of looking.
+    pub(in crate::native) times: (Duration, Duration, Duration),
+    pub(in crate::native) screen: FakeScreen,
+}
+pub(in crate::native) type FakeScreen =
+    Box<dyn Fn(&DeliveryContext<'_>, Instant) -> Result<String>>;
 impl Checks for Check {
-    /// The provider's own declaration with this fixture's times and screen.
-    fn initial_wait(&self, provider: agent_bridge::FirstPartyCli) -> Option<InitialWait> {
-        let (after, every, reader) = self.initial_wait.borrow().clone()?;
+    /// The provider's own declaration with this fixture's times.
+    fn initial_wait(
+        &self,
+        provider: agent_bridge::FirstPartyCli,
+    ) -> Option<super::super::provider::InitialWaitObservation> {
+        let fake = self.initial_wait.borrow();
+        let fake = fake.as_ref()?;
         let mut observation = super::super::provider::initial_wait_observation(provider)?;
-        observation.after = after;
-        observation.every = every;
-        Some((observation, reader))
+        (observation.after, observation.every, observation.until) = fake.times;
+        Some(observation)
+    }
+    fn screen(&self, context: &DeliveryContext<'_>, deadline: Instant) -> Result<String> {
+        let fake = self.initial_wait.borrow();
+        (fake
+            .as_ref()
+            .expect("a screen read without a fake screen")
+            .screen)(context, deadline)
     }
     fn ready(&self, _: &DeliveryContext<'_>, _: Duration) -> Result<()> {
         self.calls.borrow_mut().push("ready");
