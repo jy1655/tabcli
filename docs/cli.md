@@ -26,9 +26,13 @@ is empty, contains a space or another shell-sensitive character, or starts with 
 shown in double quotes; pass it as one argument. The page reads no provider, setting, state root
 or session and exits with status 0. `--help` must be the only argument after the command name:
 `tabcli ask --help extra` fails with `--help does not accept arguments`, and a hidden helper or
-unknown name fails with the same public-command error as `describe`. The commands of the removed
-embedded TUI (`open`, `prompt`, `read`, `list`, `close` and `hook`) keep their migration message
-with or without `--help`. A `--help` later in the arguments is still parsed by the command itself.
+unknown name fails with the same public-command error as `describe`. The removed TUI commands
+(`open`, `prompt`, `read`, `list`, `close` and `hook`) keep their migration message with or without
+`--help`. With no arguments or a legacy flag (`--restore`, `--yolo` or `-yolo`), TAB also prints the
+migration message. Outside command help, an unrecognized bare first argument gets that message if it
+is empty or names an existing directory. Other unknown bare words fail with
+`unknown command: NAME; run tabcli --help`. A `--help` later in the arguments is still parsed by the
+command itself.
 `tabcli --help` prints the main help, which keeps the runtime, session-policy and platform details
 that the command pages leave out.
 

@@ -283,7 +283,7 @@ pub(super) const WAIT: Contract = Contract {
     ],
 };
 pub(super) const SEARCH: Contract = Contract {
-    summary: "Search retained session records and results.",
+    summary: "Search published successful result bodies.",
     synopsis: &[
         "search <query> [--workspace PATH | --all-workspaces] [--provider <codex|claude|agy|pi>]\n      [--limit N] [--json]",
     ],
