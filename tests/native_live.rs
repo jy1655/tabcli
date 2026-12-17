@@ -282,8 +282,7 @@ fn run_native_adapter_smoke(provider: &str) {
     assert_eq!(closed_session["state"], "closed");
 
     assert_eq!(response["provider"], provider);
-    // Without a selection the platform chooses, Herdr inside an hc terminal and tmux on Linux
-    // included.
+    // Without a selection the platform chooses, Herdr inside an hc terminal included.
     let terminal = response["terminal"].as_str();
     assert!(
         match selected_terminal.as_deref() {
@@ -297,7 +296,6 @@ fn run_native_adapter_smoke(provider: &str) {
                         | "windows-console"
                         | "warp"
                         | "wezterm"
-                        | "tmux"
                         | "herdr"
                 )
             ),
