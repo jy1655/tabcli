@@ -940,22 +940,33 @@ fn create_turn_claim_locked(
 ) -> Result<Claim> {
     let store = Store::open_unchecked(path.with_file_name(""));
     let mut file = store.create_claim_file()?;
-    let token = format!(
-        "{}-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-        TURN_CLAIM_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
-    store.write_claim_token(&mut file, &token)?;
-    let directory = path
-        .parent()
-        .context("turn claim has no session directory")?;
-    let receipt = match requests::create(&Store::open_unchecked(directory), &token, context_sources)
-    {
-        Ok(receipt) => receipt,
+    // The new claim file is this request's: a failure before its receipt exists removes it
+    // under the lock the caller holds, so no claim is left without a sender.
+    let created = (|| -> Result<(String, requests::Receipt)> {
+        let token = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+            TURN_CLAIM_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        store.write_claim_token(&mut file, &token)?;
+        let directory = path
+            .parent()
+            .context("turn claim has no session directory")?;
+        let receipt = requests::create(&Store::open_unchecked(directory), &token, context_sources)
+            .context("failed to persist request receipt before dispatch")?;
+        Ok((token, receipt))
+    })();
+    drop(file);
+    let (token, receipt) = match created {
+        Ok(created) => created,
         Err(error) => {
-            let _ = remove_turn_claim_locked(&path);
-            return Err(error).context("failed to persist request receipt before dispatch");
+            return Err(match remove_turn_claim_locked(&path) {
+                Ok(()) => error,
+                Err(cleanup) => anyhow::anyhow!(
+                    "{error:#}; removing the new turn claim also failed: {cleanup:#}"
+                ),
+            });
         }
     };
     Ok(Claim {

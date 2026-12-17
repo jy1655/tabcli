@@ -4,8 +4,8 @@ use crate::native::reopen::tests::snapshot_directory;
 use crate::native::session::close as session_close;
 use crate::native::session::names::{TURN_CLAIM_FILE, TURN_COMPLETION_FILE};
 use crate::native::session::primitives::{
-    injected_fault, injected_sync_failure, lock_turn_claim, read_json, with_fault_budget,
-    with_sync_failure, write_json_atomic, write_private,
+    injected_fault, injected_sync_failure, lock_turn_claim, read_json, with_fault_at,
+    with_fault_budget, with_sync_failure, write_json_atomic, write_private,
 };
 use crate::native::session::state::{ResidualSurface, update_status_with_residual};
 use crate::native::session::test_support::write_test_manifest;
@@ -3275,4 +3275,46 @@ fn an_attached_wait_returns_repairs_error_for_an_image_conflict_at_the_recorded_
     );
     assert_eq!(status(), before);
     assert_eq!(store.status().unwrap().state, SessionState::Working);
+}
+
+// A failure after the claim file was created exclusively, before its receipt exists, removes
+// that file: the session stays Ready and the next follow-up claims it.
+#[test]
+fn a_claim_creation_that_fails_after_its_file_exists_leaves_no_claim() {
+    for case in ["directory sync", "token write", "receipt"] {
+        let (_directory, store) = fixture(SessionState::Ready);
+        let claim = || claim_ready(&store, "session-test", &[]).map(|_| ());
+        let error = match case {
+            "directory sync" => with_sync_failure(store.directory(), claim),
+            "token write" => with_fault_at("writing the turn claim", claim),
+            _ => {
+                fs::write(store.record(CoreRecord::Requests).path(), b"").unwrap();
+                let error = claim();
+                fs::remove_file(store.record(CoreRecord::Requests).path()).unwrap();
+                error
+            }
+        }
+        .unwrap_err();
+        assert!(
+            injected_fault(&error) || injected_sync_failure(&error) || case == "receipt",
+            "{case}: {error:#}"
+        );
+        assert!(current_claim_token(&store).unwrap().is_none(), "{case}");
+        assert_eq!(store.status().unwrap().state, SessionState::Ready, "{case}");
+        let (retry, _) = claim_ready(&store, "session-test", &[]).unwrap();
+        assert_eq!(
+            current_claim_token(&store).unwrap().as_deref(),
+            Some(retry.token()),
+            "{case}"
+        );
+    }
+    // An installed claim stays as it is: the exclusive creation fails before any of this.
+    let (_directory, store) = fixture(SessionState::Ready);
+    write_private(store.record(CoreRecord::TurnClaim).path(), b"1-2-3\n").unwrap();
+    let error = claim(&store, &[]).err().unwrap();
+    assert!(format!("{error:#}").contains(session::TURN_ALREADY_CLAIMED));
+    assert_eq!(
+        current_claim_token(&store).unwrap().as_deref(),
+        Some("1-2-3")
+    );
 }
