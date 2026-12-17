@@ -1555,6 +1555,10 @@ fn repair_owner_from(
     }
     .err();
     // A bounded wait is not journal damage and grants no repair authority.
+    let recovery_damage = match recovery_damage {
+        Some(busy) if super::primitives::contended(&busy) => return Err(busy),
+        damage => damage,
+    };
     if let Err(expired) = budget::check() {
         return Err(recovery_damage.unwrap_or(expired));
     }

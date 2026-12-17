@@ -1315,7 +1315,8 @@ fn wait_for_event_for_turn_until(
     early_end: &mut dyn FnMut() -> Option<anyhow::Error>,
 ) -> Result<SessionEvent> {
     loop {
-        Store::open_unchecked(directory).converge_until(deadline)?;
+        // A lock held past the deadline leaves this round to the records as they are.
+        Store::open_unchecked(directory).converge_for_wait(deadline)?;
         let paths = Reader::open_unchecked(directory).events()?;
         if paths.len() > baseline {
             let candidates = &paths[baseline..];

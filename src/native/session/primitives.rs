@@ -29,7 +29,7 @@ pub(in crate::native) use durable::{
 #[cfg(test)]
 pub(in crate::native) use locks::with_turn_claim_release_hook;
 pub(in crate::native) use locks::{
-    StatusLock, TurnClaimLock, lock_status, lock_turn_claim, try_lock,
+    StatusLock, TurnClaimLock, contended, lock_status, lock_turn_claim, try_lock, waiting_until,
 };
 #[allow(unused_imports)]
 pub(in crate::native) use state_root::{

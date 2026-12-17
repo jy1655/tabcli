@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -11,10 +11,60 @@ use super::durable::set_private_file_permissions;
 use crate::native::session::close;
 use crate::native::session::names::{STATUS_LOCK_FILE, TURN_CLAIM_LOCK_FILE};
 
+/// A lifecycle or status lock that another holder kept until the deadline in force.
+pub(in crate::native) struct Contended(&'static str);
+
+impl std::fmt::Display for Contended {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "another close or turn holds the session's {} lock; nothing was changed while waiting for this lock; earlier close work is not rolled back",
+            self.0
+        )
+    }
+}
+
+// The message's own Debug, as the formatted context it replaces printed.
+impl std::fmt::Debug for Contended {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.to_string(), formatter)
+    }
+}
+
+impl std::error::Error for Contended {}
+
+/// Whether `error` ended a lock wait at its deadline (see [`Contended`]).
+pub(in crate::native) fn contended(error: &anyhow::Error) -> bool {
+    // As `failure_kind` marks: a context at any depth, or a leaf below a foreign source.
+    error.downcast_ref::<Contended>().is_some()
+        || error.chain().any(|cause| cause.is::<Contended>())
+}
+
+thread_local! {
+    static WAIT_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `run` with each lifecycle and status lock that this thread takes outside a close
+/// budget waited for only until `deadline`: a lock still held then is a [`Contended`] error.
+/// Each lock is tried once even after the deadline.
+pub(in crate::native) fn waiting_until<T>(deadline: Instant, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAIT_DEADLINE.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(WAIT_DEADLINE.with(|slot| slot.replace(Some(deadline))));
+    run()
+}
+
 fn lock_for_close_or_block(file: &File, name: &'static str) -> Result<()> {
     #[cfg(test)]
     close_io_test::at(close_io_test::Point::BeforeLock(name));
     let Some(deadline) = close::budget::deadline() else {
+        if let Some(deadline) = WAIT_DEADLINE.with(std::cell::Cell::get) {
+            return lock_until(file, name, deadline);
+        }
         #[cfg(test)]
         close_io_test::at(close_io_test::Point::BlockingLock);
         return file
@@ -23,21 +73,40 @@ fn lock_for_close_or_block(file: &File, name: &'static str) -> Result<()> {
     };
     let mut contended = false;
     loop {
-        let remaining = crate::native::session::close::budget::close_remaining(deadline).map_err(|error| {
-            if contended {
-                error.context(format!(
-                    "another close or turn holds the session's {name} lock; nothing was changed while waiting for this lock; earlier close work is not rolled back"
-                ))
-            } else {
-                error
-            }
-        })?;
+        let remaining =
+            crate::native::session::close::budget::close_remaining(deadline).map_err(|error| {
+                if contended {
+                    error.context(Contended(name))
+                } else {
+                    error
+                }
+            })?;
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 contended = true;
                 #[cfg(test)]
                 close_io_test::at(close_io_test::Point::WouldBlock(name));
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("failed to lock native {name}"));
+            }
+        }
+    }
+}
+
+fn lock_until(file: &File, name: &'static str, deadline: Instant) -> Result<()> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                close_io_test::at(close_io_test::Point::WouldBlock(name));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Contended(name).into());
+                }
                 thread::sleep(remaining.min(Duration::from_millis(5)));
             }
             Err(std::fs::TryLockError::Error(error)) => {

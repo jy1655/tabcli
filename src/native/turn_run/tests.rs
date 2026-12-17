@@ -1550,3 +1550,289 @@ fn a_converted_send_converges_a_journal_left_behind_before_reading_its_result() 
     outcome.unwrap();
     assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
 }
+
+/// Another process's hold on the session's lifecycle lock, taken on request from a thread of
+/// its own. A wait that cannot return while the lock is held gets it back after a minute.
+struct Holder {
+    take: std::sync::mpsc::Sender<()>,
+    held: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+    thread: std::thread::JoinHandle<bool>,
+}
+
+impl Holder {
+    fn new(dir: &Path) -> std::rc::Rc<Self> {
+        use std::sync::mpsc::channel;
+        let dir = dir.to_owned();
+        let (take, take_asked) = channel();
+        let (now_held, held) = channel();
+        let (release, release_asked) = channel();
+        let (now_released, released) = channel();
+        let thread = std::thread::spawn(move || {
+            if take_asked.recv().is_err() {
+                return false;
+            }
+            let lock = Store::open_unchecked(&dir).lock().unwrap();
+            now_held.send(()).unwrap();
+            let asked = release_asked.recv_timeout(Duration::from_secs(60)).is_ok();
+            drop(lock);
+            let _ = now_released.send(());
+            asked
+        });
+        std::rc::Rc::new(Self {
+            take,
+            held,
+            release,
+            released,
+            thread,
+        })
+    }
+    fn take(&self) {
+        self.take.send(()).unwrap();
+        self.held.recv().unwrap();
+    }
+    fn release(&self) {
+        let _ = self.release.send(());
+        let _ = self.released.recv();
+    }
+    /// Whether the lock was released on request, not by the watchdog.
+    fn join(self: std::rc::Rc<Self>) -> bool {
+        let _ = self.release.send(());
+        let this = std::rc::Rc::into_inner(self).expect("the holder is shared no more");
+        this.thread.join().unwrap()
+    }
+}
+
+/// When the fake sends: journal the Claim's completion as "new" without publishing it, as a
+/// completer that stopped before recovery leaves it, and let `holder` take the lifecycle lock.
+fn journal_and_hold_on_send(
+    f: &Fixture,
+    receipt: &requests::Receipt,
+    holder: &std::rc::Rc<Holder>,
+) {
+    let dir = f.store.directory().to_owned();
+    let receipt = receipt.clone();
+    let holder = holder.clone();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        let event = crate::native::session::schema::SessionEvent {
+            cancelled: false,
+            provider: "pi".into(),
+            message: "new".into(),
+            error: None,
+            provider_session_id: Some("pi-session".into()),
+            turn_id: Some("correlation".into()),
+            created_unix_ms: Some(1),
+            provenance: None,
+            usage: None,
+            usage_error: None,
+        };
+        let mut pending =
+            turn::PendingTurnCompletion::new(&receipt.claim_token, event, None).unwrap();
+        pending.event_file = receipt.event_file.clone();
+        Store::open_unchecked(&dir)
+            .write_completion(&pending)
+            .unwrap();
+        holder.take();
+    }));
+}
+
+fn follow_up_run(f: &Fixture, claim: turn::Claim, run: &TurnRun<'_>) -> Result<()> {
+    run_with(
+        &mut report(),
+        claim,
+        Turn::FollowUp { prompt: "prompt" },
+        run,
+        |_| unreachable!("delivery succeeded"),
+        &f.fake,
+        &f.checks,
+    )
+}
+
+// The attached wait's convergence waits for a lifecycle lock only until the request's
+// deadline: a holder that keeps it longer ends the wait as a timeout, with the Claim, the
+// journal and the status as they were.
+#[test]
+fn an_attached_wait_ends_at_its_deadline_while_another_holder_keeps_the_lifecycle_lock() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let token = claim.token().to_owned();
+    let holder = Holder::new(f.store.directory());
+    journal_and_hold_on_send(&f, claim.receipt(), &holder);
+    let extra = ResultExtra::new();
+    let requested = Duration::from_secs(2);
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now() + requested,
+            requested,
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let outcome = follow_up_run(&f, claim, &run);
+    assert!(
+        holder.join(),
+        "the wait returned only once the watchdog released the lock"
+    );
+    let error = outcome.unwrap_err();
+    assert!(
+        format!("{error:#}").ends_with(": timed out after 2 seconds"),
+        "{error:#}"
+    );
+    assert_eq!(
+        crate::native::failure_kind::classify(&error),
+        Some(crate::native::failure_kind::FailureKind::TimedOut)
+    );
+    assert_eq!(
+        turn::current_claim_token(&f.store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert!(f.store.record(CoreRecord::Completion).present().unwrap());
+    assert_eq!(f.store.status().unwrap().state, SessionState::Working);
+    assert!(f.store.closed_if_present().unwrap().is_none());
+}
+
+// A holder that releases the lock before the deadline: the round that waited for it
+// converges the journal and returns its result, without a second round.
+#[test]
+fn an_attached_wait_converges_in_the_round_whose_lock_the_holder_released() {
+    use crate::native::session::primitives::close_io_test::{Point, during};
+    const CHILD: &str = "AGENT_BRIDGE_TURN_RUN_RELEASED_LOCK_FIXTURE";
+    if std::env::var_os(CHILD).is_some() {
+        let f = Fixture::new();
+        let (claim, baseline) = f.claim_ready();
+        let holder = Holder::new(f.store.directory());
+        journal_and_hold_on_send(&f, claim.receipt(), &holder);
+        let extra = ResultExtra::new();
+        let run = run_fixture(&f, timing(), waiting_json(), &extra, baseline);
+        let sent = std::rc::Rc::new(std::cell::Cell::new(false));
+        let lifecycle_locks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (hook_holder, hook_sent, hook_locks) =
+            (holder.clone(), sent.clone(), lifecycle_locks.clone());
+        let hook = move |point| match point {
+            Point::BeforeLock("turn claim lifecycle") if hook_sent.get() => {
+                hook_locks.set(hook_locks.get() + 1);
+            }
+            Point::WouldBlock("turn claim lifecycle") => hook_holder.release(),
+            _ => {}
+        };
+        let calls = f.fake.on_send.borrow_mut().take().unwrap();
+        let mark = sent.clone();
+        *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+            calls();
+            mark.set(true);
+        }));
+        println!("SECTION_BEGIN released");
+        during(hook, || follow_up_run(&f, claim, &run)).unwrap();
+        println!("SECTION_END");
+        assert!(
+            holder.join(),
+            "the wait returned only once the watchdog released the lock"
+        );
+        assert_eq!(lifecycle_locks.get(), 1, "the result took a second round");
+        assert!(turn::current_claim_token(&f.store).unwrap().is_none());
+        assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
+        return;
+    }
+    let sections = capture(
+        "an_attached_wait_converges_in_the_round_whose_lock_the_holder_released",
+        CHILD,
+    );
+    let value = section_json(&sections, "released");
+    assert_eq!(value["request_state"], "completed");
+    assert_eq!(value["result"], "new");
+}
+
+// A recovery lock that stayed busy until the deadline is no journal damage: Repair returns at
+// once instead of settling the dead owner's session on it, even when the lock is free again
+// by the time Repair would settle.
+#[test]
+fn a_busy_recovery_lock_grants_the_attached_wait_no_repair() {
+    use crate::native::session::primitives::close_io_test::{Point, during};
+    use crate::native::terminal::ownership::NativeSessionOwner;
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let token = claim.token().to_owned();
+    f.store
+        .write_owner(&NativeSessionOwner {
+            pid: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    let holder = Holder::new(f.store.directory());
+    journal_and_hold_on_send(&f, claim.receipt(), &holder);
+    let extra = ResultExtra::new();
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+            requested: Duration::from_secs(7),
+        },
+        waiting_json(),
+        &extra,
+        baseline,
+    );
+    let hook_holder = holder.clone();
+    let hook = move |point| {
+        if point == Point::WouldBlock("turn claim lifecycle") {
+            hook_holder.release();
+        }
+    };
+    let outcome = during(hook, || follow_up_run(&f, claim, &run));
+    assert!(
+        holder.join(),
+        "the wait returned only once the watchdog released the lock"
+    );
+    assert!(outcome.is_err());
+    assert!(f.store.closed_if_present().unwrap().is_none());
+    assert_eq!(f.store.status().unwrap().state, SessionState::Working);
+    assert_eq!(
+        turn::current_claim_token(&f.store).unwrap().as_deref(),
+        Some(token.as_str())
+    );
+    assert!(f.store.record(CoreRecord::Completion).present().unwrap());
+}
+
+// No holder: a deadline that passed before the wait still lets each lock be tried once, so
+// the journal of a completion is converged and its result returned.
+#[test]
+fn an_attached_wait_past_its_deadline_still_converges_a_free_lock() {
+    let f = Fixture::new();
+    let (claim, baseline) = f.claim_ready();
+    let token = claim.token().to_owned();
+    let receipt = claim.receipt().clone();
+    let dir = f.store.directory().to_owned();
+    *f.fake.on_send.borrow_mut() = Some(Box::new(move || {
+        complete_for(&dir, &token, "new");
+        let store = Store::open_unchecked(&dir);
+        let event = store.event_strict(&receipt.event_file).unwrap();
+        // The completion's journal before its event, status and release.
+        fs::remove_file(event_path(&dir, &receipt)).unwrap();
+        let mut pending = turn::PendingTurnCompletion::new(&token, event, None).unwrap();
+        pending.event_file = receipt.event_file.clone();
+        store.write_completion(&pending).unwrap();
+        store
+            .record(CoreRecord::TurnClaim)
+            .write_private(format!("{token}\n").as_bytes())
+            .unwrap();
+    }));
+    let extra = ResultExtra::new();
+    let run = run_fixture(
+        &f,
+        Timing {
+            deadline: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+            requested: Duration::from_secs(7),
+        },
+        Output {
+            detach: false,
+            json: true,
+        },
+        &extra,
+        baseline,
+    );
+    follow_up_run(&f, claim, &run).unwrap();
+    assert!(turn::current_claim_token(&f.store).unwrap().is_none());
+    assert!(!f.store.record(CoreRecord::Completion).present().unwrap());
+}

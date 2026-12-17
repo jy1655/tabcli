@@ -736,4 +736,15 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// `converge_until` for an attached result wait: outside a close budget each lifecycle
+    /// and status lock is waited for only until `deadline`, and a lock that another holder
+    /// keeps until then ends the convergence at that lock without an error. Repair takes
+    /// such a lock for no damage, so it settles nothing on that basis.
+    pub(in crate::native) fn converge_for_wait(&self, deadline: std::time::Instant) -> Result<()> {
+        match waiting_until(deadline, || self.converge_until(deadline)) {
+            Err(error) if contended(&error) => Ok(()),
+            converged => converged,
+        }
+    }
 }

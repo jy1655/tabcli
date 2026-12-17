@@ -679,6 +679,14 @@ the read by name first converges a journal left behind, only when the lock can b
 (settlement tries once more after it). The claim is kept and the caller gets the uncertainty, or
 the published result, either way.
 
+Each round of an attached `ask`, `tell` or `reopen` result wait first converges the session.
+Outside the close budget that Windows Repair keeps for settling a dead owner, that convergence
+waits for each lifecycle and status lock only until the request's deadline, after trying it at
+least once. A lock that another holder keeps past the deadline ends that convergence
+without an error; Repair does not count it as damage of the completion journal and settles
+nothing on it. The round then reads the records as they are, so the claim and the request stay
+pending and the wait ends as a timeout unless a published result is already there.
+
 Every release of a claim retires it first: under the lifecycle lock an adapter whose own launch
 decision record shows that it installed a component for the session removes the private records
 that would let that component treat the claim as current or act for it, and the claim file is
