@@ -856,7 +856,8 @@ fn no_look_starts_in_the_last_seconds_before_the_request_deadline() {
     let claim = launched_claim(&f);
     let extra = ResultExtra::new();
     let started = Instant::now();
-    let deadline = started + NO_READ_BEFORE_DEADLINE + LOOK * 4;
+    // Written out, so that a longer margin, which leaves no time for the look, fails here.
+    let deadline = started + Duration::from_secs(4);
     let error =
         run_launch_argument(&f, claim, &codex_run(&f, deadline, false, &extra)).unwrap_err();
     assert!(format!("{error:#}").contains("timed out"), "{error:#}");
