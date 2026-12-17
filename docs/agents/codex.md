@@ -219,6 +219,18 @@
   on one Windows PC (2026-10-18 to 2026-12-17) were bound 14 to 34 s after the provider's spawn.
   The menu is pinned to Codex 0.178.0 (2026-12-17). The legacy console route has none of these
   limits.
+- Where the initial prompt travels as a launch argument (macOS and Linux), Codex holds it behind
+  the same sign-in menu and goes on with it once a person signs in at that terminal, so the
+  request is neither failed nor released (#500). The adapter declares the menu as its
+  initial-wait observation ([observation boundary](observation.md)): a waiting `ask` or `reopen`
+  reads the screen 15 s after its wait begins and then every 5 s while the Claim has no
+  `UserPromptSubmit` binding, and on the menu ends with an error saying that Codex shows its
+  sign-in screen, that the request stays pending and Codex goes on with it after a sign-in at
+  that terminal, and that otherwise the session can be closed, `codex login` run and the
+  question asked again. Launch-argument launches recorded to 2026-12-17 were bound 2.4 to 5.3 s
+  after their Claim on one Linux machine (64) and 0.9 to 10.4 s on one Mac (45). The menu rows
+  were read the same from codex-cli 0.178.0 in tmux on Linux and 0.175.0 in Herdr on macOS
+  (2026-12-17).
 - Replace this protocol when Codex exposes a verified Windows console paste event or
   newline-preserving input API. The legacy delayed-Return machinery remains until its
   supported non-injected configurations have a replacement.

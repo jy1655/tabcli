@@ -67,6 +67,21 @@
   to no record, log or diagnostic, addresses no terminal application that is not running when
   it checks (one that quits before the read can be started again, as with the presence and
   close scripts), and claims nothing about the request.
+- The initial-wait observation: a waiting `ask` or `reopen` whose initial prompt travelled as a
+  launch argument runs the provider adapter's `initial_wait_observation` (only Codex declares
+  one; every other adapter states that it has none). On a thread of its own, after the declared
+  delay and then at the declared interval, it reads the session's screen with the `screen`
+  reader (`query::screen::read`, ownership checks included), each read bounded by 10 s and the
+  request deadline. It reads only while the Claim is still this request's and the adapter reports
+  no turn bound to it (a binding it cannot read counts as one), and only on a kind whose
+  registration declares `background_screen_read`: tmux, Herdr, WezTerm and the Windows console,
+  not Terminal.app and iTerm2, whose reads are Apple events that can raise the Automation
+  prompt, nor Ghostty and Warp, which refuse screen reads. A screen the adapter recognizes, with
+  both conditions true again after the read, ends the wait with the adapter's error; the Claim,
+  the receipt and the status stay as they are. A failed or refused read and any other screen
+  change nothing. Each round of the wait looks for the result and the session's end first, so
+  a result published meanwhile is returned, and a read in progress delays neither the result
+  nor the deadline. `--detach`, `wait` and `result --wait` read records only and do not run it.
 - `created_unix_ms` of a receipt and of an event is optional only when a record is read,
   so that a damaged record can be reported with a reason. Every writer writes it, and no
   path may publish an event without it: the completion-journal validation rejects one.

@@ -182,10 +182,27 @@ impl Checks for RuntimeChecks {
     ) -> Result<()> {
         terminal::validate_terminal_send_budget(count, context.surface.kind, remaining)
     }
+    fn initial_wait(&self, provider: agent_bridge::FirstPartyCli) -> Option<InitialWait> {
+        super::provider::initial_wait_observation(provider).map(|observation| {
+            (
+                observation,
+                std::sync::Arc::new(super::query::screen::read) as _,
+            )
+        })
+    }
 }
+
+/// Reads a session's own screen (directory, session id, deadline) from another thread.
+pub(in crate::native) type ScreenReader =
+    std::sync::Arc<dyn Fn(&Path, &str, Instant) -> Result<String> + Send + Sync>;
+/// The provider's initial-wait observation and the screen reader it runs with.
+pub(in crate::native) type InitialWait = (super::provider::InitialWaitObservation, ScreenReader);
 
 // Injection points for external checks; the real Store and Claim remain in tests.
 pub(in crate::native) trait Checks {
+    /// What the waiting command observes while the provider's initial request is unbound
+    /// (`turn_run`); the screen reader runs on a thread of its own.
+    fn initial_wait(&self, provider: agent_bridge::FirstPartyCli) -> Option<InitialWait>;
     fn ready(&self, context: &DeliveryContext<'_>, delay: Duration) -> Result<()>;
     fn ownership(&self, context: &DeliveryContext<'_>) -> Result<()>;
     fn remaining(&self, context: &DeliveryContext<'_>) -> Result<Duration>;

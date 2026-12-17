@@ -139,6 +139,13 @@ pub(in crate::native) fn run(request: ScreenRequest) -> Result<()> {
     }
 }
 
+/// The same observation for a command in this process that waits on the session (the
+/// initial-wait observation), within `deadline`: the screen's text, or why it was not read.
+pub(in crate::native) fn read(directory: &Path, id: &str, deadline: Instant) -> Result<String> {
+    let requested = deadline.saturating_duration_since(Instant::now());
+    observe(directory, id, deadline, requested, &Installed).map(|screen| screen.text)
+}
+
 fn value(id: &str, screen: &Screen) -> Value {
     envelope::ok(serde_json::Map::from_iter([
         ("session".into(), json!(id)),

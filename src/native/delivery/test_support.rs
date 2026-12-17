@@ -89,8 +89,19 @@ pub(in crate::native) struct Check {
     pub(in crate::native) calls: Calls,
     pub(in crate::native) fail: &'static str,
     pub(in crate::native) before_begin: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// The first look, the interval and the screen of the initial-wait observation; none by
+    /// default.
+    pub(in crate::native) initial_wait: RefCell<Option<(Duration, Duration, ScreenReader)>>,
 }
 impl Checks for Check {
+    /// The provider's own declaration with this fixture's times and screen.
+    fn initial_wait(&self, provider: agent_bridge::FirstPartyCli) -> Option<InitialWait> {
+        let (after, every, reader) = self.initial_wait.borrow().clone()?;
+        let mut observation = super::super::provider::initial_wait_observation(provider)?;
+        observation.after = after;
+        observation.every = every;
+        Some((observation, reader))
+    }
     fn ready(&self, _: &DeliveryContext<'_>, _: Duration) -> Result<()> {
         self.calls.borrow_mut().push("ready");
         Ok(())
@@ -176,6 +187,7 @@ impl Fixture {
                 calls,
                 fail: "",
                 before_begin: RefCell::new(None),
+                initial_wait: RefCell::new(None),
             },
         }
     }

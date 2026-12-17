@@ -9,9 +9,9 @@ pub(super) fn contains_hook_review_label(screen: &str) -> bool {
 }
 
 // Codex's sign-in menu, as 0.178.0 draws it before any composer when it has no usable login
-// (2026-12-17, Windows, an empty CODEX_HOME). `> ` marks the selected option, not a composer.
+// (2026-12-17, Windows and Linux; 0.175.0 on macOS the same; an empty CODEX_HOME). `> ` marks the selected option, not a composer.
 // Both first options and the key hint must be rows of their own.
-pub(super) fn is_sign_in_menu(screen: &str) -> bool {
+pub(in crate::native::provider::codex) fn is_sign_in_menu(screen: &str) -> bool {
     let has = |label: &str| {
         screen
             .lines()

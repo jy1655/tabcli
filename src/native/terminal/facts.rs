@@ -110,6 +110,10 @@ pub(in crate::native) struct Registration {
     pub(in crate::native::terminal) directory_admission: Option<DirectoryAdmission>,
     pub(in crate::native) close_evidence: CloseEvidenceChoice,
     pub(in crate::native) screen_read_refusal: Option<&'static str>,
+    /// Whether a screen read reaches this kind without anything a person sees, a permission
+    /// prompt or another effect, so that TAB may read it without a person asking (the
+    /// waiting `ask`'s initial-wait observation). The `screen` command does not consult it.
+    pub(in crate::native) background_screen_read: bool,
     pub(in crate::native) guarded_input_refusal: Option<&'static str>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(in crate::native) binding: Option<BindingFacts>,
@@ -225,6 +229,7 @@ mod tests {
             }
             if registration.screen_read_refusal.is_some() {
                 assert!(registration.guarded_input_refusal.is_some(), "{kind:?}");
+                assert!(!registration.background_screen_read, "{kind:?}");
             }
         }
         let host_commands: std::collections::BTreeSet<_> = KINDS

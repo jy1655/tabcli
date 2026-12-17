@@ -31,6 +31,8 @@ pub(in crate::native) const REGISTRATION: Registration = Registration {
     close_evidence: CloseEvidenceChoice::PresenceOnly,
     // `terminal.read` with no history lines returns the visible screen only.
     screen_read_refusal: None,
+    // `terminal.read` on the core's socket shows nothing and asks for nothing.
+    background_screen_read: true,
     guarded_input_refusal: Some(
         "Herdr cannot compare the screen and send a key in one call; answer the dialog in its terminal",
     ),

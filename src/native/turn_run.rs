@@ -113,6 +113,9 @@ pub(super) fn run_with(
     let claim_token = claim.token().to_owned();
     let receipt = claim.receipt().clone();
     report.addressed(facts.id.to_owned(), receipt.request_id.clone());
+    // Only an initial prompt that travels as a launch argument counts as sent with no screen
+    // check before it.
+    let launch_argument = transport.facts().readiness == delivery::Readiness::LaunchArgument;
     let delivered = delivery::deliver(
         claim,
         turn,
@@ -144,13 +147,28 @@ pub(super) fn run_with(
         );
     }
 
-    let event = turn::wait(
+    // Only a waiting caller can be told; the detached result above has returned.
+    let watch = (launch_argument && facts.surface.kind.registration().background_screen_read)
+        .then(|| checks.initial_wait(facts.provider))
+        .flatten()
+        .map(|(observation, read)| {
+            InitialWaitWatch::start(
+                observation,
+                read,
+                facts.directory,
+                facts.id,
+                &claim_token,
+                timing.deadline,
+            )
+        });
+    let event = turn::wait_or_end(
         &Store::open_unchecked(facts.directory),
         *baseline,
         expected_turn_id.as_deref(),
         Some(&claim_token),
         timing.deadline,
         timing.requested,
+        &mut || watch.as_ref().and_then(InitialWaitWatch::stalled),
     )
     .with_context(|| {
         format!(
@@ -170,6 +188,62 @@ pub(super) fn run_with(
         &query::finished_question_presence(facts.directory, &receipt.request_id),
         extra,
     )
+}
+
+// As long as the `screen` command's own default limit.
+const SCREEN_READ_LIMIT: Duration = Duration::from_secs(10);
+
+/// The initial-wait observation on its own thread, so that no screen read delays a result
+/// or outlasts the request deadline. It reads the session's screen only while the Claim is
+/// still current and has no turn bound to it, before the request deadline, and reports at
+/// most one stalled screen, after it has checked both again. A read that fails, or a screen
+/// the provider does not recognize, changes nothing.
+struct InitialWaitWatch {
+    stalled: std::sync::mpsc::Receiver<&'static str>,
+}
+
+impl InitialWaitWatch {
+    fn start(
+        observation: provider::InitialWaitObservation,
+        read: delivery::ScreenReader,
+        directory: &Path,
+        id: &str,
+        claim_token: &str,
+        deadline: Instant,
+    ) -> Self {
+        let (sender, stalled) = std::sync::mpsc::channel();
+        let (directory, id, token) = (directory.to_owned(), id.to_owned(), claim_token.to_owned());
+        let records = directory.clone();
+        let unbound = move || {
+            let reader = crate::native::session::Reader::open_unchecked(&records);
+            turn::current_claim_token(&reader)
+                .is_ok_and(|current| current.is_some_and(|current| current.trim() == token))
+                && matches!((observation.bound)(&reader, &token), Ok(false))
+        };
+        let mut look = Instant::now() + observation.after;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(look.saturating_duration_since(Instant::now()));
+                if look >= deadline || !unbound() {
+                    return;
+                }
+                let began = Instant::now();
+                let screen = read(&directory, &id, deadline.min(began + SCREEN_READ_LIMIT));
+                if let Some(message) = screen.ok().as_deref().and_then(observation.stalled)
+                    && unbound()
+                {
+                    let _ = sender.send(message);
+                    return;
+                }
+                look = began + observation.every;
+            }
+        });
+        Self { stalled }
+    }
+
+    fn stalled(&self) -> Option<anyhow::Error> {
+        self.stalled.try_recv().ok().map(anyhow::Error::msg)
+    }
 }
 
 pub(super) fn emit_session_result_with(
