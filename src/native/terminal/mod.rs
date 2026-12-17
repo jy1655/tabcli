@@ -70,7 +70,10 @@ mod shell_environment_wire;
 #[path = "macos/shell_environment/budget.rs"]
 pub(in crate::native) mod shell_environment_budget;
 // Compiled into every test build so its refusal is tested on every CI target.
-#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    test
+))]
 #[cfg_attr(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     allow(dead_code)
@@ -338,7 +341,10 @@ pub(super) struct WindowsProcessIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code)
+)]
 pub(super) enum CloseOutcome {
     Closed,
     Missing,
@@ -399,7 +405,7 @@ impl TerminalSendFailure {
     }
 
     #[cfg_attr(
-        not(any(target_os = "windows", target_os = "macos", test)),
+        not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
         allow(dead_code)
     )]
     pub(super) fn delivery_uncertain(error: anyhow::Error) -> Self {

@@ -265,6 +265,7 @@ on run argv
     set wantedWindowId to item 3 of argv
     set promptPath to item 4 of argv
     set promptText to read (POSIX file promptPath) as «class utf8»
+    if application "Ghostty" is not running then error "TAB Ghostty send: not running"
     tell application "Ghostty"
         try
             set targetWindow to first window whose id is wantedWindowId
@@ -2416,6 +2417,33 @@ end mockStartOf
         ] {
             assert!(!FOREGROUND_SCRIPT.contains(forbidden), "{forbidden}");
         }
+    }
+    // Ghostty quit after the send's ownership proof: the send stops before its first Apple
+    // Event, which would start Ghostty. Only the launch's scripts may start it.
+    #[test]
+    fn the_send_script_never_starts_a_stopped_ghostty() {
+        let prompt = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(prompt.path(), "hello").unwrap();
+        let script = SEND_FILE_SCRIPT
+            .replace("application \"Ghostty\" is not running", "not mockRunning")
+            .replace(
+                "tell application \"Ghostty\"",
+                "log \"launched Ghostty\"\n    tell me",
+            )
+            .replace("input text promptText to", "log promptText & ")
+            .replace("send key \"enter\" to targetTerminal", "log \"enter\"");
+        assert!(!script.contains("application \"Ghostty\""), "{script}");
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(format!("property mockRunning : false\n{script}"))
+            .args(["terminal-1", "tab-1", "window-1"])
+            .arg(prompt.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("TAB Ghostty send: not running"), "{stderr}");
+        assert!(!stderr.contains("launched Ghostty"), "{stderr}");
     }
     #[test]
     fn scripts_use_shell_only_creation_and_never_activate_or_configure_provider_input() {

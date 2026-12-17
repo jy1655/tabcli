@@ -1910,6 +1910,53 @@ fn a_reply_sent_before_the_core_closed_its_end_is_read() {
     assert!(started.elapsed() >= Duration::from_millis(100));
 }
 
+// A request written after the core closed its end reaches nothing: it is unsent, and the
+// error says the core stopped reading. A write that set a send timeout first was refused by
+// macOS with EINVAL there, and the error read "Invalid argument (os error 22)" (Linux: "Broken
+// pipe"). A core that stays open and reads nothing still ends the write at its deadline.
+#[cfg(unix)]
+#[test]
+fn a_request_to_a_core_that_closed_its_end_is_unsent() {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    let (tab, core) = UnixStream::pair().unwrap();
+    drop(core);
+    let mut framed = Framed::new(tab);
+    let error = framed
+        .exchange_for_test(TestRequest::Get, json!({}), later())
+        .unwrap_err();
+    let CallError::NotSent(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(error_text(&error), "the Herdr Core stopped reading");
+    let (mut tab, core) = UnixStream::pair().unwrap();
+    let (sender, outcome) = std::sync::mpsc::channel();
+    let writer = thread::spawn(move || {
+        let bytes = vec![b'x'; 64 * 1024];
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(100);
+        let result = loop {
+            match super::Stream::write_before(&mut tab, &bytes, deadline) {
+                Ok(0) => break Ok(()),
+                Ok(_) => {}
+                Err(error) => break Err(error.kind()),
+            }
+        };
+        let _ = sender.send((result, started.elapsed()));
+    });
+    // The core's end stays open, so a write that outlives its deadline would block for good.
+    let (result, elapsed) = outcome
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the write was still blocked ten seconds after its 100 ms deadline");
+    assert_eq!(result, Err(ErrorKind::TimedOut));
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(2),
+        "a 100 ms write returned after {elapsed:?}"
+    );
+    writer.join().unwrap();
+    drop(core);
+}
+
 // Sends one urgent (out-of-band) byte from the core's end. `false` where the system keeps no
 // out-of-band data on Unix stream sockets and refuses the send: macOS, and Linux before 5.15
 // or without CONFIG_AF_UNIX_OOB. Any other error fails the test.
@@ -1959,6 +2006,47 @@ fn a_read_ends_at_its_deadline_when_only_an_urgent_byte_is_queued() {
     );
     reader.join().unwrap();
     drop(core);
+}
+
+// A write waits for room for the whole time left before its deadline, and sends only while
+// time is left: room that the wait reports once the deadline has passed (poll rounds its
+// timeout up to whole milliseconds, and a wakeup can be late) sends nothing, and the write
+// times out. The clock is simulated; the socket test above covers what the kernels do.
+#[cfg(unix)]
+#[test]
+fn a_write_sends_only_while_time_is_left() {
+    use crate::native::clock::FakeClock;
+    use std::io::ErrorKind;
+    let ms = Duration::from_millis;
+    // One write with a 10 ms deadline whose wait reports room at `room`: the outcome, the
+    // time each wait was given and the number of sends.
+    let write = |room: Duration| {
+        let start = Instant::now();
+        let mut clock = FakeClock::new(start);
+        let now = clock.shared();
+        let waits = RefCell::new(Vec::new());
+        let sends = std::cell::Cell::new(0);
+        let result = super::unix::wait_and_send(
+            &mut clock,
+            start + ms(10),
+            |up_to| {
+                waits.borrow_mut().push(up_to);
+                now.set(start + room);
+                Ok(true)
+            },
+            || {
+                sends.set(sends.get() + 1);
+                Ok(7)
+            },
+        );
+        (
+            result.map_err(|error| error.kind()),
+            waits.into_inner(),
+            sends.get(),
+        )
+    };
+    assert_eq!(write(ms(4)), (Ok(7), vec![ms(10)], 1));
+    assert_eq!(write(ms(11)), (Err(ErrorKind::TimedOut), vec![ms(10)], 0));
 }
 
 // After a receive that finds nothing, the read waits again at once for the time left before

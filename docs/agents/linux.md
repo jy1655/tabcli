@@ -5,6 +5,9 @@
   provider's version is admitted on Herdr, and tmux otherwise (the rule every OS shares).
   Elsewhere it defaults to tmux.
   tmux requires version 3.2+ on an absolute PATH entry and uses its canonical path.
+  It also requires `pidfd_open` (Linux 5.3+), which holds the server for every later
+  operation: where opening one on TAB's own process fails, the launch is refused before
+  tmux runs, and doctor reports tmux unavailable.
   WSL is not verified. The tmux server rules below apply only to tmux.
 - One server belongs to one managed session (owner's decision). Keep its socket at
   `<session directory>/tmux.sock`; refuse an existing path or a path of 108 bytes or more

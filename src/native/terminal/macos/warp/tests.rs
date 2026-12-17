@@ -53,6 +53,16 @@ use std::{cell::Cell, os::unix::process::CommandExt};
 
 use super::*;
 
+// The actions the fake endpoint offers: what TAB's production paths call, and no more.
+const OFFERED_ACTIONS: &[&str] = &[
+    "instance.inspect",
+    "window.list",
+    "tab.list",
+    "tab.inspect",
+    "tab.rename",
+    "tab.close",
+];
+
 struct FakeRunner {
     directory: PathBuf,
     attempt: String,
@@ -88,6 +98,8 @@ struct FakeRunner {
     no_window: bool,
     uri_new_window: bool,
     dispatch_uncertain: bool,
+    // How long the creating dispatch stalls, as a busy machine can.
+    dispatch_delay: Duration,
     // The fake follows pinned d5d23e: `launch` is always handled, `tab_config`
     // only with TabConfigs (uri/mod.rs:142, 153).
     tab_configs_enabled: bool,
@@ -134,6 +146,7 @@ impl FakeRunner {
             no_window: false,
             uri_new_window: false,
             dispatch_uncertain: false,
+            dispatch_delay: Duration::ZERO,
             tab_configs_enabled: true,
             launch_uri: false,
             created: false,
@@ -226,7 +239,7 @@ impl WarpRunner for FakeRunner {
                     return Ok(Self::error(code));
                 }
                 let instance = args.last().unwrap();
-                let actions = REQUIRED_ACTIONS
+                let actions = OFFERED_ACTIONS
                     .iter()
                     .filter(|name| !self.missing_action || **name != "tab.close")
                     .map(|name| json!({"name": name}))
@@ -400,18 +413,6 @@ impl WarpRunner for FakeRunner {
                     Self::error("stale_target")
                 }
             }
-            ["window", "inspect"] => {
-                if self.window_present {
-                    Self::json(json!({
-                        "action": "window.inspect",
-                        "window": {
-                            "window_id": if self.wrong_inspect_identity { "wrong-window" } else { "new-window" }
-                        }
-                    }))
-                } else {
-                    Self::error("missing_target")
-                }
-            }
             ["tab", "close"] => {
                 if let Some(code) = self.close_error {
                     if self.close_removes_tab {
@@ -445,6 +446,7 @@ impl WarpRunner for FakeRunner {
         attempt: &str,
         _deadline: Instant,
     ) -> Result<()> {
+        std::thread::sleep(self.dispatch_delay);
         let command = dispatch_command(client, uri);
         assert_eq!(command.get_program(), OsStr::new("/usr/bin/open"));
         assert_eq!(
@@ -1030,7 +1032,11 @@ fn unavailable_required_control_action_refuses_before_dispatch() {
         || Ok(()),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("tab.close"));
+    // Only what a production path calls is required.
+    assert!(
+        format!("{error:#}").contains("lacks required actions: tab.close"),
+        "{error:#}"
+    );
     assert!(!runner.dispatched);
     assert!(!directory.join(HOST_PLAN_FILE).exists());
     assert!(!directory.join(HOST_DECISION_FILE).exists());
@@ -1875,17 +1881,6 @@ fn inspect_responses_must_name_the_exact_recorded_targets() {
         .to_string()
         .contains("wrong exact target identity")
     );
-    assert!(
-        window_present_with(
-            &mut runner,
-            &client,
-            &session(),
-            Instant::now() + Duration::from_secs(1)
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("wrong exact target identity")
-    );
 }
 
 #[test]
@@ -2687,7 +2682,7 @@ fn mode_open_fixture(
         attempt,
         bound,
         force_new_window,
-        Duration::from_millis(450),
+        Duration::from_secs(3),
     )
 }
 
@@ -2782,10 +2777,16 @@ fn warp_r2_proof_wrong_identity_or_ack_never_binds_or_closes() {
         fs::create_dir(&directory).unwrap();
         let mut runner = FakeRunner::new(&directory, &attempt);
         runner.proof_reply = Some(code);
+        // An injected 500 ms dispatch delay reproduces the earlier assertion failure with the
+        // old 450 ms launch budget.
+        runner.dispatch_delay = Duration::from_millis(500);
         let bound = Cell::new(false);
         let error =
             proof_open_fixture(&mut runner, &client, &directory, &attempt, &bound).unwrap_err();
-        assert!(format!("{error:#}").contains("wrong exact target"));
+        assert!(
+            format!("{error:#}").contains("wrong exact target"),
+            "{error:#}"
+        );
         assert!(!bound.get() && !directory.join(CONTROL_FILE).exists());
         assert_eq!(runner.proof_calls, 1);
         assert!(
@@ -2824,8 +2825,17 @@ fn warp_r2_proof_ambiguous_removed_title_and_exhausted_reply_preserve_unproven_s
             _ => runner.proof_selector_error = Some(code),
         }
         let bound = Cell::new(false);
-        let error =
-            proof_open_fixture(&mut runner, &client, &directory, &attempt, &bound).unwrap_err();
+        // The "timeout" case spends the whole launch budget, so it is kept short.
+        let error = open_fixture_within(
+            &mut runner,
+            &client,
+            &directory,
+            &attempt,
+            &bound,
+            false,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("residual launch tab"));
         assert!(!bound.get() && !directory.join(CONTROL_FILE).exists());
         assert!(runner.proof_calls <= 3);

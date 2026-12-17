@@ -41,6 +41,8 @@ fn close_observation_keeps_procfs_birth_separate_from_pidfd_exit() {
 enum Reply {
     Out(&'static str),
     Failed(&'static str),
+    /// The server ends during the call, and the client fails with this error.
+    ServerEnded(&'static str),
     NotStarted,
 }
 
@@ -76,6 +78,8 @@ struct Fake {
     exists_from: Cell<Option<usize>>,
     exists_calls: Cell<usize>,
     server: Rc<ServerState>,
+    /// The error of opening a pidfd on this process, as a kernel without `pidfd_open` gives.
+    pidfd: Cell<Option<i32>>,
 }
 
 impl Fake {
@@ -92,6 +96,7 @@ impl Fake {
             exists_from: Cell::new(None),
             exists_calls: Cell::new(0),
             server,
+            pidfd: Cell::new(None),
         }
     }
     fn reply(self, command: &'static str, reply: Reply) -> Self {
@@ -140,6 +145,10 @@ impl Host for Fake {
         match reply {
             Reply::Out(stdout) => Ok(output(0, stdout, "")),
             Reply::Failed(stderr) => Ok(output(1, "", stderr)),
+            Reply::ServerEnded(stderr) => {
+                self.server.exited.set(true);
+                Ok(output(1, "", stderr))
+            }
             Reply::NotStarted => Err(CommandOutputFailure::not_started(anyhow!(
                 "tmux could not start"
             ))),
@@ -151,6 +160,11 @@ impl Host for Fake {
     }
     fn birth(&self, pid: u32) -> Result<Option<LinuxBirth>> {
         Ok(self.births.borrow().get(&pid).copied().flatten())
+    }
+    fn open_own_pidfd(&self) -> std::io::Result<()> {
+        self.pidfd
+            .get()
+            .map_or(Ok(()), |code| Err(std::io::Error::from_raw_os_error(code)))
     }
     fn server(&self, pid: u32, birth: LinuxBirth) -> Result<Option<Box<dyn Server>>> {
         if self.birth(pid)? != Some(birth) {
@@ -296,6 +310,26 @@ fn creation_refuses_an_older_tmux_before_starting_a_server() {
         "tmux 3.1c is older than tmux 3.2, which managed sessions require"
     );
     assert_eq!(host.commands().len(), 1);
+}
+
+// Every operation after creation, close included, holds the server through a pidfd. Where the
+// kernel has no pidfd_open (before Linux 5.3), a started server could be neither used nor
+// ended, so the launch is refused before tmux runs.
+#[test]
+fn creation_refuses_before_any_tmux_call_without_pidfd_open() {
+    let host = Fake::new();
+    host.pidfd.set(Some(libc::ENOSYS));
+    let error = created(&host).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.starts_with("tmux sessions need pidfd_open (Linux 5.3 or later)"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&std::io::Error::from_raw_os_error(libc::ENOSYS).to_string()),
+        "{text}"
+    );
+    assert!(host.commands().is_empty());
 }
 
 #[test]
@@ -475,6 +509,17 @@ fn presence_is_absence_only_when_the_recorded_server_incarnation_is_gone() {
     // A live recorded server whose socket refuses is an error, never absence.
     let host = Fake::new().reply("list-panes", Reply::Failed("no server running on /state"));
     assert!(surface_present(&host, &handle(), Duration::from_secs(1)).is_err());
+    // A server that ends by itself during the listing (its last pane ended) is absent, and the
+    // operations that need the pane report the server gone.
+    let ended = || {
+        Fake::new().reply(
+            "list-panes",
+            Reply::ServerEnded("no server running on /state"),
+        )
+    };
+    assert!(!surface_present(&ended(), &handle(), Duration::from_secs(1)).unwrap());
+    let error = verify_session(&ended(), &handle(), Some(Duration::from_secs(1))).unwrap_err();
+    assert_eq!(error.to_string(), "the tmux server of this session is gone");
     // Another server answering at the socket, or the pane moved: errors.
     for listing in [
         "4343\t$0\t@0\t%0\t/dev/pts/9\n",
@@ -779,6 +824,9 @@ impl Host for RealTmux {
     }
     fn birth(&self, pid: u32) -> Result<Option<LinuxBirth>> {
         Installed.birth(pid)
+    }
+    fn open_own_pidfd(&self) -> std::io::Result<()> {
+        Installed.open_own_pidfd()
     }
     fn server(&self, pid: u32, birth: LinuxBirth) -> Result<Option<Box<dyn Server>>> {
         Installed.server(pid, birth)

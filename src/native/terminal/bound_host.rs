@@ -157,6 +157,7 @@ pub(in crate::native::terminal) struct HostAccount {
 
 impl HostAccount {
     /// This process's account.
+    #[cfg(any(windows, test))]
     pub(in crate::native::terminal) fn current() -> Result<Self> {
         #[cfg(unix)]
         return Ok(Self {
@@ -181,6 +182,7 @@ impl HostAccount {
     }
 
     /// Whether the two accounts give their files the same owners.
+    #[cfg(any(windows, test))]
     pub(in crate::native::terminal) fn same(&self, other: &Self) -> bool {
         #[cfg(unix)]
         return self.uid == other.uid;
@@ -284,11 +286,12 @@ fn inconclusive(refusal: &anyhow::Error) -> bool {
 
 /// The same check for a host that a running core starts as its own program, judged for
 /// `core`, the account of the process serving the connection that will create the terminal,
-/// or, when that connection could not name it, only for what needs no account. When this
-/// process's own account would be admitted, the refusal also says how the two accounts
-/// differ: on Windows an elevated TAB normally gives its files the Administrators group as
+/// or, when that connection could not name it, only for what needs no account. On Windows,
+/// when this process's own account would be admitted, the refusal also says how the two
+/// accounts differ: an elevated TAB normally gives its files the Administrators group as
 /// owner, which the launch host of a core that is not elevated refuses (observed 2026-11-26,
-/// hc 0.1.21).
+/// hc 0.1.21). On macOS and Linux the connection already required the core to run as this
+/// process's uid, so the accounts never differ.
 pub(in crate::native::terminal) fn refuse_before_core_launch(
     directory: &Path,
     kind: TerminalKind,
@@ -304,6 +307,9 @@ pub(in crate::native::terminal) fn refuse_before_core_launch(
     if inconclusive(&refusal) {
         return Ok(());
     }
+    #[cfg(unix)]
+    let advice = None;
+    #[cfg(windows)]
     let advice = core.and_then(|core| {
         HostAccount::current()
             .ok()
@@ -329,14 +335,6 @@ fn would_refuse(
         message.push_str(&advice);
     }
     anyhow::Error::new(super::DirectoryRefusal::new(spec.name, message))
-}
-
-#[cfg(unix)]
-fn account_advice(name: &str, own: &HostAccount, core: &HostAccount) -> String {
-    format!(
-        "TAB runs as uid {} and the {name} Core as uid {}; run TAB as the core's user",
-        own.uid, core.uid
-    )
 }
 
 #[cfg(windows)]

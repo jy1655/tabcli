@@ -8,6 +8,25 @@ use std::{
     time::Instant,
 };
 
+/// Opens and closes a pidfd on this process: whether this system offers `pidfd_open`, which
+/// Linux added in 5.3.
+pub(in crate::native) fn open_own() -> std::io::Result<()> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    drop(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    Ok(())
+}
+
+/// Why tmux cannot be used where `open_own` failed: every operation after creation, close
+/// included, holds the server through a pidfd.
+pub(in crate::native) fn tmux_unsupported(error: std::io::Error) -> anyhow::Error {
+    anyhow::Error::new(error).context(
+        "tmux sessions need pidfd_open (Linux 5.3 or later) to observe and end their server, and this system refused it",
+    )
+}
+
 pub(in crate::native) struct VerifiedPidfd(OwnedFd);
 impl VerifiedPidfd {
     /// None proves the recorded incarnation absent (exit, reuse or another boot).

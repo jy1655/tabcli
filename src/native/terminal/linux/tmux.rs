@@ -94,6 +94,8 @@ pub(super) trait Host {
     fn creation_floor(&self) -> Result<LinuxBirth>;
     /// The birth of the process that holds this PID now; `None` when no process does.
     fn birth(&self, pid: u32) -> Result<Option<LinuxBirth>>;
+    /// Opens and closes a pidfd on this process (`pidfd::open_own`).
+    fn open_own_pidfd(&self) -> std::io::Result<()>;
     /// The recorded incarnation, held so that it can be signalled; `None` when it is gone.
     fn server(&self, pid: u32, birth: LinuxBirth) -> Result<Option<Box<dyn Server>>>;
     /// Whether anything exists at this path (a symlink is not followed).
@@ -150,6 +152,9 @@ impl Host for Installed {
     }
     fn birth(&self, pid: u32) -> Result<Option<LinuxBirth>> {
         process_birth(pid)
+    }
+    fn open_own_pidfd(&self) -> std::io::Result<()> {
+        super::pidfd::open_own()
     }
     fn server(&self, pid: u32, birth: LinuxBirth) -> Result<Option<Box<dyn Server>>> {
         Ok(VerifiedPidfd::open(pid, birth)?.map(|pidfd| Box::new(pidfd) as Box<dyn Server>))
@@ -430,8 +435,12 @@ fn listed_pane(host: &dyn Host, target: &Target<'_>, deadline: Instant) -> Resul
 
 fn require_pane(host: &dyn Host, target: &Target<'_>, deadline: Instant) -> Result<Pane> {
     target.require_server(host)?;
-    listed_pane(host, target, deadline)?
-        .with_context(|| format!("tmux pane {} of this session is gone", target.pane))
+    let listed = listed_pane(host, target, deadline);
+    // A server that ended during the listing is reported gone, not as the failed client.
+    if listed.is_err() {
+        target.require_server(host)?;
+    }
+    listed?.with_context(|| format!("tmux pane {} of this session is gone", target.pane))
 }
 
 /// The pane program: this TAB executable's tmux host, given the session directory and the launch
@@ -466,6 +475,9 @@ fn create(
     if host.path_exists(&socket)? {
         bail!("refusing to start tmux: {socket_text} already exists");
     }
+    // Without a pidfd the server could be started but never observed or ended.
+    host.open_own_pidfd()
+        .map_err(super::pidfd::tmux_unsupported)?;
     require_version(host, &socket, deadline)?;
     let program = host_program(&host.bridge_executable()?, directory, command);
     let mut arguments: Vec<&OsStr> = [
@@ -764,7 +776,13 @@ pub(super) fn surface_present(
     if !target.server_live(host)? {
         return Ok(false);
     }
-    Ok(listed_pane(host, &target, deadline)?.is_some())
+    match listed_pane(host, &target, deadline) {
+        Ok(pane) => Ok(pane.is_some()),
+        // A server ends by itself when its last pane ends, also between the check above and
+        // the listing: absence comes from the held incarnation, never from the failed client.
+        Err(_) if !target.server_live(host)? => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// The visible rows of the pane: what the application drew, also while a viewer scrolls in
