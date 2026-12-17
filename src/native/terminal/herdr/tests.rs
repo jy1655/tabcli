@@ -2008,6 +2008,47 @@ fn a_read_ends_at_its_deadline_when_only_an_urgent_byte_is_queued() {
     drop(core);
 }
 
+// A write waits for room for the whole time left before its deadline, and sends only while
+// time is left: room that the wait reports once the deadline has passed (poll rounds its
+// timeout up to whole milliseconds, and a wakeup can be late) sends nothing, and the write
+// times out. The clock is simulated; the socket test above covers what the kernels do.
+#[cfg(unix)]
+#[test]
+fn a_write_sends_only_while_time_is_left() {
+    use crate::native::clock::FakeClock;
+    use std::io::ErrorKind;
+    let ms = Duration::from_millis;
+    // One write with a 10 ms deadline whose wait reports room at `room`: the outcome, the
+    // time each wait was given and the number of sends.
+    let write = |room: Duration| {
+        let start = Instant::now();
+        let mut clock = FakeClock::new(start);
+        let now = clock.shared();
+        let waits = RefCell::new(Vec::new());
+        let sends = std::cell::Cell::new(0);
+        let result = super::unix::wait_and_send(
+            &mut clock,
+            start + ms(10),
+            |up_to| {
+                waits.borrow_mut().push(up_to);
+                now.set(start + room);
+                Ok(true)
+            },
+            || {
+                sends.set(sends.get() + 1);
+                Ok(7)
+            },
+        );
+        (
+            result.map_err(|error| error.kind()),
+            waits.into_inner(),
+            sends.get(),
+        )
+    };
+    assert_eq!(write(ms(4)), (Ok(7), vec![ms(10)], 1));
+    assert_eq!(write(ms(11)), (Err(ErrorKind::TimedOut), vec![ms(10)], 0));
+}
+
 // After a receive that finds nothing, the read waits again at once for the time left before
 // its original deadline, so that a reply the core sends while time is left is read. The clock
 // is simulated and the read's two steps are scripted on it; the socket tests above cover what

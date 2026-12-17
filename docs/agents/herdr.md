@@ -41,8 +41,9 @@
   Unix socket a read or write waits with `poll`, never a socket timeout: macOS refuses one
   (EINVAL) once the core has closed its end, which lost a reply already received (2026-11-26).
   It then receives or sends without blocking and, with nothing done, waits again until the
-  deadline: Linux reports a queue holding only an urgent byte as readable. A send to a core
-  that has closed its end is a request the core stopped reading, unsent.
+  deadline: Linux reports a queue holding only an urgent byte as readable. If the core closes
+  its end, TAB reports that it stopped reading and treats the request as unsent only if no
+  bytes were written. A write sends nothing once its deadline has passed.
 - `terminal.run` gets argv `[tabcli, native-herdr-host, <session directory>,
   --launch-command, <script>]`, `no_notify`, `keep: false`, `rm: false`, the
   labels `tabcli-session` and a random `tabcli-launch`, and a random local name
