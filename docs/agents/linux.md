@@ -39,7 +39,7 @@
   failure is not sent; after it starts, failure is uncertain and never replayed. Viewer copy
   mode must not redirect input. `screen` captures visible application rows, not viewer scrollback.
 - Never answer a dialog: tmux cannot compare the screen and send a key in one call. A
-  Claude/Agy trust-dialog refusal keeps the pane for the user to attach and answer; the
+  Claude trust-dialog refusal keeps the pane for the user to attach and answer; the
   stopped session still needs explicit close. Neither consent nor bypass permits a key here.
 - Explicit close sends SIGTERM through the pidfd verified against recorded birth, ends the
   whole session server (including user-added windows). Never unlink the socket: no check can

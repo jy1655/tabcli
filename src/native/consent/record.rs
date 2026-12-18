@@ -46,7 +46,6 @@ const INHERITED_DETAIL: &str = "The workspace is a verified linked git worktree,
 
 pub(super) const SESSION_FILE: &str = "workspace-consent.json";
 
-pub(super) const LAUNCH_OPTION_UNAVAILABLE: &str = "launch-option-unavailable";
 pub(super) const RESPONSE_PENDING: &str = "workspace-dialog-response-pending";
 pub(super) const RESPONSE_CONFIRMED: &str = "provider-workspace-dialog";
 
@@ -57,7 +56,6 @@ pub(super) enum Applied<'a> {
         provider: FirstPartyCli,
         marker: &'a str,
     },
-    OptionUnavailable,
     DialogPending,
     DialogConfirmed,
     Unknown(&'a str),
@@ -67,7 +65,6 @@ impl<'a> Applied<'a> {
     pub(super) fn from_marker(marker: Option<&'a str>) -> Self {
         match marker {
             None => Self::Absent,
-            Some(LAUNCH_OPTION_UNAVAILABLE) => Self::OptionUnavailable,
             Some(RESPONSE_PENDING) => Self::DialogPending,
             Some(RESPONSE_CONFIRMED) => Self::DialogConfirmed,
             Some(marker) => match provider::launch_option_provider(marker) {
@@ -786,6 +783,8 @@ fn command_workspace(assessment: &Assessment, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
+// A test's way to put an applied value into the session record.
+#[cfg(test)]
 pub(in crate::native) fn applied(directory: &Path, method: &str) -> Result<()> {
     with_session_record(directory, None, |path, mut assessment| {
         assessment.applied = Some(method.to_owned());
@@ -806,28 +805,13 @@ impl std::fmt::Display for RecordDeadlinePassed {
 
 impl std::error::Error for RecordDeadlinePassed {}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DialogResponseBase {
-    Absent,
-    OptionUnavailable,
-}
-
-impl DialogResponseBase {
-    fn marker(self) -> Option<&'static str> {
-        match self {
-            Self::Absent => None,
-            Self::OptionUnavailable => Some(LAUNCH_OPTION_UNAVAILABLE),
-        }
-    }
-}
-
+// The response starts only from a record that holds no applied value.
 pub(super) fn begin_dialog_response(
     directory: &Path,
-    base: DialogResponseBase,
     deadline: Instant,
     now: impl FnMut() -> Instant,
 ) -> Result<bool> {
-    transition(directory, base.marker(), RESPONSE_PENDING, deadline, now)
+    transition(directory, None, RESPONSE_PENDING, deadline, now)
 }
 
 pub(super) fn confirm_dialog_response(
@@ -873,47 +857,30 @@ fn transition(
 /// What a restore found in the session record's applied value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Restore {
-    /// It held `pending`, and now holds the assessed value.
+    /// It held `pending`, and now holds no applied value.
     Restored,
-    /// It already held the assessed value.
+    /// It already held no applied value.
     Assessed,
     /// Another writer changed it; its value is kept.
     ChangedBy(Option<String>),
 }
 
-/// Returns the pending response to the marker for `base`, under the record's lock taken by
+/// Returns the pending response to no applied value, under the record's lock taken by
 /// `deadline` (at least one attempt, also after the deadline: a cleanup, not a commit), and says
 /// what it found.
-pub(super) fn restore_dialog_response(
-    directory: &Path,
-    base: DialogResponseBase,
-    deadline: Instant,
-) -> Result<Restore> {
-    let assessed = base.marker();
+pub(super) fn restore_dialog_response(directory: &Path, deadline: Instant) -> Result<Restore> {
     with_session_record(directory, Some(deadline), |path, mut assessment| {
         let found = assessment.applied.clone();
-        if found.as_deref() == assessed {
+        if found.is_none() {
             return Ok(Restore::Assessed);
         }
         if found.as_deref() != Some(RESPONSE_PENDING) {
             return Ok(Restore::ChangedBy(found));
         }
-        assessment.applied = assessed.map(str::to_owned);
+        assessment.applied = None;
         RecordStore::at(path).write_json(&assessment)?;
         Ok(Restore::Restored)
     })
-}
-
-/// Records the positive identification of a provider older than its launch option.
-pub(in crate::native) fn option_unavailable(directory: &Path) -> Result<()> {
-    let path = Reader::open_unchecked(directory)
-        .private(SESSION_FILE)
-        .path()
-        .to_owned();
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => applied(directory, LAUNCH_OPTION_UNAVAILABLE),
-    }
 }
 
 /// A missing Record is absent. A read or decode failure is an error.
@@ -1021,7 +988,10 @@ mod tests {
             );
         }
         for (marker, applied) in [
-            ("launch-option-unavailable", Applied::OptionUnavailable),
+            (
+                "launch-option-unavailable",
+                Applied::Unknown("launch-option-unavailable"),
+            ),
             ("workspace-dialog-response-pending", Applied::DialogPending),
             ("provider-workspace-dialog", Applied::DialogConfirmed),
             (

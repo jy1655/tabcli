@@ -51,9 +51,10 @@ fn supported_cli_versions_use_a_minimum_not_an_exact_pin() {
     assert!(cli_version_is_supported(FirstPartyCli::Claude, "2.2.0 (Claude Code)").unwrap());
     assert!(!cli_version_is_supported(FirstPartyCli::Claude, "2.1.233 (Claude Code)").unwrap());
 
-    assert!(cli_version_is_supported(FirstPartyCli::Agy, "agy 1.1.12").unwrap());
-    assert!(cli_version_is_supported(FirstPartyCli::Agy, "agy 1.2.0").unwrap());
-    assert!(!cli_version_is_supported(FirstPartyCli::Agy, "agy 1.1.11").unwrap());
+    assert!(cli_version_is_supported(FirstPartyCli::Agy, "agy 1.5.17").unwrap());
+    assert!(cli_version_is_supported(FirstPartyCli::Agy, "agy 1.6.0").unwrap());
+    assert!(!cli_version_is_supported(FirstPartyCli::Agy, "agy 1.5.16").unwrap());
+    assert!(!cli_version_is_supported(FirstPartyCli::Agy, "agy 1.5.17-rc.1").unwrap());
 
     assert!(cli_version_is_supported(FirstPartyCli::Pi, "0.84.1").unwrap());
     assert!(cli_version_is_supported(FirstPartyCli::Pi, "pi 0.85.0").unwrap());
@@ -97,7 +98,7 @@ fn claude_public_version_admission_accepts_stable_floor_and_newer() {
 fn other_providers_keep_accepting_prereleases_above_their_minimum() {
     for (provider, version) in [
         (FirstPartyCli::Codex, "codex-cli 0.148.0-beta.1"),
-        (FirstPartyCli::Agy, "agy 1.2.0-beta.1"),
+        (FirstPartyCli::Agy, "agy 1.5.18-beta.1"),
         (FirstPartyCli::Pi, "pi 0.85.0-beta.1"),
     ] {
         assert!(

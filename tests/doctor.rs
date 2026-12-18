@@ -62,7 +62,7 @@ impl Fixture {
         let version = match provider {
             "codex" => "0.153.2",
             "claude" => "2.1.280",
-            "agy" => "1.1.12",
+            "agy" => "1.5.17",
             _ => "0.84.1",
         };
         let mut manifest = manifest(
@@ -1257,32 +1257,32 @@ fn version_probe_preserves_text_classification_and_scope() {
     for (status, stdout, stderr, availability, reason, expected) in [
         (
             0,
-            "agy 1.1.12",
-            "agy 1.1.11",
+            "agy 1.5.17",
+            "agy 1.5.16",
             "available",
             "version_supported",
-            Some("agy 1.1.12"),
+            Some("agy 1.5.17"),
         ),
         (
             0,
             " \t\n",
-            "agy 1.1.12",
+            "agy 1.5.17",
             "available",
             "version_supported",
-            Some("agy 1.1.12"),
+            Some("agy 1.5.17"),
         ),
         (
             0,
-            "agy 1.1.11",
-            "agy 1.1.12",
+            "agy 1.5.16",
+            "agy 1.5.17",
             "unavailable",
             "version_unsupported",
-            Some("agy 1.1.11"),
+            Some("agy 1.5.16"),
         ),
         (
             0,
             "development build",
-            "agy 1.1.12",
+            "agy 1.5.17",
             "unknown",
             "version_unrecognized",
             Some("development build"),
@@ -1297,7 +1297,7 @@ fn version_probe_preserves_text_classification_and_scope() {
         ),
         (
             7,
-            "agy 1.1.12",
+            "agy 1.5.17",
             "failed",
             "unknown",
             "version_probe_failed",
@@ -1320,7 +1320,7 @@ fn version_probe_preserves_text_classification_and_scope() {
             assert_eq!(version["evidence"]["current_version"], expected);
             assert_eq!(
                 version["detail"],
-                "Current CLI version; required minimum 1.1.12"
+                "Current CLI version; required minimum 1.5.17"
             );
             assert_eq!(
                 version["next_action"],
@@ -2092,7 +2092,7 @@ fn provider_executable_rows_keep_each_path_resolution_outcome() {
 fn provider_version_rows_keep_each_probe_outcome() {
     use std::os::unix::fs::PermissionsExt;
     const READ: (&str, &str) = (
-        "Current CLI version; required minimum 1.1.12",
+        "Current CLI version; required minimum 1.5.17",
         "CLI version is only one gate; inspect the provider-specific checks.",
     );
     const FAILED_NEXT: &str =
@@ -2102,22 +2102,22 @@ fn provider_version_rows_keep_each_probe_outcome() {
     let oversized = "dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\000' a";
     for (body, availability, reason, detail, next_action, evidence, scope) in [
         (
-            "printf 'agy 1.1.12\\n'",
+            "printf 'agy 1.5.17\\n'",
             "available",
             "version_supported",
             READ.0.to_owned(),
             READ.1,
-            json!({"current_version": "agy 1.1.12"}),
-            json!("agy 1.1.12"),
+            json!({"current_version": "agy 1.5.17"}),
+            json!("agy 1.5.17"),
         ),
         (
-            "printf 'agy 1.1.11\\n'",
+            "printf 'agy 1.5.16\\n'",
             "unavailable",
             "version_unsupported",
             READ.0.to_owned(),
             READ.1,
-            json!({"current_version": "agy 1.1.11"}),
-            json!("agy 1.1.11"),
+            json!({"current_version": "agy 1.5.16"}),
+            json!("agy 1.5.16"),
         ),
         (
             "printf 'development build\\n'",
@@ -2129,7 +2129,7 @@ fn provider_version_rows_keep_each_probe_outcome() {
             json!("development build"),
         ),
         (
-            "printf 'agy 1.1.12\\n'; exit 3",
+            "printf 'agy 1.5.17\\n'; exit 3",
             "unknown",
             "version_probe_failed",
             "Version probe exited with exit status: 3".to_owned(),
@@ -2186,7 +2186,7 @@ fn provider_version_rows_keep_each_probe_outcome() {
             "probe_not_requested",
             PROBE_NOT_REQUESTED.0,
             PROBE_NOT_REQUESTED.1,
-            json!({"minimum_version": "1.1.12"}),
+            json!({"minimum_version": "1.5.17"}),
         )
     );
     assert!(value["scope"]["current_version"].is_null());

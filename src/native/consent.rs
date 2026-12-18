@@ -19,7 +19,7 @@ pub(in crate::native) use launch_dialog::{
 };
 pub(in crate::native) use record::{
     Assessment, ConsentState, SessionConsentObservation, apply_option, assess,
-    check_command_workspace, observe, option_unavailable, record, run,
+    check_command_workspace, observe, record, run,
 };
 #[cfg(test)]
 pub(in crate::native) use record::{after_main_identified, applied, prepare, prepare_at_home};

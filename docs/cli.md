@@ -291,14 +291,13 @@ the surface shows the composer instead of a trust dialog, or input remains withh
 close the session and start a new one. Do not resend after uncertain delivery. For other providers,
 inspect the session if no dialog is present.
 
-If answering the trust dialog with verified consent fails, the error keeps any note that a key may
-have reached the dialog. A prompt that TAB delivers after launch (Claude, and Agy on native
-Windows) was not sent. While the session is still `awaiting-initial-input` and the request still
-holds its claim, TAB records the request as `failed` with `provenance: "delivery_not_sent"` and
-the session as `failed`; close it and start a new one. Other outcomes are left as recorded for
-inspection: an argument-delivered prompt (Agy on macOS) keeps its claim because Agy already has
-it; a provider that exited first, or a close, leaves the request `unresolved`; if recording the
-refusal is interrupted, the error says so, and `result` reports what was recorded.
+If answering Claude's trust dialog with verified consent fails, the error keeps any note that a key
+may have reached the dialog, and the initial prompt was not sent. While the session is still
+`awaiting-initial-input` and the request still holds its claim, TAB records the request as `failed`
+with `provenance: "delivery_not_sent"` and the session as `failed`; close it and start a new one.
+Other outcomes are left as recorded for inspection: a provider that exited first, or a close,
+leaves the request `unresolved`; if recording the refusal is interrupted, the error says so, and
+`result` reports what was recorded.
 
 For timeout or delivery errors, follow the
 [shared recovery instructions](#shared-prompt-and-output-options).

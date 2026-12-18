@@ -1190,7 +1190,7 @@ mod tests {
             (FirstPartyCli::Claude, true, !cfg!(windows), None),
             (
                 FirstPartyCli::Agy,
-                true,
+                false,
                 false,
                 Some("agy-settings-override"),
             ),
@@ -1202,6 +1202,8 @@ mod tests {
                 LaunchDialogSupport::Answered(answerer) => Some(answerer),
             };
             assert_eq!(answerer.is_some(), answers, "{provider:?}");
+            // The dialog step reads any launch option as another adapter's.
+            assert!(!answers || marker.is_none(), "{provider:?}");
             let Some(answerer) = answerer else {
                 continue;
             };

@@ -67,9 +67,9 @@ gives no TAB consent, while Codex's decline still applies.
 Linked git worktrees are the one exception to the directory rule. See the
 [consent rule, its limits and registration repair](agents/trust.md).
 Anyone who can write the trusted repository's `.git` can register a worktree there, but cloning or fetching cannot register one.
-For Agy's session-only setting and dialog eligibility, see the [Agy boundary](agents/agy.md).
+For Agy's session-only setting, see the [Agy boundary](agents/agy.md).
 
-With verified exact consent, TAB can answer eligible Claude or Agy startup trust dialogs once in
+With verified exact consent, TAB can answer an eligible Claude startup trust dialog once in
 iTerm2, Terminal.app, and the native Windows console; see
 [terminal requirements and first-run prompts](terminals.md#requirements-and-first-run-prompts)
 for the terminal-specific limits.
@@ -78,7 +78,7 @@ Before responding, TAB checks that it owns the surface and checks the captured s
 It then checks that the provider saved its decision. Without verified consent, the dialog stays
 for you to answer. TAB never writes a provider trust store directly; the provider saves the
 decision after the guarded response. Codex instead receives a process-local configuration
-override, and Pi receives its one-run approval option.
+override, Agy a session-only settings file, and Pi its one-run approval option.
 
 To see the recorded source for a workspace, run:
 

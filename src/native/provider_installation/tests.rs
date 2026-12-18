@@ -42,17 +42,17 @@ fn summary(report: VersionReport) -> (String, Option<String>, String) {
 fn a_version_probe_is_read_only_after_a_successful_exit() {
     let exited = summary(read_version_probe(
         FirstPartyCli::Agy,
-        &output(7, "agy 1.1.12", "failed"),
+        &output(7, "agy 1.5.17", "failed"),
     ));
     assert_eq!(exited.0, format!("exited: {}", exit_status(7)));
     assert_eq!(exited.1, None);
     for (stdout, stderr, text, verdict) in [
-        ("agy 1.1.12", "agy 1.1.11", "agy 1.1.12", "supported"),
-        (" \t\n", "agy 1.1.12", "agy 1.1.12", "supported"),
-        ("agy 1.1.11", "agy 1.1.12", "agy 1.1.11", "too old"),
+        ("agy 1.5.17", "agy 1.5.16", "agy 1.5.17", "supported"),
+        (" \t\n", "agy 1.5.17", "agy 1.5.17", "supported"),
+        ("agy 1.5.16", "agy 1.5.17", "agy 1.5.16", "too old"),
         (
             "development build",
-            "agy 1.1.12",
+            "agy 1.5.17",
             "development build",
             "unrecognized: could not parse a semantic version from \"development build\"",
         ),

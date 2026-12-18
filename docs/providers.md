@@ -15,8 +15,8 @@ TAB uses each provider's own launch, delivery, and completion mechanisms where a
 Where those are missing, the fallback stays specific to that provider and is meant to be removed
 when the provider supplies the missing feature.
 
-TAB does not grant new workspace trust. With verified existing consent, it can answer Claude
-or Agy startup trust dialogs in iTerm2, Terminal.app, and the native Windows console. In other
+TAB does not grant new workspace trust. With verified existing consent, it can answer Claude's
+startup trust dialog in iTerm2, Terminal.app, and the native Windows console. In other
 terminals, approve the workspace in the provider before launching through TAB. Read
 [workspace trust and consent](security-and-data.md#workspace-trust-and-consent) for the checks.
 The [CLI reference](cli.md) lists the request and result commands.
@@ -32,7 +32,7 @@ Omit `--model` and `--effort` to use the provider's defaults. TAB forwards the l
 | --- | --- | --- | --- | --- |
 | `codex` | 0.147.0 | `--model` | `-c model_reasoning_effort="VALUE"` | See below |
 | `claude` | 2.1.302 stable | `--model` | `--effort` | `--dangerously-skip-permissions` |
-| `agy` | 1.1.12 | `--model` | `--effort` | `--dangerously-skip-permissions` |
+| `agy` | 1.5.17 | `--model` | `--effort` | `--dangerously-skip-permissions` |
 | `pi` | 0.84.1 | `--model` | `--thinking` | `--approve` |
 
 Codex's bypass flag is `--dangerously-bypass-approvals-and-sandbox`. TAB adds no sandbox around
@@ -555,8 +555,8 @@ Support needs an official way to interrupt this running interactive session from
 
 Agy's submission evidence is its receipt; it does not use Codex's composer protocol.
 
-Install and sign in to `agy` (Antigravity CLI) 1.1.12 or newer. Trust the exact project directory
-in Agy, or with Agy 1.5.17 or newer rely on [shared workspace consent](security-and-data.md#workspace-trust-and-consent)
+Install and sign in to `agy` (Antigravity CLI) 1.5.17 or newer. Trust the exact project directory
+in Agy, or rely on [shared workspace consent](security-and-data.md#workspace-trust-and-consent)
 (see the [Agy boundary](agents/agy.md)).
 
 On macOS and Linux, TAB passes the initial prompt as a launch argument. Before 1.5.32 Agy runs it
